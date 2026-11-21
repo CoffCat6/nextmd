@@ -1,0 +1,4 @@
+/target
+/result
+*.snap.tmp
+.DS_Store
