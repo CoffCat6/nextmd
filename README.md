@@ -70,7 +70,12 @@ nextmd/
 - Rust：建议 1.85+（edition 2024）
 - GPU：需要 Vulkan 支持（Mesa 或闭源驱动均可）；无 GPU 环境可用 wgpu 软件渲染兜底
 
-构建与运行命令将在 M0 落地后补充（届时为标准的 `cargo run -p nmd-app`）。
+```bash
+cargo run -p nmd-app   # 当前为 M0 阶段：GPUI 链路验证 + IME 沙盒
+```
+
+> IME 沙盒需 fcitx5 在运行。Wayland 路径走 zwp_text_input_v3；如遇问题可用
+> `WAYLAND_DISPLAY= cargo run -p nmd-app` 回退 X11/XIM（经 XWayland）对比排查。
 
 ## 文档
 

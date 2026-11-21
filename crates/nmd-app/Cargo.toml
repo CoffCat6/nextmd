@@ -13,3 +13,4 @@ path = "src/main.rs"
 gpui.workspace = true
 nmd-core.workspace = true
 nmd-ui.workspace = true
+unicode-segmentation = "1"
