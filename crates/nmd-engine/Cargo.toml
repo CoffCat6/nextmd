@@ -1,0 +1,9 @@
+[package]
+name = "nmd-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NextMD 编辑引擎：光标/选区状态机、键盘命令、撤销栈（无 UI）"
+
+[dependencies]
+nmd-core.workspace = true

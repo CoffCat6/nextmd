@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nmd-core",
+    "crates/nmd-engine",
+    "crates/nmd-ui",
+    "crates/nmd-ai",
+    "crates/nmd-export",
+    "crates/nmd-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+gpui = "0.2"
+
+nmd-core = { path = "crates/nmd-core" }
+nmd-engine = { path = "crates/nmd-engine" }
+nmd-ui = { path = "crates/nmd-ui" }
+
+[patch.crates-io]
+# xattr 0.2.3 在 Linux 上引用 libc::ENOATTR，而新版 libc（0.2.19x）已移除该
+# 别名（Linux 下即 ENODATA）。本地 vendor 修补，见 vendor/xattr/src/sys/mod.rs；
+# 待 zed-async-tar 升级 xattr 依赖后移除本 patch。
+xattr = { path = "vendor/xattr" }

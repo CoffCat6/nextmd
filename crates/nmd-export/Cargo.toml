@@ -1,0 +1,8 @@
+[package]
+name = "nmd-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NextMD 导出：HTML / PDF(typst) / DOCX"
+
+[dependencies]

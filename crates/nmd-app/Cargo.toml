@@ -1,0 +1,15 @@
+[package]
+name = "nmd-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NextMD 主程序：窗口、菜单、快捷键映射、设置"
+
+[[bin]]
+name = "nextmd"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+nmd-core.workspace = true
+nmd-ui.workspace = true
