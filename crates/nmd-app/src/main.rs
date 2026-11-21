@@ -1,8 +1,11 @@
 //! NextMD 主程序入口。
 //!
-//! M0 W2 IME 验证：打开 IME 沙盒窗口，验证 fcitx5 中文输入链路
-//! （组词上屏 / 候选框定位 / Backspace 删拼音），为 W3 跨块光标原型铺路。
-//! W1 的 hello world 由 git 历史（d438c12）保存。
+//! M0 验证阶段有两个视图：
+//! * 默认 —— W3 块数组原型（nmd-ui::block_prototype），验证跨块光标
+//! * `NMD_VIEW=ime` —— W2 IME 沙盒（ime_sandbox），IME 诊断工具
+//!
+//! 键位绑定按 key_context 区分（"TextInput" = 沙盒输入框，
+//! "BlockEditor" = 块原型编辑区），同一按键在不同视图派发到各自 action。
 
 mod ime_sandbox;
 
@@ -10,77 +13,107 @@ use gpui::{
     App, Application, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
     prelude::*, px, size,
 };
-use ime_sandbox::{
-    Backspace, Copy, Cut, Delete, End, Home, ImeEvent, ImeSandbox, Left, Paste, Quit, Right,
-    SelectAll, SelectLeft, SelectRight, TextInput,
+use ime_sandbox::ImeSandbox;
+use nmd_ui::block_prototype::{
+    Backspace as BlockBackspace, BlockPrototype, Down as BlockDown, End as BlockEnd, Enter,
+    Home as BlockHome, Left as BlockLeft, Right as BlockRight, Up as BlockUp,
 };
 
 fn main() {
     Application::new().run(|cx: &mut App| {
         cx.bind_keys([
-            KeyBinding::new("backspace", Backspace, None),
-            KeyBinding::new("delete", Delete, None),
-            KeyBinding::new("left", Left, None),
-            KeyBinding::new("right", Right, None),
-            KeyBinding::new("shift-left", SelectLeft, None),
-            KeyBinding::new("shift-right", SelectRight, None),
-            KeyBinding::new("ctrl-a", SelectAll, None),
-            KeyBinding::new("ctrl-v", Paste, None),
-            KeyBinding::new("ctrl-c", Copy, None),
-            KeyBinding::new("ctrl-x", Cut, None),
-            KeyBinding::new("home", Home, None),
-            KeyBinding::new("end", End, None),
-            KeyBinding::new("ctrl-q", Quit, None),
+            // IME 沙盒（key context: TextInput）
+            KeyBinding::new("backspace", ime_sandbox::Backspace, Some("TextInput")),
+            KeyBinding::new("delete", ime_sandbox::Delete, Some("TextInput")),
+            KeyBinding::new("left", ime_sandbox::Left, Some("TextInput")),
+            KeyBinding::new("right", ime_sandbox::Right, Some("TextInput")),
+            KeyBinding::new("shift-left", ime_sandbox::SelectLeft, Some("TextInput")),
+            KeyBinding::new("shift-right", ime_sandbox::SelectRight, Some("TextInput")),
+            KeyBinding::new("ctrl-a", ime_sandbox::SelectAll, Some("TextInput")),
+            KeyBinding::new("ctrl-v", ime_sandbox::Paste, Some("TextInput")),
+            KeyBinding::new("ctrl-c", ime_sandbox::Copy, Some("TextInput")),
+            KeyBinding::new("ctrl-x", ime_sandbox::Cut, Some("TextInput")),
+            KeyBinding::new("home", ime_sandbox::Home, Some("TextInput")),
+            KeyBinding::new("end", ime_sandbox::End, Some("TextInput")),
+            // 块数组原型（key context: BlockEditor）
+            KeyBinding::new("backspace", BlockBackspace, Some("BlockEditor")),
+            KeyBinding::new("enter", Enter, Some("BlockEditor")),
+            KeyBinding::new("left", BlockLeft, Some("BlockEditor")),
+            KeyBinding::new("right", BlockRight, Some("BlockEditor")),
+            KeyBinding::new("up", BlockUp, Some("BlockEditor")),
+            KeyBinding::new("down", BlockDown, Some("BlockEditor")),
+            KeyBinding::new("home", BlockHome, Some("BlockEditor")),
+            KeyBinding::new("end", BlockEnd, Some("BlockEditor")),
+            // 通用
+            KeyBinding::new("ctrl-q", ime_sandbox::Quit, None),
         ]);
 
-        let bounds = Bounds::centered(None, size(px(880.), px(560.)), cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("NextMD · IME 沙盒".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                |_, cx| {
-                    let input = cx.new(TextInput::new);
-                    cx.new(|_| ImeSandbox::new(input))
-                },
-            )
-            .unwrap();
+        let ime_mode = std::env::var_os("NMD_VIEW").is_some_and(|v| v == "ime");
 
-        let root = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+        if ime_mode {
+            let bounds = Bounds::centered(None, size(px(880.), px(560.)), cx);
+            let window = cx
+                .open_window(
+                    window_options("NextMD · IME 沙盒", bounds),
+                    |_, cx| {
+                        let input = cx.new(ime_sandbox::TextInput::new);
+                        cx.new(|_| ImeSandbox::new(input))
+                    },
+                )
+                .unwrap();
 
-        // 按键日志：观察全部 keystroke。组词期间按键被 fcitx5 拦截、
-        // 应用侧日志"安静"，这本身就是路径诊断信息。
-        let log_root = root.clone();
-        cx.observe_keystrokes(move |ev, _, cx| {
-            log_root.update(cx, |root, cx| {
-                root.log_keystroke(&ev.keystroke, cx);
-                cx.notify();
-            });
-        })
-        .detach();
+            let root = window.update(cx, |_, _, cx| cx.entity()).unwrap();
 
-        // IME 事件日志：TextInput 的 InputHandler 调用 → 根视图日志面板
-        let input = window.update(cx, |sandbox, _, _| sandbox.input().clone()).unwrap();
-        let ime_root = root.clone();
-        cx.subscribe(&input, move |_, event: &ImeEvent, cx| {
-            ime_root.update(cx, |root, cx| {
-                root.push_log(event.0.clone(), cx);
-                cx.notify();
-            });
-        })
-        .detach();
-
-        window
-            .update(cx, |sandbox, window, cx| {
-                window.focus(&sandbox.focus_handle(cx));
+            // 按键日志：组词期间按键被 fcitx5 拦截、日志"安静"，是路径诊断信息
+            let log_root = root.clone();
+            cx.observe_keystrokes(move |ev, _, cx| {
+                log_root.update(cx, |root, cx| {
+                    root.log_keystroke(&ev.keystroke, cx);
+                    cx.notify();
+                });
             })
-            .unwrap();
+            .detach();
+
+            // IME 事件日志：InputHandler 调用 → 根视图日志面板
+            let input = window
+                .update(cx, |sandbox, _, _| sandbox.input().clone())
+                .unwrap();
+            let ime_root = root.clone();
+            cx.subscribe(&input, move |_, event: &ime_sandbox::ImeEvent, cx| {
+                ime_root.update(cx, |root, cx| {
+                    root.push_log(event.0.clone(), cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+
+            window
+                .update(cx, |root, window, cx| window.focus(&root.focus_handle(cx)))
+                .unwrap();
+        } else {
+            let bounds = Bounds::centered(None, size(px(920.), px(480.)), cx);
+            let window = cx
+                .open_window(window_options("NextMD · 块数组原型", bounds), |_, cx| {
+                    cx.new(BlockPrototype::new)
+                })
+                .unwrap();
+            window
+                .update(cx, |root, window, cx| window.focus(&root.focus_handle(cx)))
+                .unwrap();
+        }
+
         cx.activate(true);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &ime_sandbox::Quit, cx| cx.quit());
     });
+}
+
+fn window_options(title: &'static str, bounds: Bounds<gpui::Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }

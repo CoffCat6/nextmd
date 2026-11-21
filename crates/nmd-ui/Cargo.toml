@@ -6,5 +6,6 @@ license.workspace = true
 description = "NextMD GPUI 组件：块渲染器、编辑器视图、面板、主题"
 
 [dependencies]
+gpui.workspace = true
 nmd-core.workspace = true
 nmd-engine.workspace = true

@@ -7,3 +7,4 @@ description = "NextMD 编辑引擎：光标/选区状态机、键盘命令、撤
 
 [dependencies]
 nmd-core.workspace = true
+unicode-segmentation = "1"
