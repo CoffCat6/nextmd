@@ -24,7 +24,8 @@ use nmd_ui::block_prototype::{
     SelectDown as BlockSelectDown, SelectEnd as BlockSelectEnd, SelectHome as BlockSelectHome,
     SelectLeft as BlockSelectLeft, SelectRight as BlockSelectRight, SelectUp as BlockSelectUp,
     SelectWordLeft as BlockSelectWordLeft, SelectWordRight as BlockSelectWordRight,
-    Undo as BlockUndo, Up as BlockUp, WordLeft as BlockWordLeft, WordRight as BlockWordRight,
+    ToggleBold as BlockToggleBold, ToggleItalic as BlockToggleItalic, Undo as BlockUndo,
+    Up as BlockUp, WordLeft as BlockWordLeft, WordRight as BlockWordRight,
 };
 
 fn main() {
@@ -71,6 +72,8 @@ fn main() {
             KeyBinding::new("ctrl-c", BlockCopy, Some("BlockEditor")),
             KeyBinding::new("ctrl-x", BlockCut, Some("BlockEditor")),
             KeyBinding::new("ctrl-v", BlockPaste, Some("BlockEditor")),
+            KeyBinding::new("ctrl-b", BlockToggleBold, Some("BlockEditor")),
+            KeyBinding::new("ctrl-i", BlockToggleItalic, Some("BlockEditor")),
             KeyBinding::new("ctrl-s", BlockSave, Some("BlockEditor")),
             KeyBinding::new("ctrl-o", BlockOpen, Some("BlockEditor")),
             KeyBinding::new("ctrl-n", BlockNew, Some("BlockEditor")),
@@ -147,8 +150,12 @@ fn main() {
                 EditorEvent::SaveRequested => save_document(&root, cx),
                 EditorEvent::OpenRequested => open_document(&root, cx),
                 EditorEvent::NewRequested => new_document(&root, cx),
+                EditorEvent::OpenPath(path) => load_document_path(&root.clone(), cx, path.clone()),
             })
             .detach();
+
+            // 注入最近文件列表
+            refresh_recents(&root, cx);
         }
 
         cx.activate(true);
@@ -197,6 +204,7 @@ fn finish_save(root: &Entity<BlockPrototype>, cx: &mut App, path: PathBuf, conte
             let _ = storage::push_recent(&path);
             storage::clear_recovery(); // 已落盘，快照不再需要
             root.update(cx, |view, cx| view.set_path(path, cx));
+            refresh_recents(root, cx);
         }
         Err(err) => eprintln!("保存失败：{err}"),
     }
@@ -228,6 +236,21 @@ fn prompt_save_as(root: &Entity<BlockPrototype>, cx: &mut App) {
     .detach();
 }
 
+/// 读取文档并替换视图内容，记入最近文件并刷新面板（同步上下文）。
+fn load_document_path(root: &Entity<BlockPrototype>, cx: &mut App, path: PathBuf) {
+    match std::fs::read_to_string(&path) {
+        Ok(content) => {
+            root.update(cx, |view, cx| {
+                view.set_document(Some(&path), &content, cx);
+                view.set_note(None, cx);
+            });
+            let _ = storage::push_recent(&path);
+            refresh_recents(root, cx);
+        }
+        Err(err) => eprintln!("打开失败：{err}"),
+    }
+}
+
 /// 打开：对话框选文件 → 读入 → 替换文档 → 记入最近文件。
 fn open_document(root: &Entity<BlockPrototype>, cx: &mut App) {
     let root = root.clone();
@@ -244,18 +267,26 @@ fn open_document(root: &Entity<BlockPrototype>, cx: &mut App) {
         };
         match std::fs::read_to_string(&path) {
             Ok(content) => {
-                let restored = root.update(cx, |view, cx| {
+                let loaded = root.update(cx, |view, cx| {
                     view.set_document(Some(&path), &content, cx);
                     view.set_note(None, cx);
                 });
-                if restored.is_ok() {
+                if loaded.is_ok() {
                     let _ = storage::push_recent(&path);
+                    let recents = storage::load_recents();
+                    root.update(cx, |view, cx| view.set_recents(recents, cx)).ok();
                 }
             }
             Err(err) => eprintln!("打开失败：{err}"),
         }
     })
     .detach();
+}
+
+/// 把磁盘上的最近文件列表注入视图面板。
+fn refresh_recents(root: &Entity<BlockPrototype>, cx: &mut App) {
+    let recents = storage::load_recents();
+    root.update(cx, |view, cx| view.set_recents(recents, cx));
 }
 
 /// 新建：替换为空文档并清除恢复快照。

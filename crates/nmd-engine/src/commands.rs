@@ -176,6 +176,81 @@ pub fn delete_range(
     *sel = Selection::collapsed(start);
 }
 
+/// 选区包裹/取消包裹（Ctrl+B/I 的行内标记）：
+/// 选区两侧紧邻相同前缀+后缀时剥掉（toggle），否则补上。
+/// 塌缩光标不动作。跨行选区照包（行内标记的合法性由 Markdown 语义决定）。
+pub fn wrap_selection(
+    doc: &mut Document,
+    sel: &mut Selection,
+    history: &mut History,
+    prefix: &str,
+    suffix: &str,
+    now: std::time::Instant,
+) {
+    let range = sel.range();
+    if range.is_empty() {
+        return;
+    }
+    let inner = doc.text_slice(range.clone());
+
+    // toggle 检测：选区两侧紧邻标记（包裹后选区只含内容）
+    let before_start = range.start.saturating_sub(prefix.len());
+    let before = doc.text_slice(before_start..range.start);
+    let after_end = (range.end + suffix.len()).min(doc.len_bytes());
+    let after = doc.text_slice(range.end..after_end);
+    let already_wrapped = before == prefix && after == suffix;
+
+    if already_wrapped {
+        // 取消：整段（标记+内容+标记）替换为内容
+        let inner_len = inner.len();
+        let removed = doc.delete(before_start..after_end);
+        doc.insert(before_start, &inner);
+        history.record_batch(
+            vec![
+                RopeEdit::Delete {
+                    range: before_start..after_end,
+                    text: removed,
+                },
+                RopeEdit::Insert {
+                    at: before_start,
+                    text: inner,
+                },
+            ],
+            CommandKind::Input,
+            now,
+        );
+        *sel = Selection {
+            anchor: before_start,
+            head: before_start + inner_len,
+        };
+    } else {
+        let wrapped = format!("{prefix}{inner}{suffix}");
+        let removed = doc.delete(range.clone());
+        doc.insert(range.start, &wrapped);
+        let wrapped_len = wrapped.len();
+        history.record_batch(
+            vec![
+                RopeEdit::Delete {
+                    range: range.clone(),
+                    text: removed,
+                },
+                RopeEdit::Insert {
+                    at: range.start,
+                    text: wrapped,
+                },
+            ],
+            CommandKind::Input,
+            now,
+        );
+        // 选中包裹后的内容本身（再按一次即取消）
+        *sel = Selection {
+            anchor: range.start + prefix.len(),
+            head: range.start + wrapped_len - suffix.len(),
+        };
+    }
+}
+
+
 /// 选区文本（复制用；塌缩时为空）。
 pub fn selection_text(doc: &Document, sel: &Selection) -> String {
     doc.text_slice(sel.range())
@@ -396,6 +471,31 @@ mod tests {
         enter(&mut doc, &mut sel, &mut hist, t(100));
         assert_eq!(doc.to_markdown(), "> 引言\n");
         assert_eq!(doc.block_count(), 1);
+    }
+
+    #[test]
+    fn wrap_selection_toggles_bold() {
+        let mut doc = Document::from_markdown("甲乙丙");
+        let mut hist = History::new();
+        let mut sel = Selection { anchor: 0, head: 6 };
+        wrap_selection(&mut doc, &mut sel, &mut hist, "**", "**", t(0));
+        assert_eq!(doc.to_markdown(), "**甲乙**丙");
+        assert_eq!(sel.range(), 2..8); // 包裹后的内容仍被选中
+        // 再按一次 → 取消（间隔超过 800ms 成组窗 → 独立事务）
+        wrap_selection(&mut doc, &mut sel, &mut hist, "**", "**", t(1000));
+        assert_eq!(doc.to_markdown(), "甲乙丙");
+        assert_eq!(sel.range(), 0..6);
+        hist.undo(&mut doc);
+        assert_eq!(doc.to_markdown(), "**甲乙**丙");
+    }
+
+    #[test]
+    fn wrap_selection_noop_on_collapsed() {
+        let mut doc = Document::from_markdown("甲乙");
+        let mut hist = History::new();
+        let mut sel = Selection::collapsed(3);
+        wrap_selection(&mut doc, &mut sel, &mut hist, "**", "**", t(0));
+        assert_eq!(doc.to_markdown(), "甲乙");
     }
 
     #[test]

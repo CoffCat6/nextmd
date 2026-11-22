@@ -13,7 +13,7 @@
 use std::ops::Range;
 
 use gpui::{
-    point, px, relative, rgba, size, App, Bounds, ClipboardItem, Context, CursorStyle, Element,
+    point, px, relative, size, App, Bounds, ClipboardItem, Context, CursorStyle, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString,
@@ -22,6 +22,7 @@ use gpui::{
 use nmd_core::{
     BlockKind, Document, InlineSpan, InlineStyle, RenderedInline, inline::parse_inline, parser,
 };
+use crate::theme::{Theme, theme_for};
 use nmd_engine::{History, Selection, commands, cursor};
 
 actions!(
@@ -30,7 +31,7 @@ actions!(
         Backspace, DeleteForward, Enter, Left, Right, Up, Down, Home, End,
         WordLeft, WordRight, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectHome, SelectEnd, SelectWordLeft, SelectWordRight, SelectAll,
-        Copy, Cut, Paste, Undo, Redo, Save, Open, New,
+        Copy, Cut, Paste, Undo, Redo, Save, Open, New, ToggleBold, ToggleItalic,
     ]
 );
 
@@ -44,23 +45,14 @@ pub enum EditorEvent {
     OpenRequested,
     /// Ctrl+N：新建文档。
     NewRequested,
+    /// 点击最近文件条目：打开指定路径。
+    OpenPath(std::path::PathBuf),
 }
 
 impl gpui::EventEmitter<EditorEvent> for BlockPrototype {}
 
 /// 自动保存防抖窗口（计划书 4.3 / 非功能指标：非正常退出不丢超过 800ms 的输入）。
 const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(800);
-
-// Catppuccin Mocha 子集（M1 后半由主题系统统一收口）
-const BG: u32 = 0x181825;
-const SURFACE: u32 = 0x1e1e2e;
-const BODY_BG: u32 = 0x313244;
-const FG: u32 = 0xcdd6f4;
-const MUTED: u32 = 0x9399b2;
-const BLUE: u32 = 0x89b4fa;
-const GREEN: u32 = 0xa6e3a1;
-const OVERLAY: u32 = 0x6c7086;
-const SELECTION: u32 = 0x89b4fa30;
 
 const LINE_GAP: f32 = 10.;
 /// 等宽字体（代码块与行内代码；中英混排，M2 设置面板可配）
@@ -94,6 +86,10 @@ pub struct BlockPrototype {
     // ---- 文件状态（持久化动作由 app 层经 EditorEvent 执行） ----
     /// 当前文档路径（未命名文档为 None）。
     path: Option<std::path::PathBuf>,
+    /// 最近文件（app 层注入）。
+    recents: Vec<std::path::PathBuf>,
+    /// 最近文件面板展开中。
+    show_recents: bool,
     /// 距上次落盘有修改。
     dirty: bool,
     /// 自动保存防抖代次：每次编辑 +1，只有最新代次的定时器生效。
@@ -128,6 +124,8 @@ impl BlockPrototype {
             rendered_dirty: true,
             entries: Vec::new(),
             path: None,
+            recents: Vec::new(),
+            show_recents: false,
             dirty: false,
             save_generation: 0,
             note: None,
@@ -202,6 +200,11 @@ impl BlockPrototype {
 
     pub fn set_note(&mut self, note: Option<String>, cx: &mut Context<Self>) {
         self.note = note;
+        cx.notify();
+    }
+
+    pub fn set_recents(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        self.recents = paths;
         cx.notify();
     }
 
@@ -393,6 +396,28 @@ impl BlockPrototype {
         }
     }
 
+    // ---- 行内标记 ----
+
+    fn toggle_bold(&mut self, _: &ToggleBold, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_mark();
+        let now = self.now();
+        commands::wrap_selection(&mut self.doc, &mut self.sel, &mut self.history, "**", "**", now);
+        self.mark_dirty();
+        self.schedule_autosave(cx);
+        self.sync_col();
+        cx.notify();
+    }
+
+    fn toggle_italic(&mut self, _: &ToggleItalic, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_mark();
+        let now = self.now();
+        commands::wrap_selection(&mut self.doc, &mut self.sel, &mut self.history, "*", "*", now);
+        self.mark_dirty();
+        self.schedule_autosave(cx);
+        self.sync_col();
+        cx.notify();
+    }
+
     // ---- 文件（动作上报，持久化在 app 层） ----
 
     fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
@@ -405,6 +430,16 @@ impl BlockPrototype {
 
     fn new_doc(&mut self, _: &New, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(EditorEvent::NewRequested);
+    }
+
+    fn toggle_recents_panel(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_recents = !self.show_recents;
+        cx.notify();
+    }
+
+    fn open_recent(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.show_recents = false;
+        cx.emit(EditorEvent::OpenPath(path));
     }
 
     // ---- 剪贴板 ----
@@ -788,7 +823,8 @@ impl EntityInputHandler for BlockPrototype {
 }
 
 impl Render for BlockPrototype {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme_for(window.appearance());
         let line = self.doc.line_of(self.sel.head.min(self.doc.len_bytes()));
         let selection_len = self.sel.range().count();
         let file_label = format!(
@@ -826,8 +862,8 @@ impl Render for BlockPrototype {
             .flex_col()
             .gap_3()
             .p_4()
-            .bg(rgb(BG))
-            .text_color(rgb(FG))
+            .bg(rgb(theme.bg))
+            .text_color(rgb(theme.fg))
             // gpui Linux 默认字体（.SystemUIFont → IBM Plex Sans）在本机缺失，
             // 显式指定含 Bold 字面的中文字体（计划书"中文一等公民"）
             .font_family("Noto Sans CJK SC")
@@ -849,10 +885,25 @@ impl Render for BlockPrototype {
                                     .px_2()
                                     .py_0p5()
                                     .rounded_md()
-                                    .bg(rgb(BODY_BG))
-                                    .text_color(rgb(GREEN))
+                                    .bg(rgb(theme.body_bg))
+                                    .text_color(rgb(theme.green))
                                     .text_sm()
                                     .child(ime_backend()),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(theme.body_bg))
+                                    .text_color(rgb(theme.muted))
+                                    .text_sm()
+                                    .hover(|style| style.text_color(rgb(theme.fg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::toggle_recents_panel),
+                                    )
+                                    .child("最近文件"),
                             ),
                     )
                     .child(
@@ -866,8 +917,8 @@ impl Render for BlockPrototype {
                                     .px_2()
                                     .py_0p5()
                                     .rounded_md()
-                                    .bg(rgb(BODY_BG))
-                                    .text_color(rgb(BLUE))
+                                    .bg(rgb(theme.body_bg))
+                                    .text_color(rgb(theme.blue))
                                     .text_sm()
                                     .child(text)
                             }))
@@ -876,14 +927,17 @@ impl Render for BlockPrototype {
                                     .px_2()
                                     .py_0p5()
                                     .rounded_md()
-                                    .bg(rgb(BODY_BG))
-                                    .text_color(rgb(MUTED))
+                                    .bg(rgb(theme.body_bg))
+                                    .text_color(rgb(theme.muted))
                                     .text_sm()
                                     .child(file_label),
                             )
-                            .child(div().text_sm().text_color(rgb(MUTED)).child(status)),
+                            .child(div().text_sm().text_color(rgb(theme.muted)).child(status)),
                     ),
             )
+            .children(self.show_recents.then(|| {
+                recents_panel(&theme, &self.recents, cx)
+            }))
             .child(
                 div()
                     .key_context("BlockEditor")
@@ -917,6 +971,8 @@ impl Render for BlockPrototype {
                     .on_action(cx.listener(Self::save))
                     .on_action(cx.listener(Self::open))
                     .on_action(cx.listener(Self::new_doc))
+                    .on_action(cx.listener(Self::toggle_bold))
+                    .on_action(cx.listener(Self::toggle_italic))
                     .on_key_down(cx.listener(Self::on_key_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -924,7 +980,7 @@ impl Render for BlockPrototype {
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
                     .p_4()
                     .rounded_md()
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(theme.surface))
                     .text_size(px(18.))
                     .child(BlocksElement {
                         view: cx.entity(),
@@ -933,7 +989,7 @@ impl Render for BlockPrototype {
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme.muted))
                     .child("点击任意块进入编辑态（源码 + 语法辅助色），其余块保持渲染态 · Shift/Ctrl 选区与词移动 · 列表引用自动续项 · Ctrl+Z/Y"),
             )
     }
@@ -1011,6 +1067,7 @@ impl Element for BlocksElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let theme = theme_for(window.appearance());
         // 读取视图状态（Document 克隆廉价：rope 为 Arc）
         let (doc, sel, marked_range, mut rendered, rendered_dirty) = {
             let view = self.view.read(cx);
@@ -1128,8 +1185,9 @@ impl Element for BlocksElement {
             // 行文本 = 前缀 + 内容（渲染态列表前缀在这里）
             let full_text = format!("{prefix}{line_text}");
             let prefix_len = prefix.len();
-            let color = line_color(kind.as_ref());
+            let color = line_color(&theme, kind.as_ref());
             let mut runs = runs_from_spans(
+                &theme,
                 &full_text,
                 &spans,
                 base_font.clone(),
@@ -1137,7 +1195,7 @@ impl Element for BlocksElement {
                 prefix_len,
             );
             if is_source && let Some(marked) = &marked_range {
-                apply_mark_underline(&mut runs, &full_text, marked, line_start);
+                apply_mark_underline(&theme, &mut runs, &full_text, marked, line_start);
             }
 
             let shaped = if matches!(kind.as_ref(), Some(BlockKind::ThematicBreak)) {
@@ -1162,9 +1220,9 @@ impl Element for BlocksElement {
                     size(box_size, box_size),
                 );
                 if checked {
-                    underlays.push(fill(box_bounds, rgb(BLUE)));
+                    underlays.push(fill(box_bounds, rgb(theme.blue)));
                 } else {
-                    underlays.push(fill(box_bounds, rgba(0x6c708640)));
+                    underlays.push(fill(box_bounds, rgb(theme.checkbox_unchecked)));
                 }
             }
 
@@ -1190,25 +1248,25 @@ impl Element for BlocksElement {
             match &block.kind {
                 BlockKind::CodeBlock { .. } => underlays.push(fill(
                     Bounds::new(point(bounds.origin.x, top), size(bounds.size.width, bottom - top)),
-                    rgb(0x11111b),
+                    rgb(theme.code_bg),
                 )),
                 BlockKind::Quote => overlays.push(fill(
                     Bounds::new(point(bounds.origin.x + px(6.), top), size(px(2.), bottom - top)),
-                    rgba(0x6c708680),
+                    rgb(theme.quote_bar),
                 )),
                 BlockKind::ThematicBreak => overlays.push(fill(
                     Bounds::new(
                         point(bounds.origin.x + px(4.), top + line_height_of(first.font_size) / 2.),
                         size(bounds.size.width - px(8.), px(1.)),
                     ),
-                    rgb(OVERLAY),
+                    rgb(theme.overlay),
                 )),
                 _ => {}
             }
             if Some(index) == active_block {
                 overlays.push(fill(
                     Bounds::new(point(bounds.origin.x - px(8.), top), size(px(2.), bottom - top)),
-                    rgba(0x89b4fa60),
+                    rgb(theme.accent_bar),
                 ));
             }
         }
@@ -1240,7 +1298,7 @@ impl Element for BlocksElement {
                         point(entry.origin.x + x0, entry.origin.y),
                         size(px(x1 - f32::from(x0)), line_height_of(entry.font_size)),
                     ),
-                    rgb(SELECTION),
+                    rgb(theme.selection),
                 ));
             }
         }
@@ -1261,7 +1319,7 @@ impl Element for BlocksElement {
                     point(entry.origin.x + x, entry.origin.y),
                     size(px(2.), line_height_of(entry.font_size)),
                 ),
-                rgb(BLUE),
+                rgb(theme.blue),
             ));
         }
 
@@ -1355,11 +1413,11 @@ fn block_indent(kind: Option<&BlockKind>, is_source: bool) -> f32 {
 }
 
 /// 行文字颜色。
-fn line_color(kind: Option<&BlockKind>) -> gpui::Hsla {
+fn line_color(theme: &Theme, kind: Option<&BlockKind>) -> gpui::Hsla {
     match kind {
-        Some(BlockKind::Quote) => rgb(MUTED).into(),
-        Some(BlockKind::CodeBlock { .. }) => rgb(GREEN).into(),
-        _ => rgb(FG).into(),
+        Some(BlockKind::Quote) => rgb(theme.muted).into(),
+        Some(BlockKind::CodeBlock { .. }) => rgb(theme.green).into(),
+        _ => rgb(theme.fg).into(),
     }
 }
 
@@ -1381,6 +1439,7 @@ fn spans_for_line(spans: &[InlineSpan], rel_start: usize, rel_end: usize) -> Vec
 /// 从行内样式跨度构造 TextRun（逐字节并集样式，间隙默认样式）。
 /// `spans_offset`：跨度相对行文本的偏移（渲染态前缀占位，前缀弱化色）。
 fn runs_from_spans(
+    theme: &Theme,
     text: &str,
     spans: &[InlineSpan],
     base_font: gpui::Font,
@@ -1430,9 +1489,9 @@ fn runs_from_spans(
             font.family = MONO_FONT.into();
         }
         let run_color = if style.link {
-            rgb(BLUE).into()
+            rgb(theme.blue).into()
         } else if pos < spans_offset {
-            rgb(MUTED).into()
+            rgb(theme.muted).into()
         } else {
             color
         };
@@ -1440,9 +1499,9 @@ fn runs_from_spans(
             len: end - pos,
             font,
             color: run_color,
-            background_color: style.code.then_some(rgb(BODY_BG).into()),
+            background_color: style.code.then_some(rgb(theme.body_bg).into()),
             underline: style.link.then_some(UnderlineStyle {
-                color: Some(rgb(BLUE).into()),
+                color: Some(rgb(theme.blue).into()),
                 thickness: px(1.),
                 wavy: false,
             }),
@@ -1458,6 +1517,7 @@ fn runs_from_spans(
 
 /// 在 IME 组词区间上加下划线（按字节切分已有 run）。
 fn apply_mark_underline(
+    theme: &Theme,
     runs: &mut Vec<TextRun>,
     text: &str,
     mark: &Range<usize>,
@@ -1490,7 +1550,7 @@ fn apply_mark_underline(
             piece.len = seg_end - cursor;
             if cursor >= mark_start && seg_end <= mark_end {
                 piece.underline = Some(UnderlineStyle {
-                    color: Some(rgb(BLUE).into()),
+                    color: Some(rgb(theme.blue).into()),
                     thickness: px(2.),
                     wavy: false,
                 });
@@ -1520,4 +1580,75 @@ fn block_font_size(kind: &BlockKind, base: Pixels) -> Pixels {
             },
         _ => base,
     }
+}
+
+/// 最近文件面板（顶栏下方展开；点击条目 → OpenPath 事件交给 app 层读取）。
+fn recents_panel(
+    theme: &Theme,
+    recents: &[std::path::PathBuf],
+    cx: &mut Context<BlockPrototype>,
+) -> gpui::AnyElement {
+    let rows: Vec<gpui::AnyElement> = if recents.is_empty() {
+        vec![div()
+            .px_3()
+            .py_1()
+            .text_sm()
+            .text_color(rgb(theme.muted))
+            .child("（暂无最近文件 —— 打开或保存一个文档后出现在这里）")
+            .into_any_element()]
+    } else {
+        recents
+            .iter()
+            .map(|path| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                let dir = path
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let entry = path.clone();
+                div()
+                    .id(SharedString::from(format!("recent-{}", entry.display())))
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .hover(|style| style.bg(rgb(theme.body_bg)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            this.open_recent(entry.clone(), cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(theme.fg))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme.muted))
+                            .child(dir),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .p_2()
+        .rounded_md()
+        .bg(rgb(theme.surface))
+        .border_1()
+        .border_color(rgb(theme.overlay))
+        .children(rows)
+        .into_any_element()
 }
