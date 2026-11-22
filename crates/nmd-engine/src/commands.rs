@@ -1,155 +1,416 @@
-//! 编辑命令（M1：全局坐标 + 事务记录）。
+//! 编辑命令（M1 W6-8：键盘命令状态机）。
 //!
-//! 命令 = 文档原语调用 + 逆操作入撤销栈 + 光标更新。跨块语义即
-//! Markdown 语义：Enter 插入换行（行级延续块插单个 `\n`，其余插空行
-//! 分隔）、块首 Backspace 删 `\n` 使相邻块自然合并——块结构由解析器
-//! 自愈，命令层无需感知块边界（对比 W3 原型的显式拆分/合并）。
+//! 命令 = 文档原语调用 + 逆操作入撤销栈 + 选区更新。所有移动命令
+//! 按 `extend`（shift 按住）决定是否延伸选区。
+//!
+//! 跨块语义即 Markdown 语义：Enter 插入换行（列表/引用/代码块续行并
+//! 自动补标记），块首 Backspace 删 `\n` 使相邻块自然合并——块结构由
+//! 解析器自愈，命令层不感知块边界，只感知行与块类型。
 
-use nmd_core::Document;
+use nmd_core::parser;
+use nmd_core::{BlockKind, Document, ListMarker};
 
 use crate::cursor;
 use crate::history::{CommandKind, History, RopeEdit};
+use crate::selection::Selection;
 
-/// 在光标处插入文本（打字、IME 提交、粘贴共用）。
+// ---------------------------------------------------------------------------
+// 移动（含选区延伸）
+// ---------------------------------------------------------------------------
+
+fn settled(sel: &mut Selection, target: usize, extend: bool) {
+    sel.head = target;
+    if !extend {
+        sel.anchor = sel.head;
+    }
+}
+
+pub fn move_left(doc: &Document, sel: &mut Selection, extend: bool) {
+    settled(sel, cursor::left(doc, sel.head), extend);
+}
+
+pub fn move_right(doc: &Document, sel: &mut Selection, extend: bool) {
+    settled(sel, cursor::right(doc, sel.head), extend);
+}
+
+pub fn move_up(doc: &Document, sel: &mut Selection, desired_col: usize, extend: bool) {
+    settled(sel, cursor::up(doc, sel.head, desired_col), extend);
+}
+
+pub fn move_down(doc: &Document, sel: &mut Selection, desired_col: usize, extend: bool) {
+    settled(sel, cursor::down(doc, sel.head, desired_col), extend);
+}
+
+pub fn move_home(doc: &Document, sel: &mut Selection, extend: bool) {
+    settled(sel, cursor::line_start(doc, sel.head), extend);
+}
+
+pub fn move_end(doc: &Document, sel: &mut Selection, extend: bool) {
+    settled(sel, cursor::line_end(doc, sel.head), extend);
+}
+
+pub fn move_word_left(doc: &Document, sel: &mut Selection, extend: bool) {
+    settled(sel, cursor::word_left(doc, sel.head), extend);
+}
+
+pub fn move_word_right(doc: &Document, sel: &mut Selection, extend: bool) {
+    settled(sel, cursor::word_right(doc, sel.head), extend);
+}
+
+/// 全选。
+pub fn select_all(doc: &Document, sel: &mut Selection) {
+    sel.anchor = 0;
+    sel.head = doc.len_bytes();
+}
+
+// ---------------------------------------------------------------------------
+// 编辑（打字 / 删除 / 粘贴 / Enter 续行）
+// ---------------------------------------------------------------------------
+
+/// 在光标处插入文本；选区非空时先替换选区（打字覆盖选区）。
 pub fn insert_text(
     doc: &mut Document,
-    cursor: &mut usize,
+    sel: &mut Selection,
     history: &mut History,
     text: &str,
     now: std::time::Instant,
 ) {
-    let at = *cursor;
-    let end = doc.insert(at, text);
-    history.record(
-        RopeEdit::Insert {
-            at,
-            text: text.to_string(),
-        },
+    let range = sel.range();
+    if range.is_empty() {
+        let end = doc.insert(range.start, text);
+        history.record(
+            RopeEdit::Insert {
+                at: range.start,
+                text: text.to_string(),
+            },
+            CommandKind::Input,
+            now,
+        );
+        *sel = Selection::collapsed(end);
+    } else {
+        replace_range(doc, sel, history, range, text, now);
+    }
+}
+
+/// Backspace：选区非空删选区；否则删前一个字素（行首则删 `\n` 跨块合并）。
+pub fn backspace(
+    doc: &mut Document,
+    sel: &mut Selection,
+    history: &mut History,
+    now: std::time::Instant,
+) {
+    if !sel.is_empty() {
+        let range = sel.range();
+        delete_range(doc, sel, history, range, now);
+        return;
+    }
+    if sel.head == 0 {
+        return;
+    }
+    let start = cursor::left(doc, sel.head);
+    delete_range(doc, sel, history, start..sel.head, now);
+}
+
+/// Delete（向前删除）：选区非空删选区；否则删后一个字素。
+pub fn delete_forward(
+    doc: &mut Document,
+    sel: &mut Selection,
+    history: &mut History,
+    now: std::time::Instant,
+) {
+    if !sel.is_empty() {
+        let range = sel.range();
+        delete_range(doc, sel, history, range, now);
+        return;
+    }
+    let end = cursor::right(doc, sel.head);
+    if end == sel.head {
+        return;
+    }
+    delete_range(doc, sel, history, sel.head..end, now);
+}
+
+/// 用文本替换给定区间，整批记录事务（选区替换 / IME 提交共用）。
+pub fn replace_range(
+    doc: &mut Document,
+    sel: &mut Selection,
+    history: &mut History,
+    range: std::ops::Range<usize>,
+    text: &str,
+    now: std::time::Instant,
+) {
+    let removed = doc.delete(range.clone());
+    doc.insert(range.start, text);
+    history.record_batch(
+        vec![
+            RopeEdit::Delete {
+                range: range.clone(),
+                text: removed,
+            },
+            RopeEdit::Insert {
+                at: range.start,
+                text: text.to_string(),
+            },
+        ],
         CommandKind::Input,
         now,
     );
-    *cursor = end;
+    *sel = Selection::collapsed(range.start + text.len());
 }
 
-/// Backspace：删除前一个字素。在行首则删除 '\n'，Markdown 层面
-/// 自然实现跨块合并（`\n\n` 两次退格完成段间合并）。
-pub fn backspace(
+/// 删除区间并记录（退格/前删/剪切共用）。
+pub fn delete_range(
     doc: &mut Document,
-    cursor: &mut usize,
+    sel: &mut Selection,
     history: &mut History,
+    range: std::ops::Range<usize>,
     now: std::time::Instant,
 ) {
-    if *cursor == 0 {
-        return;
-    }
-    let start = cursor::left(doc, *cursor);
-    let removed = doc.delete(start..*cursor);
+    let start = range.start;
+    let removed = doc.delete(range.clone());
     history.record(
-        RopeEdit::Delete {
-            range: start..*cursor,
-            text: removed,
-        },
+        RopeEdit::Delete { range, text: removed },
         CommandKind::Delete,
         now,
     );
-    *cursor = start;
+    *sel = Selection::collapsed(start);
 }
 
-/// Enter：按块类型插入换行——段落/标题插空行分隔（新段落），
-/// 列表项/引用/代码块插单个换行（行级延续），空行插单个换行。
+/// 选区文本（复制用；塌缩时为空）。
+pub fn selection_text(doc: &Document, sel: &Selection) -> String {
+    doc.text_slice(sel.range())
+}
+
+/// 粘贴：替换选区或插入，文本可含换行（结构由解析器派生）。
+pub fn paste(
+    doc: &mut Document,
+    sel: &mut Selection,
+    history: &mut History,
+    text: &str,
+    now: std::time::Instant,
+) {
+    insert_text(doc, sel, history, text, now);
+}
+
+/// Enter（键盘命令状态机的块类型分支）：
+///
+/// * 段落/标题：插入空行分隔（新段落 / 结束标题）
+/// * 列表项：插入换行 + 下一项标记（有序项编号 +1；任务项新项未勾选）；
+///   空项（只有标记）上 Enter 退出列表
+/// * 引用：插入换行 + ">"；空引用行上 Enter 退出引用
+/// * 代码块：插入单个换行（续行）
+/// * 空行：插入单个换行
 pub fn enter(
     doc: &mut Document,
-    cursor: &mut usize,
+    sel: &mut Selection,
     history: &mut History,
     now: std::time::Instant,
 ) {
-    let newline = match doc.block_kind_at(*cursor) {
-        Some(kind) if kind.continues_with_newline() => "\n",
-        Some(_) => "\n\n",
-        None => "\n",
-    };
-    insert_text(doc, cursor, history, newline, now);
+    let head = sel.head;
+    let line = doc.line_of(head);
+    let line_start = doc.line_start(line);
+    let line_text = doc.text_slice(line_start..doc.line_end(line));
+
+    match doc.block_kind_at(head) {
+        Some(BlockKind::ListItem(marker)) => {
+            if let Some((_, prefix_len)) = parser::list_item_prefix(&line_text)
+                && line_text[prefix_len..].trim().is_empty()
+            {
+                // 空项：退出列表（删掉标记前缀，行回归普通文本）
+                delete_range(doc, sel, history, line_start..line_start + prefix_len, now);
+                return;
+            }
+            let continuation = list_continuation(marker.clone());
+            insert_text(doc, sel, history, &continuation, now);
+        }
+        Some(BlockKind::Quote) => {
+            let gt = line_text.find('>').unwrap_or(0);
+            let content = line_text[gt + 1..].trim();
+            if content.is_empty() {
+                // 空引用行：退出引用（删除 "> " 前缀）
+                let prefix_len = gt + 1
+                    + usize::from(line_text[gt + 1..].starts_with(' '));
+                delete_range(doc, sel, history, line_start..line_start + prefix_len, now);
+                return;
+            }
+            let mut continuation = String::from("\n>");
+            if line_text[gt + 1..].starts_with(' ') {
+                continuation.push(' ');
+            }
+            insert_text(doc, sel, history, &continuation, now);
+        }
+        Some(kind) if kind.continues_with_newline() => {
+            // 代码块：续行
+            insert_text(doc, sel, history, "\n", now);
+        }
+        Some(_) => {
+            // 段落/标题：空行分隔
+            insert_text(doc, sel, history, "\n\n", now);
+        }
+        None => {
+            // 空行：单换行
+            insert_text(doc, sel, history, "\n", now);
+        }
+    }
+}
+
+/// 列表项的续行标记（有序项编号 +1，任务项新项未勾选）。
+fn list_continuation(marker: ListMarker) -> String {
+    match marker {
+        ListMarker::Bullet(c) => format!("\n{c} "),
+        ListMarker::Ordered { number, delimiter } => format!("\n{}{} ", number + 1, delimiter),
+        ListMarker::Task { marker: c, .. } => format!("\n{c} [ ] "),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::history::History;
-    use nmd_core::BlockKind;
 
-    // 未来时刻序列：ms 单调递增即时间前进，且 duration_since 恒安全
     fn t(ms: u64) -> std::time::Instant {
         std::time::Instant::now() + std::time::Duration::from_millis(ms)
     }
 
     #[test]
-    fn backspace_deletes_previous_grapheme() {
-        let mut doc = Document::from_markdown("你好ab");
+    fn typing_over_selection_replaces_it() {
+        let mut doc = Document::from_markdown("甲乙丙");
         let mut hist = History::new();
-        let mut cursor = 6; // "好"之后
-        backspace(&mut doc, &mut cursor, &mut hist, t(0));
-        assert_eq!(doc.to_markdown(), "你ab");
-        assert_eq!(cursor, 3);
-        backspace(&mut doc, &mut cursor, &mut hist, t(100));
-        assert_eq!(doc.to_markdown(), "ab");
-        assert_eq!(cursor, 0);
-        // 文档首原地不动
-        backspace(&mut doc, &mut cursor, &mut hist, t(200));
-        assert_eq!(doc.to_markdown(), "ab");
+        let mut sel = Selection {
+            anchor: 0,
+            head: 6, // "甲乙"
+        };
+        insert_text(&mut doc, &mut sel, &mut hist, "X", t(0));
+        assert_eq!(doc.to_markdown(), "X丙");
+        assert_eq!(sel, Selection::collapsed(1));
     }
 
     #[test]
-    fn backspace_at_line_start_joins_blocks() {
-        let mut doc = Document::from_markdown("甲段\n\n乙段");
+    fn backspace_and_delete_forward_on_selection() {
+        let mut doc = Document::from_markdown("甲乙丙");
         let mut hist = History::new();
-        let mut cursor = 8; // "乙段" 行首（块首）
-        backspace(&mut doc, &mut cursor, &mut hist, t(0));
-        // 删掉一个 '\n' → Markdown 软换行 → 两个段落合并为一块
-        assert_eq!(doc.to_markdown(), "甲段\n乙段");
-        assert_eq!(doc.block_count(), 1);
-        assert_eq!(cursor, 7);
-        backspace(&mut doc, &mut cursor, &mut hist, t(100));
-        assert_eq!(doc.to_markdown(), "甲段乙段");
-        assert_eq!(cursor, 6);
-        doc.check_invariants();
+        let mut sel = Selection {
+            anchor: 0,
+            head: 6,
+        };
+        delete_forward(&mut doc, &mut sel, &mut hist, t(0));
+        assert_eq!(doc.to_markdown(), "丙");
+        assert_eq!(sel, Selection::collapsed(0));
+        // 撤销恢复
+        hist.undo(&mut doc);
+        assert_eq!(doc.to_markdown(), "甲乙丙");
     }
 
     #[test]
-    fn enter_splits_paragraph_with_blank_line() {
-        let mut doc = Document::from_markdown("甲乙");
+    fn selection_movement_extend_and_collapse() {
+        let mut doc = Document::from_markdown("甲乙\n丙丁");
+        let mut sel = Selection::collapsed(0);
+        move_right(&doc, &mut sel, true);
+        move_right(&doc, &mut sel, true);
+        assert_eq!(sel.range(), 0..6);
+        // 不按 shift：塌缩
+        move_right(&doc, &mut sel, false);
+        assert_eq!(sel, Selection::collapsed(7)); // 行尾 → 下一行行首
+        // shift 反向：head 越过 anchor
+        move_left(&doc, &mut sel, true);
+        move_left(&doc, &mut sel, true);
+        move_left(&doc, &mut sel, true);
+        assert_eq!(sel.range(), 0..7);
+        assert!(sel.is_reversed());
+        select_all(&doc, &mut sel);
+        assert_eq!(sel.range(), 0..doc.len_bytes());
+    }
+
+    #[test]
+    fn word_movement() {
+        let doc = Document::from_markdown("hello 世界x foo");
+        // hello=0..5 ' '=5 世界=6..12 x=12..13 ' '=13 foo=14..17
+        // UAX-29：拉丁词按词分界，汉字逐字分界
+        let mut sel = Selection::collapsed(17);
+        move_word_left(&doc, &mut sel, false);
+        assert_eq!(sel.head, 14); // foo 首（跳过空格）
+        move_word_left(&doc, &mut sel, false);
+        assert_eq!(sel.head, 12); // x 首
+        move_word_left(&doc, &mut sel, false);
+        assert_eq!(sel.head, 9); // 界 首
+        move_word_left(&doc, &mut sel, false);
+        assert_eq!(sel.head, 6); // 世 首（跳过空格）
+        move_word_right(&doc, &mut sel, false);
+        assert_eq!(sel.head, 9);
+        move_word_right(&doc, &mut sel, false);
+        assert_eq!(sel.head, 12);
+        move_word_right(&doc, &mut sel, false);
+        assert_eq!(sel.head, 13); // x 尾
+        move_word_right(&doc, &mut sel, false);
+        assert_eq!(sel.head, 17); // 跳过空格到 foo 尾（文档末）
+    }
+
+    #[test]
+    fn enter_continues_bullet_list() {
+        let mut doc = Document::from_markdown("- 甲");
         let mut hist = History::new();
-        let mut cursor = 3; // "甲"之后
-        enter(&mut doc, &mut cursor, &mut hist, t(0));
-        assert_eq!(doc.to_markdown(), "甲\n\n乙");
+        let mut sel = Selection::collapsed(5); // "- 甲" = 1+1+3
+        enter(&mut doc, &mut sel, &mut hist, t(0));
+        assert_eq!(doc.to_markdown(), "- 甲\n- ");
         assert_eq!(doc.block_count(), 2);
-        assert_eq!(cursor, 5); // 新段行首
-        doc.check_invariants();
     }
 
     #[test]
-    fn enter_semantics_per_block_kind() {
-        // 列表项：单换行
-        let mut doc = Document::from_markdown("- 项");
+    fn enter_on_empty_item_exits_list() {
+        let mut doc = Document::from_markdown("- 甲\n- ");
         let mut hist = History::new();
-        let mut cursor = 5; // "- 项" = 5 字节
-        enter(&mut doc, &mut cursor, &mut hist, t(0));
-        assert_eq!(doc.to_markdown(), "- 项\n");
-        assert_eq!(cursor, 6);
+        let mut sel = Selection::collapsed(doc.len_bytes());
+        enter(&mut doc, &mut sel, &mut hist, t(0));
+        assert_eq!(doc.to_markdown(), "- 甲\n");
+        assert_eq!(doc.block_count(), 1);
+    }
 
-        // 代码块：单换行
-        let mut doc = Document::from_markdown("```\ncode\n```");
+    #[test]
+    fn enter_continues_ordered_list_with_increment() {
+        let mut doc = Document::from_markdown("1. 首项");
         let mut hist = History::new();
-        let mut cursor = 9; // code 行内
-        enter(&mut doc, &mut cursor, &mut hist, t(0));
-        assert_eq!(doc.to_markdown(), "```\ncode\n\n```");
-        assert_eq!(doc.block_kind_at(11), Some(&BlockKind::CodeBlock { info: None }));
+        let mut sel = Selection::collapsed(doc.len_bytes());
+        enter(&mut doc, &mut sel, &mut hist, t(0));
+        assert_eq!(doc.to_markdown(), "1. 首项\n2. ");
+    }
 
-        // 标题末尾：空行分隔（标题结束、新段落）
-        let mut doc = Document::from_markdown("# 标题");
+    #[test]
+    fn enter_continues_task_as_unchecked() {
+        let mut doc = Document::from_markdown("- [x] 已办");
         let mut hist = History::new();
-        let mut cursor = 8; // "# 标题" = 8 字节
-        enter(&mut doc, &mut cursor, &mut hist, t(0));
-        assert_eq!(doc.to_markdown(), "# 标题\n\n");
-        assert_eq!(doc.block_kind_at(0), Some(&BlockKind::Heading { level: 1 }));
+        let mut sel = Selection::collapsed(doc.len_bytes());
+        enter(&mut doc, &mut sel, &mut hist, t(0));
+        assert_eq!(doc.to_markdown(), "- [x] 已办\n- [ ] ");
+    }
+
+    #[test]
+    fn enter_continues_quote_and_exits_on_empty_line() {
+        let mut doc = Document::from_markdown("> 引言");
+        let mut hist = History::new();
+        let mut sel = Selection::collapsed(doc.len_bytes());
+        enter(&mut doc, &mut sel, &mut hist, t(0));
+        assert_eq!(doc.to_markdown(), "> 引言\n> ");
+        assert_eq!(doc.block_count(), 1);
+
+        // 再按 Enter（行内容只有 ">"）→ 退出引用
+        enter(&mut doc, &mut sel, &mut hist, t(100));
+        assert_eq!(doc.to_markdown(), "> 引言\n");
+        assert_eq!(doc.block_count(), 1);
+    }
+
+    #[test]
+    fn paste_replaces_selection() {
+        let mut doc = Document::from_markdown("甲乙\n丙丁");
+        let mut hist = History::new();
+        let mut sel = Selection {
+            anchor: 0,
+            head: 6,
+        };
+        paste(&mut doc, &mut sel, &mut hist, "XY", t(0));
+        assert_eq!(doc.to_markdown(), "XY\n丙丁");
+        // 粘贴含换行文本 → 结构由解析器派生
+        paste(&mut doc, &mut sel, &mut hist, "\n\n新段", t(100));
+        assert_eq!(doc.to_markdown(), "XY\n\n新段\n丙丁");
+        doc.check_invariants();
     }
 }

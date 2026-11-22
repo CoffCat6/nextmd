@@ -15,9 +15,14 @@ use gpui::{
 };
 use ime_sandbox::ImeSandbox;
 use nmd_ui::block_prototype::{
-    Backspace as BlockBackspace, BlockPrototype, Down as BlockDown, End as BlockEnd, Enter,
-    Home as BlockHome, Left as BlockLeft, Redo as BlockRedo, Right as BlockRight,
-    Undo as BlockUndo, Up as BlockUp,
+    Backspace as BlockBackspace, BlockPrototype, Copy as BlockCopy, Cut as BlockCut,
+    DeleteForward as BlockDelete, Down as BlockDown, End as BlockEnd, Enter, Home as BlockHome,
+    Left as BlockLeft, Paste as BlockPaste, Redo as BlockRedo, Right as BlockRight,
+    SelectAll as BlockSelectAll, SelectDown as BlockSelectDown, SelectEnd as BlockSelectEnd,
+    SelectHome as BlockSelectHome, SelectLeft as BlockSelectLeft, SelectRight as BlockSelectRight,
+    SelectUp as BlockSelectUp, SelectWordLeft as BlockSelectWordLeft,
+    SelectWordRight as BlockSelectWordRight, Undo as BlockUndo, Up as BlockUp,
+    WordLeft as BlockWordLeft, WordRight as BlockWordRight,
 };
 
 fn main() {
@@ -30,6 +35,13 @@ fn main() {
             KeyBinding::new("right", ime_sandbox::Right, Some("TextInput")),
             KeyBinding::new("shift-left", ime_sandbox::SelectLeft, Some("TextInput")),
             KeyBinding::new("shift-right", ime_sandbox::SelectRight, Some("TextInput")),
+            // 块编辑器的选区键位
+            KeyBinding::new("shift-left", BlockSelectLeft, Some("BlockEditor")),
+            KeyBinding::new("shift-right", BlockSelectRight, Some("BlockEditor")),
+            KeyBinding::new("shift-up", BlockSelectUp, Some("BlockEditor")),
+            KeyBinding::new("shift-down", BlockSelectDown, Some("BlockEditor")),
+            KeyBinding::new("shift-home", BlockSelectHome, Some("BlockEditor")),
+            KeyBinding::new("shift-end", BlockSelectEnd, Some("BlockEditor")),
             KeyBinding::new("ctrl-a", ime_sandbox::SelectAll, Some("TextInput")),
             KeyBinding::new("ctrl-v", ime_sandbox::Paste, Some("TextInput")),
             KeyBinding::new("ctrl-c", ime_sandbox::Copy, Some("TextInput")),
@@ -48,6 +60,15 @@ fn main() {
             KeyBinding::new("ctrl-z", BlockUndo, Some("BlockEditor")),
             KeyBinding::new("ctrl-y", BlockRedo, Some("BlockEditor")),
             KeyBinding::new("ctrl-shift-z", BlockRedo, Some("BlockEditor")),
+            KeyBinding::new("delete", BlockDelete, Some("BlockEditor")),
+            KeyBinding::new("ctrl-left", BlockWordLeft, Some("BlockEditor")),
+            KeyBinding::new("ctrl-right", BlockWordRight, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-left", BlockSelectWordLeft, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-right", BlockSelectWordRight, Some("BlockEditor")),
+            KeyBinding::new("ctrl-a", BlockSelectAll, Some("BlockEditor")),
+            KeyBinding::new("ctrl-c", BlockCopy, Some("BlockEditor")),
+            KeyBinding::new("ctrl-x", BlockCut, Some("BlockEditor")),
+            KeyBinding::new("ctrl-v", BlockPaste, Some("BlockEditor")),
             // 通用
             KeyBinding::new("ctrl-q", ime_sandbox::Quit, None),
         ]);

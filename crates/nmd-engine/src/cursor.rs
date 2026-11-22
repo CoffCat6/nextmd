@@ -75,6 +75,51 @@ pub fn down(doc: &Document, offset: usize, target_col: usize) -> usize {
     }
 }
 
+/// Ctrl+←：退到行内上一个词界（光标在词首则到再上一词首）；
+/// 行首跨到上一行行尾；文档首原地不动。
+pub fn word_left(doc: &Document, offset: usize) -> usize {
+    if offset == 0 {
+        return 0;
+    }
+    let line = doc.line_of(offset);
+    let line_start = doc.line_start(line);
+    if offset == line_start {
+        return offset - 1;
+    }
+    let text = doc.text_slice(line_start..doc.line_end(line));
+    let local = offset - line_start;
+    let mut bounds: Vec<usize> = text.split_word_bound_indices().map(|(i, _)| i).collect();
+    bounds.push(text.len());
+    // 取最近的非空白词界（词首起退时跳过空格，对齐主流编辑器）
+    let target = bounds
+        .iter()
+        .rev()
+        .find(|&&b| b < local && !text[b..local].trim().is_empty())
+        .copied()
+        .unwrap_or(0);
+    line_start + target
+}
+
+/// Ctrl+→：进到行内下一个词界；行尾跨到下一行行首；文档末原地不动。
+pub fn word_right(doc: &Document, offset: usize) -> usize {
+    if offset >= doc.len_bytes() {
+        return offset;
+    }
+    let line = doc.line_of(offset);
+    let line_end = doc.line_end(line);
+    if offset >= line_end {
+        return offset + 1;
+    }
+    let text = doc.text_slice(doc.line_start(line)..line_end);
+    let local = offset - doc.line_start(line);
+    let target = text
+        .split_word_bound_indices()
+        .map(|(i, _)| i)
+        .find(|&b| b > local && !text[local..b].trim().is_empty())
+        .unwrap_or(text.len());
+    doc.line_start(line) + target
+}
+
 /// Home：行首。
 pub fn line_start(doc: &Document, offset: usize) -> usize {
     doc.line_start(doc.line_of(offset))

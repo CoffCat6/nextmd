@@ -131,6 +131,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Selection;
 
     // 未来时刻序列：ms 单调递增即时间前进，且 duration_since 恒安全
     fn t(ms: u64) -> Instant {
@@ -141,8 +142,8 @@ mod tests {
     fn undo_redo_roundtrip_restores_text() {
         let mut doc = Document::from_markdown("甲段");
         let mut hist = History::new();
-        let mut cursor = 6;
-        crate::commands::insert_text(&mut doc, &mut cursor, &mut hist, "乙段", t(100));
+        let mut sel = Selection::collapsed(6);
+        crate::commands::insert_text(&mut doc, &mut sel, &mut hist, "乙段", t(100));
         assert_eq!(doc.to_markdown(), "甲段乙段");
         assert_eq!(hist.undo(&mut doc), Some(6));
         assert_eq!(doc.to_markdown(), "甲段");
@@ -154,10 +155,10 @@ mod tests {
     fn grouping_same_kind_within_window() {
         let mut doc = Document::from_markdown("");
         let mut hist = History::new();
-        let mut cursor = 0;
-        crate::commands::insert_text(&mut doc, &mut cursor, &mut hist, "你", t(0));
-        crate::commands::insert_text(&mut doc, &mut cursor, &mut hist, "好", t(500));
-        crate::commands::insert_text(&mut doc, &mut cursor, &mut hist, "吗", t(799));
+        let mut sel = Selection::collapsed(0);
+        crate::commands::insert_text(&mut doc, &mut sel, &mut hist, "你", t(0));
+        crate::commands::insert_text(&mut doc, &mut sel, &mut hist, "好", t(500));
+        crate::commands::insert_text(&mut doc, &mut sel, &mut hist, "吗", t(799));
         // 800ms 窗口内同类型 → 一个事务，一次撤销全撤
         assert_eq!(hist.undo(&mut doc), Some(0));
         assert_eq!(doc.to_markdown(), "");
@@ -169,11 +170,11 @@ mod tests {
     fn kind_switch_and_timeout_start_new_transaction() {
         let mut doc = Document::from_markdown("ab");
         let mut hist = History::new();
-        let mut cursor = 2;
-        crate::commands::insert_text(&mut doc, &mut cursor, &mut hist, "x", t(0));
-        crate::commands::backspace(&mut doc, &mut cursor, &mut hist, t(100)); // 类型切换
-        crate::commands::insert_text(&mut doc, &mut cursor, &mut hist, "y", t(200));
-        crate::commands::insert_text(&mut doc, &mut cursor, &mut hist, "z", t(1200)); // 超时
+        let mut sel = Selection::collapsed(2);
+        crate::commands::insert_text(&mut doc, &mut sel, &mut hist, "x", t(0));
+        crate::commands::backspace(&mut doc, &mut sel, &mut hist, t(100)); // 类型切换
+        crate::commands::insert_text(&mut doc, &mut sel, &mut hist, "y", t(200));
+        crate::commands::insert_text(&mut doc, &mut sel, &mut hist, "z", t(1200)); // 超时
         assert_eq!(doc.to_markdown(), "abyz");
         // 四个事务：[x 输入] [x 退格] [y 输入] [z 输入（超时）]
         hist.undo(&mut doc);
@@ -190,26 +191,26 @@ mod tests {
     fn backspace_group_undoes_word() {
         let mut doc = Document::from_markdown("中文ab");
         let mut hist = History::new();
-        let mut cursor = 8; // "ab" 末尾（中=3 文=3 a=1 b=1）
-        crate::commands::backspace(&mut doc, &mut cursor, &mut hist, t(0));
-        crate::commands::backspace(&mut doc, &mut cursor, &mut hist, t(300));
+        let mut sel = Selection::collapsed(8); // "ab" 末尾（中=3 文=3 a=1 b=1）
+        crate::commands::backspace(&mut doc, &mut sel, &mut hist, t(0));
+        crate::commands::backspace(&mut doc, &mut sel, &mut hist, t(300));
         assert_eq!(doc.to_markdown(), "中文");
-        assert_eq!(cursor, 6);
+        assert_eq!(sel.head, 6);
         // 撤销把锚点回写给光标（UI 层同此约定）
-        cursor = hist.undo(&mut doc).unwrap();
+        sel = Selection::collapsed(hist.undo(&mut doc).unwrap());
         assert_eq!(doc.to_markdown(), "中文ab");
-        assert_eq!(cursor, 8);
+        assert_eq!(sel.head, 8);
     }
 
     #[test]
     fn new_edit_clears_redo_branch() {
         let mut doc = Document::from_markdown("");
         let mut hist = History::new();
-        let mut cursor = 0;
-        crate::commands::insert_text(&mut doc, &mut cursor, &mut hist, "甲", t(0));
-        cursor = hist.undo(&mut doc).unwrap(); // 撤销锚点回写光标
+        let mut sel = Selection::collapsed(0);
+        crate::commands::insert_text(&mut doc, &mut sel, &mut hist, "甲", t(0));
+        sel = Selection::collapsed(hist.undo(&mut doc).unwrap()); // 撤销锚点回写光标
         assert!(hist.can_redo());
-        crate::commands::insert_text(&mut doc, &mut cursor, &mut hist, "乙", t(100));
+        crate::commands::insert_text(&mut doc, &mut sel, &mut hist, "乙", t(100));
         assert!(!hist.can_redo());
         assert_eq!(doc.to_markdown(), "乙");
     }
@@ -218,11 +219,11 @@ mod tests {
     fn undo_across_structural_edit_restores_blocks() {
         let mut doc = Document::from_markdown("一段");
         let mut hist = History::new();
-        let mut cursor = 6;
+        let mut sel = Selection::collapsed(6);
         // Enter（Input）拆成两段 + 空行
-        crate::commands::insert_text(&mut doc, &mut cursor, &mut hist, "\n\n", t(0));
+        crate::commands::insert_text(&mut doc, &mut sel, &mut hist, "\n\n", t(0));
         assert_eq!(doc.block_count(), 1); // 尾部空行不产生块
-        crate::commands::insert_text(&mut doc, &mut cursor, &mut hist, "二段", t(100));
+        crate::commands::insert_text(&mut doc, &mut sel, &mut hist, "二段", t(100));
         assert_eq!(doc.block_count(), 2);
         hist.undo(&mut doc); // 撤"二段"
         assert_eq!(doc.block_count(), 1);

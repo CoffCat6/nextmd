@@ -1,28 +1,32 @@
-//! M1 块编辑器视图（W4-5 阶段）。
+//! M1 块编辑器视图（W6-8：选区 + 键盘命令状态机接入）。
 //!
-//! W3 原型的演进：文档迁移到 nmd-core 的 Rope + 块映射模型后，本视图
-//! 改为 **行级渲染**——每行按所属块的类型取样式（标题字号/加粗、引用
-//! 缩进斜体、代码块等宽底色、分割线绘制横线），光标与 IME 全部工作在
-//! 全局坐标上；IME 的文本域是活动块（W2 沙盒方案在块模型上的推广）。
+//! 文档迁移到 nmd-core 的 Rope + 块映射模型后，本视图为 **行级渲染**：
+//! 每行按所属块的类型取样式（标题字号/加粗、引用缩进斜体、代码块等宽
+//! 底色、分割线绘制横线），选区/光标/IME 全部工作在全局坐标上；IME 的
+//! 文本域是活动块（W2 沙盒方案在块模型上的推广）。
 //!
-//! 编辑命令全部经 nmd-engine（含事务记录），Ctrl+Z/Y 撤销重做可用。
+//! 编辑命令全部经 nmd-engine（含事务记录）：选区移动、词级移动、
+//! 鼠标拖选、剪贴板、列表/引用自动续项、Ctrl+Z/Y 撤销重做。
 
 use std::ops::Range;
 
 use gpui::{
-    point, px, relative, rgba, size, App, Bounds, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
-    InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels,
-    Point, Render, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle,
-    Window, actions, div, fill, prelude::*, rgb,
+    point, px, relative, rgba, size, App, Bounds, ClipboardItem, Context, CursorStyle, Element,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
+    GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString,
+    Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, prelude::*, rgb,
 };
 use nmd_core::{BlockKind, Document};
-use nmd_engine::{History, commands, cursor};
+use nmd_engine::{History, Selection, commands, cursor};
 
 actions!(
     block_editor,
     [
-        Backspace, Enter, Left, Right, Up, Down, Home, End, Undo, Redo,
+        Backspace, DeleteForward, Enter, Left, Right, Up, Down, Home, End,
+        WordLeft, WordRight, SelectLeft, SelectRight, SelectUp, SelectDown,
+        SelectHome, SelectEnd, SelectWordLeft, SelectWordRight, SelectAll,
+        Copy, Cut, Paste, Undo, Redo,
     ]
 );
 
@@ -35,6 +39,7 @@ const MUTED: u32 = 0x9399b2;
 const BLUE: u32 = 0x89b4fa;
 const GREEN: u32 = 0xa6e3a1;
 const OVERLAY: u32 = 0x6c7086;
+const SELECTION: u32 = 0x89b4fa30;
 
 const LINE_GAP: f32 = 10.;
 /// 代码块等宽字体（中英混排；M2 设置面板可配）
@@ -50,17 +55,19 @@ pub fn ime_backend() -> &'static str {
 
 /// 块编辑器视图。
 ///
-/// 状态不变量：`cursor` 是全文 Rope 上的全局字节偏移（字符边界），
+/// 状态不变量：选区两端都是全文 Rope 上的全局字节偏移（字符边界），
 /// 块结构由文档派生，视图不持有第二份坐标系统。
 pub struct BlockPrototype {
     doc: Document,
     history: History,
     focus: FocusHandle,
-    cursor: usize,
+    sel: Selection,
     /// ↑/↓ 跨行时的期望列（字符数；水平移动/输入后刷新）。
     desired_col: usize,
     /// IME 组词区间（全局字节偏移）。
     marked_range: Option<Range<usize>>,
+    /// 鼠标拖选中。
+    is_selecting: bool,
     /// 每行布局缓存（prepaint/paint 阶段刷新，按全文行号索引）。
     entries: Vec<LineEntry>,
 }
@@ -83,9 +90,10 @@ impl BlockPrototype {
             ),
             history: History::new(),
             focus: cx.focus_handle(),
-            cursor: 0,
+            sel: Selection::collapsed(0),
             desired_col: 0,
             marked_range: None,
+            is_selecting: false,
             entries: Vec::new(),
         }
     }
@@ -93,7 +101,7 @@ impl BlockPrototype {
     // ---- 状态一致性 ----
 
     fn sync_col(&mut self) {
-        self.desired_col = cursor::col_of(&self.doc, self.cursor);
+        self.desired_col = cursor::col_of(&self.doc, self.sel.head);
     }
 
     /// 组词中移动光标时，preedit 文本保留为普通文本。
@@ -101,60 +109,138 @@ impl BlockPrototype {
         self.marked_range = None;
     }
 
-    fn clamp_cursor(&mut self) {
-        self.cursor = self.cursor.min(self.doc.len_bytes());
+    fn clamp_sel(&mut self) {
+        let len = self.doc.len_bytes();
+        self.sel.anchor = self.sel.anchor.min(len);
+        self.sel.head = self.sel.head.min(len);
     }
 
-    // ---- 键盘命令 ----
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
+    // ---- 移动 ----
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        self.cursor = cursor::left(&self.doc, self.cursor);
+        commands::move_left(&self.doc, &mut self.sel, false);
         self.sync_col();
         cx.notify();
     }
 
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        self.cursor = cursor::right(&self.doc, self.cursor);
+        commands::move_right(&self.doc, &mut self.sel, false);
         self.sync_col();
         cx.notify();
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        self.cursor = cursor::up(&self.doc, self.cursor, self.desired_col);
+        commands::move_up(&self.doc, &mut self.sel, self.desired_col, false);
         cx.notify();
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        self.cursor = cursor::down(&self.doc, self.cursor, self.desired_col);
+        commands::move_down(&self.doc, &mut self.sel, self.desired_col, false);
         cx.notify();
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        self.cursor = cursor::line_start(&self.doc, self.cursor);
+        commands::move_home(&self.doc, &mut self.sel, false);
         self.sync_col();
         cx.notify();
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        self.cursor = cursor::line_end(&self.doc, self.cursor);
+        commands::move_end(&self.doc, &mut self.sel, false);
         self.sync_col();
         cx.notify();
     }
 
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_mark();
+        commands::move_word_left(&self.doc, &mut self.sel, false);
+        self.sync_col();
+        cx.notify();
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_mark();
+        commands::move_word_right(&self.doc, &mut self.sel, false);
+        self.sync_col();
+        cx.notify();
+    }
+
+    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        commands::move_left(&self.doc, &mut self.sel, true);
+        self.sync_col();
+        cx.notify();
+    }
+
+    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        commands::move_right(&self.doc, &mut self.sel, true);
+        self.sync_col();
+        cx.notify();
+    }
+
+    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        commands::move_up(&self.doc, &mut self.sel, self.desired_col, true);
+        cx.notify();
+    }
+
+    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        commands::move_down(&self.doc, &mut self.sel, self.desired_col, true);
+        cx.notify();
+    }
+
+    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        commands::move_home(&self.doc, &mut self.sel, true);
+        self.sync_col();
+        cx.notify();
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        commands::move_end(&self.doc, &mut self.sel, true);
+        self.sync_col();
+        cx.notify();
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        commands::move_word_left(&self.doc, &mut self.sel, true);
+        self.sync_col();
+        cx.notify();
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        commands::move_word_right(&self.doc, &mut self.sel, true);
+        self.sync_col();
+        cx.notify();
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        commands::select_all(&self.doc, &mut self.sel);
+        cx.notify();
+    }
+
+    // ---- 编辑 ----
+
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        commands::backspace(
-            &mut self.doc,
-            &mut self.cursor,
-            &mut self.history,
-            std::time::Instant::now(),
-        );
+        let now = self.now();
+        commands::backspace(&mut self.doc, &mut self.sel, &mut self.history, now);
+        self.sync_col();
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    fn delete_forward(&mut self, _: &DeleteForward, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_mark();
+        let now = self.now();
+        commands::delete_forward(&mut self.doc, &mut self.sel, &mut self.history, now);
         self.sync_col();
         window.invalidate_character_coordinates();
         cx.notify();
@@ -162,12 +248,8 @@ impl BlockPrototype {
 
     fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        commands::enter(
-            &mut self.doc,
-            &mut self.cursor,
-            &mut self.history,
-            std::time::Instant::now(),
-        );
+        let now = self.now();
+        commands::enter(&mut self.doc, &mut self.sel, &mut self.history, now);
         self.sync_col();
         window.invalidate_character_coordinates();
         cx.notify();
@@ -176,8 +258,8 @@ impl BlockPrototype {
     fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(anchor) = self.history.undo(&mut self.doc) {
             self.commit_mark();
-            self.cursor = anchor;
-            self.clamp_cursor();
+            self.sel = Selection::collapsed(anchor);
+            self.clamp_sel();
             self.sync_col();
             window.invalidate_character_coordinates();
             cx.notify();
@@ -187,12 +269,48 @@ impl BlockPrototype {
     fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(anchor) = self.history.redo(&mut self.doc) {
             self.commit_mark();
-            self.cursor = anchor;
-            self.clamp_cursor();
+            self.sel = Selection::collapsed(anchor);
+            self.clamp_sel();
             self.sync_col();
             window.invalidate_character_coordinates();
             cx.notify();
         }
+    }
+
+    // ---- 剪贴板 ----
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let text = commands::selection_text(&self.doc, &self.sel);
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        let text = commands::selection_text(&self.doc, &self.sel);
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.commit_mark();
+        let range = self.sel.range();
+        let now = self.now();
+        commands::delete_range(&mut self.doc, &mut self.sel, &mut self.history, range, now);
+        self.sync_col();
+        cx.notify();
+    }
+
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        self.commit_mark();
+        let now = self.now();
+        commands::paste(&mut self.doc, &mut self.sel, &mut self.history, &text, now);
+        self.clamp_sel();
+        self.sync_col();
+        window.invalidate_character_coordinates();
+        cx.notify();
     }
 
     /// 直输字符（拉丁/数字/标点）；有键位绑定的按键不会走到这里。
@@ -208,30 +326,46 @@ impl BlockPrototype {
         if text.chars().any(char::is_control) {
             return;
         }
-        commands::insert_text(
-            &mut self.doc,
-            &mut self.cursor,
-            &mut self.history,
-            &text,
-            std::time::Instant::now(),
-        );
+        let now = self.now();
+        commands::insert_text(&mut self.doc, &mut self.sel, &mut self.history, &text, now);
         self.sync_col();
         window.invalidate_character_coordinates();
         cx.stop_propagation();
         cx.notify();
     }
 
-    /// 点击命中：按 y 定位行，再按 x 定位偏移（字素边界）。
+    // ---- 鼠标 ----
+
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(line) = self.hit_line(event.position) else {
             return;
         };
         let offset = self.offset_at_point_in_line(event.position, line);
         self.commit_mark();
-        self.cursor = offset;
+        if event.modifiers.shift {
+            self.sel.head = offset;
+        } else {
+            self.sel = Selection::collapsed(offset);
+            self.is_selecting = true;
+        }
         self.sync_col();
         window.focus(&self.focus.clone());
         cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_selecting {
+            return;
+        }
+        if let Some(line) = self.hit_line(event.position) {
+            self.sel.head = self.offset_at_point_in_line(event.position, line);
+            self.sync_col();
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.is_selecting = false;
     }
 
     fn hit_line(&self, position: Point<Pixels>) -> Option<usize> {
@@ -268,12 +402,12 @@ impl BlockPrototype {
     /// IME 文本域：(基准全局偏移, 域文本)。光标在块内时域为该块，
     /// 在空行（分隔区）时域为空文本、基准即光标位置。
     fn ime_domain(&self) -> (usize, String) {
-        match self.doc.block_at(self.cursor) {
+        match self.doc.block_at(self.sel.head) {
             Some(index) => {
                 let base = self.doc.block(index).start;
                 (base, self.doc.block_text(index))
             }
-            None => (self.cursor, String::new()),
+            None => (self.sel.head, String::new()),
         }
     }
 
@@ -294,10 +428,7 @@ impl BlockPrototype {
     /// 全局字节偏移 → 域内 UTF-16 偏移（越界钳到域末）。
     fn offset_to_utf16(&self, base: usize, text: &str, offset: usize) -> usize {
         let offset = offset.min(base + text.len());
-        text[..offset - base]
-            .chars()
-            .map(char::len_utf16)
-            .sum()
+        text[..offset - base].chars().map(char::len_utf16).sum()
     }
 
     fn range_to_utf16(&self, base: usize, text: &str, range: &Range<usize>) -> Range<usize> {
@@ -313,29 +444,6 @@ impl BlockPrototype {
     ) -> Range<usize> {
         self.offset_from_utf16(base, text, range_utf16.start)
             ..self.offset_from_utf16(base, text, range_utf16.end)
-    }
-
-    /// 用新文本替换全局区间并整批记录事务（IME 提交/替换共用）。
-    fn replace_global_range(&mut self, range: Range<usize>, new_text: &str) {
-        let removed = self.doc.delete(range.clone());
-        self.doc.insert(range.start, new_text);
-        self.history.record_batch(
-            vec![
-                nmd_engine::RopeEdit::Delete {
-                    range: range.clone(),
-                    text: removed,
-                },
-                nmd_engine::RopeEdit::Insert {
-                    at: range.start,
-                    text: new_text.to_string(),
-                },
-            ],
-            nmd_engine::CommandKind::Input,
-            std::time::Instant::now(),
-        );
-        self.cursor = range.start + new_text.len();
-        self.clamp_cursor();
-        self.sync_col();
     }
 }
 
@@ -366,10 +474,11 @@ impl EntityInputHandler for BlockPrototype {
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         let (base, text) = self.ime_domain();
-        let local = self.offset_to_utf16(base, &text, self.cursor);
+        let range = self.sel.range();
+        let local = self.range_to_utf16(base, &text, &range);
         Some(UTF16Selection {
-            range: local..local,
-            reversed: false,
+            range: local,
+            reversed: self.sel.is_reversed(),
         })
     }
 
@@ -400,9 +509,12 @@ impl EntityInputHandler for BlockPrototype {
             .as_ref()
             .map(|range| self.range_from_utf16(base, &text, range))
             .or(self.marked_range.clone())
-            .unwrap_or(self.cursor..self.cursor);
-        self.replace_global_range(range, new_text);
-        self.marked_range = None;
+            .unwrap_or_else(|| self.sel.range());
+        self.commit_mark();
+        let now = self.now();
+        commands::replace_range(&mut self.doc, &mut self.sel, &mut self.history, range, new_text, now);
+        self.clamp_sel();
+        self.sync_col();
         window.invalidate_character_coordinates();
         cx.notify();
     }
@@ -420,17 +532,26 @@ impl EntityInputHandler for BlockPrototype {
             .as_ref()
             .map(|range| self.range_from_utf16(base, &text, range))
             .or(self.marked_range.clone())
-            .unwrap_or(self.cursor..self.cursor);
-        self.replace_global_range(range.clone(), new_text);
+            .unwrap_or_else(|| self.sel.range());
+        let now = self.now();
+        commands::replace_range(
+            &mut self.doc,
+            &mut self.sel,
+            &mut self.history,
+            range.clone(),
+            new_text,
+            now,
+        );
         self.marked_range = if new_text.is_empty() {
             None
         } else {
             Some(range.start..range.start + new_text.len())
         };
         if let Some(selected) = new_selected_range_utf16 {
-            self.cursor = range.start + self.offset_from_utf16(base, &text, selected.start);
-            self.clamp_cursor();
+            self.sel.head = range.start + self.offset_from_utf16(base, &text, selected.start);
+            self.clamp_sel();
         }
+        self.sync_col();
         window.invalidate_character_coordinates();
         cx.notify();
     }
@@ -446,7 +567,9 @@ impl EntityInputHandler for BlockPrototype {
         let (base, text) = self.ime_domain();
         let range = self.range_from_utf16(base, &text, &range_utf16);
         let start_line = self.doc.line_of(range.start.min(self.doc.len_bytes()));
-        let end_line = self.doc.line_of(range.end.saturating_sub(1).min(self.doc.len_bytes()));
+        let end_line = self
+            .doc
+            .line_of(range.end.saturating_sub(1).min(self.doc.len_bytes()));
         let entry0 = self.entries.get(start_line)?;
         let entry1 = self.entries.get(end_line)?;
         let shaped0 = entry0.shaped.as_ref()?;
@@ -463,7 +586,10 @@ impl EntityInputHandler for BlockPrototype {
         };
         Some(Bounds::from_corners(
             point(entry0.origin.x + x0, entry0.origin.y),
-            point(entry1.origin.x + x1, entry1.origin.y + line_height_of(entry1.font_size)),
+            point(
+                entry1.origin.x + x1,
+                entry1.origin.y + line_height_of(entry1.font_size),
+            ),
         ))
     }
 
@@ -484,15 +610,26 @@ impl EntityInputHandler for BlockPrototype {
 
 impl Render for BlockPrototype {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let line = self.doc.line_of(self.cursor);
-        let status = format!(
-            "行 {}/{} · 列 {} · 块 {}/{}",
-            line + 1,
-            self.doc.line_count(),
-            self.desired_col,
-            self.doc.block_at(self.cursor).map_or(0, |b| b + 1),
-            self.doc.block_count(),
-        );
+        let line = self.doc.line_of(self.sel.head.min(self.doc.len_bytes()));
+        let selection_len = self.sel.range().count();
+        let status = if self.sel.is_empty() {
+            format!(
+                "行 {}/{} · 列 {} · 块 {}/{}",
+                line + 1,
+                self.doc.line_count(),
+                self.desired_col,
+                self.doc.block_at(self.sel.head).map_or(0, |b| b + 1),
+                self.doc.block_count(),
+            )
+        } else {
+            format!(
+                "行 {}/{} · 已选 {selection_len} 字符 · 块 {}/{}",
+                line + 1,
+                self.doc.line_count(),
+                self.doc.block_at(self.sel.head).map_or(0, |b| b + 1),
+                self.doc.block_count(),
+            )
+        };
 
         div()
             .size_full()
@@ -536,6 +673,7 @@ impl Render for BlockPrototype {
                     .track_focus(&self.focus)
                     .cursor(CursorStyle::IBeam)
                     .on_action(cx.listener(Self::backspace))
+                    .on_action(cx.listener(Self::delete_forward))
                     .on_action(cx.listener(Self::enter))
                     .on_action(cx.listener(Self::left))
                     .on_action(cx.listener(Self::right))
@@ -543,10 +681,27 @@ impl Render for BlockPrototype {
                     .on_action(cx.listener(Self::down))
                     .on_action(cx.listener(Self::home))
                     .on_action(cx.listener(Self::end))
+                    .on_action(cx.listener(Self::word_left))
+                    .on_action(cx.listener(Self::word_right))
+                    .on_action(cx.listener(Self::select_left))
+                    .on_action(cx.listener(Self::select_right))
+                    .on_action(cx.listener(Self::select_up))
+                    .on_action(cx.listener(Self::select_down))
+                    .on_action(cx.listener(Self::select_home))
+                    .on_action(cx.listener(Self::select_end))
+                    .on_action(cx.listener(Self::select_word_left))
+                    .on_action(cx.listener(Self::select_word_right))
+                    .on_action(cx.listener(Self::select_all))
+                    .on_action(cx.listener(Self::copy))
+                    .on_action(cx.listener(Self::cut))
+                    .on_action(cx.listener(Self::paste))
                     .on_action(cx.listener(Self::undo))
                     .on_action(cx.listener(Self::redo))
                     .on_key_down(cx.listener(Self::on_key_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                    .on_mouse_move(cx.listener(Self::on_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
                     .p_4()
                     .rounded_md()
                     .bg(rgb(SURFACE))
@@ -559,7 +714,7 @@ impl Render for BlockPrototype {
                 div()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("↑/↓ 行级移动（记忆期望列） · ←/→ 跨行回绕 · Enter 按块类型分段 · 块首 Backspace 合并 · Ctrl+Z/Y 撤销重做 · 点击定位"),
+                    .child("Shift+方向键选区 · Ctrl+←/→ 词级移动 · 拖拽选择 · 列表/引用自动续项（空项 Enter 退出） · Ctrl+C/X/V · Ctrl+Z/Y"),
             )
     }
 }
@@ -574,8 +729,8 @@ struct BlocksElement {
 
 struct PrepaintState {
     entries: Vec<LineEntry>,
-    underlays: Vec<PaintQuad>, // 代码块底色（先画）
-    overlays: Vec<PaintQuad>,  // 分割线 / 活动块强调条 / 光标（后画）
+    underlays: Vec<PaintQuad>, // 代码块底色 / 选区（先画）
+    overlays: Vec<PaintQuad>,  // 分割线 / 引用条 / 强调条 / 光标（后画）
 }
 
 fn line_height_of(font_size: Pixels) -> Pixels {
@@ -641,8 +796,9 @@ impl Element for BlocksElement {
         let doc = &view.doc;
         let base_font = window.text_style().font();
         let base_size = window.text_style().font_size.to_pixels(window.rem_size());
-        let active_block = doc.block_at(view.cursor.min(doc.len_bytes()));
+        let active_block = doc.block_at(view.sel.head.min(doc.len_bytes()));
         let marked_range = view.marked_range.clone();
+        let selection = view.sel.range();
         let focused = view.focus.is_focused(window);
 
         // 第一遍：逐行布局（文本 + 类型缩进/字号/颜色）
@@ -716,7 +872,10 @@ impl Element for BlocksElement {
                 )),
                 BlockKind::ThematicBreak => overlays.push(fill(
                     Bounds::new(
-                        point(bounds.origin.x + px(4.), top + line_height_of(first.font_size) / 2.),
+                        point(
+                            bounds.origin.x + px(4.),
+                            top + line_height_of(first.font_size) / 2.,
+                        ),
                         size(bounds.size.width - px(8.), px(1.)),
                     ),
                     rgb(OVERLAY),
@@ -734,12 +893,52 @@ impl Element for BlocksElement {
             }
         }
 
+        // 选区高亮：逐行求交集
+        if !selection.is_empty() {
+            for (line, entry) in entries.iter().enumerate() {
+                let ls = doc.line_start(line);
+                let le = ls + entry.shaped.as_ref().map_or(0, |shaped| shaped.len());
+                let start = selection.start.max(ls);
+                let end = selection.end.min(le);
+                if start >= end {
+                    continue;
+                }
+                let Some(shaped) = &entry.shaped else {
+                    continue;
+                };
+                let x0 = if start == ls {
+                    px(0.)
+                } else {
+                    shaped.x_for_index(start - ls)
+                };
+                let x1 = if end == le {
+                    f32::from(entry.width)
+                } else {
+                    f32::from(shaped.x_for_index(end - ls))
+                };
+                if x1 <= f32::from(x0) {
+                    continue;
+                }
+                underlays.push(fill(
+                    Bounds::new(
+                        point(entry.origin.x + x0, entry.origin.y),
+                        size(
+                            px(x1 - f32::from(x0)),
+                            line_height_of(entry.font_size),
+                        ),
+                    ),
+                    rgb(SELECTION),
+                ));
+            }
+        }
+
         // 光标
         if focused
-            && let Some(entry) = entries.get(doc.line_of(view.cursor.min(doc.len_bytes())))
+            && view.sel.is_empty()
+            && let Some(entry) = entries.get(doc.line_of(view.sel.head.min(doc.len_bytes())))
         {
-            let cursor_line = doc.line_of(view.cursor.min(doc.len_bytes()));
-            let local = view.cursor - doc.line_start(cursor_line);
+            let cursor_line = doc.line_of(view.sel.head.min(doc.len_bytes()));
+            let local = view.sel.head - doc.line_start(cursor_line);
             let x = entry
                 .shaped
                 .as_ref()

@@ -52,7 +52,8 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
             continue;
         }
 
-        let trimmed = line.trim_matches([' ', '\t']);
+        // 只裁行首：行尾空白不能参与分类（"- " 是空列表项，不是 "-"）
+        let trimmed = line.trim_start_matches([' ', '\t']);
         let indent = line.len() - trimmed.len();
 
         if trimmed.is_empty() {
@@ -80,7 +81,7 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
                     open = Some((line_start, BlockKind::Quote));
                 }
             }
-        } else if let Some(marker) = list_marker(trimmed) {
+        } else if let Some((marker, _)) = list_marker(trimmed) {
             close_before(&mut blocks, &mut open, line_start);
             blocks.push((line_start..line_end, BlockKind::ListItem(marker)));
         } else {
@@ -165,8 +166,16 @@ fn is_closing_fence(line: &str) -> bool {
     run >= 3 && trimmed[run..].trim().is_empty()
 }
 
-/// 识别列表项标记。
-fn list_marker(trimmed: &str) -> Option<ListMarker> {
+/// 识别行首列表项标记，返回（标记, 前缀字节数）。
+/// 前缀含标记与其后的单个空格，如 "- "、"1. "、"- [x] "。
+pub fn list_item_prefix(line: &str) -> Option<(ListMarker, usize)> {
+    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let (marker, consumed) = list_marker(&line[indent..])?;
+    Some((marker, indent + consumed))
+}
+
+/// 识别列表项标记（不含缩进），返回（标记, 消费的前缀字节数）。
+fn list_marker(trimmed: &str) -> Option<(ListMarker, usize)> {
     // 任务列表优先：`- [ ] ` / `- [x] `
     let mut chars = trimmed.chars();
     let bullet = chars.next()?;
@@ -174,32 +183,37 @@ fn list_marker(trimmed: &str) -> Option<ListMarker> {
         return ordered_marker(trimmed);
     }
     let rest = &trimmed[bullet.len_utf8()..];
-    if let Some(task) = task_marker(rest) {
-        return Some(task);
+    if let Some((checked, consumed)) = task_marker(rest) {
+        return Some((
+            ListMarker::Task {
+                marker: bullet,
+                checked,
+            },
+            bullet.len_utf8() + consumed,
+        ));
     }
     // 无序标记后必须有空格（否则是分割线或普通文本）
     rest.starts_with(' ')
-        .then_some(ListMarker::Bullet(bullet))
+        .then(|| (ListMarker::Bullet(bullet), bullet.len_utf8() + 1))
 }
 
-fn task_marker(rest: &str) -> Option<ListMarker> {
-    let rest = rest.strip_prefix(' ')?.strip_prefix('[')?;
+/// 任务标记：返回（是否勾选, 消费字节数 = " [x] "）。
+fn task_marker(rest: &str) -> Option<(bool, usize)> {
+    let rest = rest.strip_prefix(' ')?; // +1
+    let rest = rest.strip_prefix('[')?; // +1
     let mut chars = rest.chars();
-    let checked = match chars.next()? {
+    let state = chars.next()?; // +1（' ' / 'x' / 'X' 均 1 字节）
+    let checked = match state {
         ' ' => false,
         'x' | 'X' => true,
         _ => return None,
     };
-    let rest = chars.as_str();
-    let rest = rest.strip_prefix(']')?;
+    let rest = chars.as_str().strip_prefix(']')?; // +1
     rest.starts_with(' ')
-        .then_some(ListMarker::Task {
-            marker: '-',
-            checked,
-        })
+        .then_some((checked, 5)) // 空格+[+状态+]+空格
 }
 
-fn ordered_marker(trimmed: &str) -> Option<ListMarker> {
+fn ordered_marker(trimmed: &str) -> Option<(ListMarker, usize)> {
     let digits: usize = trimmed.chars().take_while(char::is_ascii_digit).count();
     if digits == 0 || digits > 9 {
         return None;
@@ -209,12 +223,13 @@ fn ordered_marker(trimmed: &str) -> Option<ListMarker> {
     if !matches!(delimiter, '.' | ')') {
         return None;
     }
-    trimmed[digits + delimiter.len_utf8()..]
-        .starts_with(' ')
-        .then_some(ListMarker::Ordered {
-            number,
-            delimiter,
-        })
+    if !trimmed[digits + delimiter.len_utf8()..].starts_with(' ') {
+        return None;
+    }
+    Some((
+        ListMarker::Ordered { number, delimiter },
+        digits + delimiter.len_utf8() + 1,
+    ))
 }
 
 #[cfg(test)]
@@ -330,6 +345,18 @@ mod tests {
         assert_eq!(blocks[1].0, 5..8); // 两个换行在 3、4
         // 间隙只有换行
         assert_eq!(&text[blocks[0].0.end..blocks[1].0.start], "\n\n");
+    }
+
+    #[test]
+    fn list_item_prefix_lengths() {
+        assert_eq!(list_item_prefix("- 买菜"), Some((ListMarker::Bullet('-'), 2)));
+        assert_eq!(list_item_prefix("1. 第一"), Some((ListMarker::Ordered { number: 1, delimiter: '.' }, 3)));
+        assert_eq!(
+            list_item_prefix("- [x] 完成"),
+            Some((ListMarker::Task { marker: '-', checked: true }, 6))
+        );
+        assert_eq!(list_item_prefix("--"), None);
+        assert_eq!(list_item_prefix("正文"), None);
     }
 
     #[test]
