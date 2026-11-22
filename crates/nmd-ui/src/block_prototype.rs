@@ -59,6 +59,87 @@ impl gpui::EventEmitter<EditorEvent> for BlockPrototype {}
 /// 自动保存防抖窗口（计划书 4.3 / 非功能指标：非正常退出不丢超过 800ms 的输入）。
 const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(800);
 
+// ---------------------------------------------------------------------------
+// 代码块语法高亮（syntect，纯 Rust fancy-regex 后端）
+// ---------------------------------------------------------------------------
+
+use std::sync::OnceLock;
+
+static SYNTAX_SET: OnceLock<syntect::parsing::SyntaxSet> = OnceLock::new();
+static THEME_SET: OnceLock<syntect::highlighting::ThemeSet> = OnceLock::new();
+
+fn syntax_set() -> &'static syntect::parsing::SyntaxSet {
+    SYNTAX_SET.get_or_init(syntect::parsing::SyntaxSet::load_defaults_newlines)
+}
+
+fn theme_set() -> &'static syntect::highlighting::ThemeSet {
+    THEME_SET.get_or_init(syntect::highlighting::ThemeSet::load_defaults)
+}
+
+/// 代码块内一行的文本 run（syntect 样式 → gpui TextRun）。
+fn code_line_runs(
+    highlighter: &mut syntect::easy::HighlightLines,
+    line: &str,
+    theme: &Theme,
+) -> Vec<TextRun> {
+    let mut runs = Vec::new();
+    if let Ok(style_spans) = highlighter.highlight_line(line, syntax_set()) {
+        let mono = gpui::font(MONO_FONT);
+        for (style, text) in style_spans {
+            let fg = style.foreground;
+            let mut font = mono.clone();
+            if style
+                .font_style
+                .contains(syntect::highlighting::FontStyle::BOLD)
+            {
+                font.weight = gpui::FontWeight(700.);
+            }
+            if style
+                .font_style
+                .contains(syntect::highlighting::FontStyle::ITALIC)
+            {
+                font.style = gpui::FontStyle::Italic;
+            }
+            let hex = u32::from(fg.r) << 16 | u32::from(fg.g) << 8 | u32::from(fg.b);
+            runs.push(TextRun {
+                len: text.len(),
+                font,
+                color: rgb(hex).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+    }
+    if runs.is_empty() && !line.is_empty() {
+        runs.push(TextRun {
+            len: line.len(),
+            font: gpui::font(MONO_FONT),
+            color: rgb(theme.green).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    runs
+}
+
+/// 为代码块行选择语法（按 info 串；未知回退纯文本）。
+fn code_syntax(info: Option<&str>) -> &'static syntect::parsing::SyntaxReference {
+    let ss = syntax_set();
+    info.and_then(|lang| ss.find_syntax_by_token(lang))
+        .unwrap_or_else(|| ss.find_syntax_plain_text())
+}
+
+/// 亮暗主题对应的 syntect 主题名。
+fn syntect_theme_name(dark: bool) -> &'static str {
+    if dark {
+        "base16-ocean.dark"
+    } else {
+        "base16-ocean.light"
+    }
+}
+
 const LINE_GAP: f32 = 10.;
 /// 等宽字体（代码块与行内代码；中英混排，M2 设置面板可配）
 const MONO_FONT: &str = "Maple Mono NF CN";
@@ -97,6 +178,8 @@ pub struct BlockPrototype {
     recents: Vec<std::path::PathBuf>,
     /// 最近文件面板展开中。
     show_recents: bool,
+    /// 大纲面板展开中。
+    show_outline: bool,
     /// 距上次落盘有修改。
     dirty: bool,
     /// 自动保存防抖代次：每次编辑 +1，只有最新代次的定时器生效。
@@ -142,6 +225,7 @@ impl BlockPrototype {
             path: None,
             recents: Vec::new(),
             show_recents: false,
+            show_outline: true,
             dirty: false,
             save_generation: 0,
             note: None,
@@ -458,6 +542,31 @@ impl BlockPrototype {
 
     fn toggle_recents_panel(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.show_recents = !self.show_recents;
+        cx.notify();
+    }
+
+    fn toggle_outline(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_outline = !self.show_outline;
+        cx.notify();
+    }
+
+    /// 大纲条目：标题层级、文本（剥离 # 标记）、块起始偏移。
+    fn outline_entries(&self) -> Vec<(u8, String, usize)> {
+        let mut out = Vec::new();
+        for (index, block) in self.doc.blocks().iter().enumerate() {
+            if let BlockKind::Heading { level } = &block.kind {
+                let text = self.doc.block_text(index);
+                let stripped = text.trim_start_matches('#').trim_start().to_string();
+                out.push((*level, stripped, block.start));
+            }
+        }
+        out
+    }
+
+    fn jump_to_heading(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.commit_mark();
+        self.sel = Selection::collapsed(offset);
+        self.sync_col();
         cx.notify();
     }
 
@@ -950,6 +1059,21 @@ impl Render for BlockPrototype {
                                         cx.listener(Self::export_html_button),
                                     )
                                     .child("导出 HTML"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(theme.body_bg))
+                                    .text_color(rgb(theme.muted))
+                                    .text_sm()
+                                    .hover(|style| style.text_color(rgb(theme.fg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::toggle_outline),
+                                    )
+                                    .child("大纲"),
                             ),
                     )
                     .child(
@@ -984,12 +1108,19 @@ impl Render for BlockPrototype {
             .children(self.show_recents.then(|| {
                 recents_panel(&theme, &self.recents, cx)
             }))
-            // 编辑区（flex_1 占剩余高度；内容超高时滚动）
+            // 编辑区 + 大纲面板（横排；编辑区 flex_1 占剩余宽度）
             .child(
                 div()
-                    .id("editor-scroll")
+                    .flex()
+                    .flex_row()
+                    .gap_3()
                     .flex_1()
                     .min_h_0()
+                    .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .id("editor-scroll")
                     .overflow_y_scroll()
                     .key_context("BlockEditor")
                     .track_focus(&self.focus)
@@ -1037,6 +1168,10 @@ impl Render for BlockPrototype {
                     .child(BlocksElement {
                         view: cx.entity(),
                     }),
+                )
+            .children(self.show_outline.then(|| {
+                outline_panel(&theme, &self.outline_entries(), cx)
+            })),
             )
             .child(
                 div()
@@ -1198,6 +1333,13 @@ impl Element for BlocksElement {
         let mut overlays = Vec::new();
         let mut table_rows: Vec<TableRowPaint> = Vec::new();
         let mut images: Vec<(Arc<gpui::RenderImage>, Bounds<Pixels>)> = Vec::new();
+        let dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let syntect_theme_name = syntect_theme_name(dark);
+        let mut code_highlighter: Option<syntect::easy::HighlightLines> = None;
+        let mut prev_code_block: Option<usize> = None;
         let mut y = bounds.origin.y;
 
         for line in 0..doc.line_count() {
@@ -1226,26 +1368,51 @@ impl Element for BlocksElement {
             if is_source {
                 // 源码态：源行 + 行内辅助色（表格/图片/分割线行也显示源码）
                 let text = doc.text_slice(line_start..line_end);
-                let spans = block
-                    .filter(|index| Some(*index) == active_block)
-                    .map(|index| {
-                        let block_start = doc.block(index).start;
-                        spans_for_line(
-                            &active_source_spans,
-                            line_start - block_start,
-                            line_end - block_start,
-                        )
-                    })
-                    .unwrap_or_default();
-                let (font, color, indent) =
-                    line_visual(&theme, kind.as_ref(), is_active, base_font.clone());
+                let is_code = matches!(kind.as_ref(), Some(BlockKind::CodeBlock { .. }));
+                let runs = if is_code {
+                    // 代码块：块首换高亮器，行进式高亮（跨行状态保留）
+                    let index = block.unwrap();
+                    if prev_code_block != Some(index) {
+                        let lang = match kind.as_ref() {
+                            Some(BlockKind::CodeBlock { info }) => info.as_deref(),
+                            _ => None,
+                        };
+                        code_highlighter = Some(syntect::easy::HighlightLines::new(
+                            code_syntax(lang),
+                            &theme_set().themes[syntect_theme_name],
+                        ));
+                        prev_code_block = Some(index);
+                    }
+                    code_highlighter
+                        .as_mut()
+                        .map(|hl| code_line_runs(hl, &text, &theme))
+                        .unwrap_or_default()
+                } else {
+                    code_highlighter = None;
+                    prev_code_block = None;
+                    let spans = block
+                        .filter(|index| Some(*index) == active_block)
+                        .map(|index| {
+                            let block_start = doc.block(index).start;
+                            spans_for_line(
+                                &active_source_spans,
+                                line_start - block_start,
+                                line_end - block_start,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let (font, color, _indent) =
+                        line_visual(&theme, kind.as_ref(), is_active, base_font.clone());
+                    let runs = runs_from_spans(&theme, &text, &spans, font, color, 0);
+                    let mut runs = runs;
+                    if let Some(marked) = &marked_range {
+                        apply_mark_underline(&theme, &mut runs, &text, marked, line_start);
+                    }
+                    runs
+                };
+                let indent = block_indent(kind.as_ref(), true);
                 let origin = point(bounds.origin.x + px(indent), y);
                 let width = bounds.size.width - px(indent);
-                let runs = runs_from_spans(&theme, &text, &spans, font, color, 0);
-                let mut runs = runs;
-                if let Some(marked) = &marked_range {
-                    apply_mark_underline(&theme, &mut runs, &text, marked, line_start);
-                }
                 shaped = Some(
                     window
                         .text_system()
@@ -2044,3 +2211,64 @@ fn cached_image(cache: &mut ImageCache, key: &str) -> Option<(Arc<gpui::RenderIm
     load_image(cache, key)
 }
 
+
+
+/// 大纲面板：标题层级缩进，点击跳转到对应块（光标进入即激活编辑态）。
+fn outline_panel(
+    theme: &Theme,
+    entries: &[(u8, String, usize)],
+    cx: &mut Context<BlockPrototype>,
+) -> gpui::AnyElement {
+    let rows: Vec<gpui::AnyElement> = if entries.is_empty() {
+        vec![div()
+            .px_3()
+            .py_1()
+            .text_sm()
+            .text_color(rgb(theme.muted))
+            .child("（暂无标题 —— 用 # 开头的行生成大纲）")
+            .into_any_element()]
+    } else {
+        entries
+            .iter()
+            .map(|(level, text, offset)| {
+                let indent = px((*level as f32 - 1.) * 14.);
+                let entry = *offset;
+                let text_color = if *level == 1 {
+                    rgb(theme.fg)
+                } else {
+                    rgb(theme.muted)
+                };
+                div()
+                    .id(SharedString::from(format!("outline-{}", entry)))
+                    .pl(indent)
+                    .pr_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_size(px(15.))
+                    .text_color(text_color)
+                    .hover(|style| style.bg(rgb(theme.body_bg)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            this.jump_to_heading(entry, cx);
+                        }),
+                    )
+                    .child(text.clone())
+                    .into_any_element()
+            })
+            .collect()
+    };
+    div()
+        .w(px(224.))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .p_2()
+        .rounded_md()
+        .bg(rgb(theme.surface))
+        .id("outline-scroll")
+        .overflow_y_scroll()
+        .children(rows)
+        .into_any_element()
+}
