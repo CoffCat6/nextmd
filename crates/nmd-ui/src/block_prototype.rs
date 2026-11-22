@@ -942,8 +942,13 @@ impl Render for BlockPrototype {
             .children(self.show_recents.then(|| {
                 recents_panel(&theme, &self.recents, cx)
             }))
+            // 编辑区（flex_1 占剩余高度；内容超高时滚动）
             .child(
                 div()
+                    .id("editor-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .key_context("BlockEditor")
                     .track_focus(&self.focus)
                     .cursor(CursorStyle::IBeam)
