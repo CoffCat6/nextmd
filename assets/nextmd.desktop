@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=NextMD
+Comment=本地优先、GPU 加速、中文友好的所见即所得 Markdown 编辑器
+Exec=nextmd
+Icon=nextmd
+Terminal=false
+Type=Application
+Categories=Office;TextEditor;Utility;
+Keywords=markdown;editor;wysiwyg;nextmd;
+StartupWMClass=nextmd
+MimeType=text/markdown;text/x-markdown;

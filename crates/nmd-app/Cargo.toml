@@ -23,3 +23,19 @@ serde_json = "1"
 nmd-core.workspace = true
 nmd-ui.workspace = true
 unicode-segmentation = "1"
+
+[package.metadata.deb]
+maintainer = "CoffCat <82816266+CoffCat6@users.noreply.github.com>"
+copyright = "2026, CoffCat"
+extended-description = """NextMD — 本地优先、GPU 加速、中文友好的所见即所得 Markdown 编辑器。
+
+基于 Rust + GPUI（Zed 同款 GPU 渲染框架）。
+支持块级 WYSIWYG、双栏实时预览、GFM 表格、本地图片、
+代码高亮、PDF/HTML/DOCX 导出、AI 续写与润色。"""
+depends = "$auto"
+section = "office"
+priority = "optional"
+assets = [
+    ["target/release/nextmd", "usr/bin/", "755"],
+    ["../../assets/nextmd.desktop", "usr/share/applications/", "644"],
+]
