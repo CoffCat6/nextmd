@@ -80,10 +80,16 @@ pub struct InlineSpan {
 }
 
 /// 渲染态块内容：剥离标记后的文本及其样式跨度（区间相对渲染文本）。
+///
+/// `source_map[渲染字节]` = 该字节来源的源文本字节偏移（相对块首）。
+/// 由 Text/Code 事件的源区间逐字节构造，单调不减——渲染偏移 ↔ 源偏移
+/// 双向换算的依据（Phase 2-G3 精确点击与选区高亮）。被剥离的标记字节
+/// （如列表 `- `、引用 `> `）不在映射中，其归属行首由调用方按行处理。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderedInline {
     pub text: String,
     pub spans: Vec<InlineSpan>,
+    pub source_map: Vec<u32>,
 }
 
 impl RenderedInline {
@@ -149,7 +155,7 @@ pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
                     range: range.clone(),
                     style,
                 });
-                push_rendered(&mut rendered, &t, style);
+                push_rendered(&mut rendered, &t, range.start, style);
             }
             Event::Code(t) => {
                 let style = stack.last().unwrap().push_style(CODE);
@@ -157,12 +163,13 @@ pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
                     range: range.clone(),
                     style,
                 });
-                push_rendered(&mut rendered, &t, style);
+                push_rendered(&mut rendered, &t, range.start, style);
             }
             Event::SoftBreak | Event::HardBreak => {
-                // 换行保留 → 渲染行数与源行数 1:1
+                // 换行保留 → 渲染行数与源行数 1:1；映射到源换行位置
                 let start = rendered.text.len();
                 rendered.text.push('\n');
+                rendered.source_map.push(range.start as u32);
                 rendered.spans.push(InlineSpan {
                     range: start..rendered.text.len(),
                     style: *stack.last().unwrap(),
@@ -195,9 +202,38 @@ fn merge_spans(spans: &mut Vec<InlineSpan>) {
     *spans = merged;
 }
 
-fn push_rendered(rendered: &mut RenderedInline, text: &str, style: InlineStyle) {
+impl RenderedInline {
+    /// 渲染偏移 → 源偏移（相对块首）。越界时钳到两端。
+    pub fn source_offset(&self, rendered_index: usize) -> usize {
+        match self.source_map.get(rendered_index) {
+            Some(&offset) => offset as usize,
+            None if rendered_index >= self.source_map.len() => self
+                .source_map
+                .last()
+                .map_or(0, |&last| last as usize + (rendered_index - self.source_map.len() + 1)),
+            None => 0,
+        }
+    }
+
+    /// 源偏移 → 首个来源不早于它的渲染偏移（源偏移落在被剥离的标记上
+    /// 时，取其后首个内容字节；`partition_point` 依赖映射单调性）。
+    pub fn rendered_offset(&self, source_index: usize) -> usize {
+        self.source_map
+            .partition_point(|&src| (src as usize) < source_index)
+    }
+}
+
+fn push_rendered(
+    rendered: &mut RenderedInline,
+    text: &str,
+    source_start: usize,
+    style: InlineStyle,
+) {
     let start = rendered.text.len();
     rendered.text.push_str(text);
+    for i in 0..text.len() {
+        rendered.source_map.push((source_start + i) as u32);
+    }
     rendered.spans.push(InlineSpan {
         range: start..rendered.text.len(),
         style,
@@ -293,6 +329,26 @@ mod tests {
     fn soft_break_preserved() {
         let (_, rendered) = parse_inline("第一行\n第二行");
         assert_eq!(rendered.text.lines().count(), 2);
+    }
+
+    #[test]
+    fn source_map_roundtrip_and_markers() {
+        let (_, rendered) = parse_inline("- 甲**乙**丙");
+        // 源字节：-=0 空=1 甲=2..5 **=5..7 乙=7..10 **=10..12 丙=12..15
+        // 渲染文本 = "甲乙丙"（9 字节），逐字节映射回源
+        assert_eq!(rendered.text, "甲乙丙");
+        assert_eq!(rendered.source_map.len(), rendered.text.len());
+        assert_eq!(rendered.source_offset(0), 2); // "甲" 跳过 "- "
+        assert_eq!(rendered.source_offset(3), 7); // "乙" 首字节
+        assert_eq!(rendered.source_offset(6), 12); // "丙" 首字节
+        // 源偏移落在被剥离的标记上 → 取其后首个内容字节
+        assert_eq!(rendered.rendered_offset(0), 0); // "-" → 甲
+        assert_eq!(rendered.rendered_offset(1), 0); // " " → 甲
+        assert_eq!(rendered.rendered_offset(2), 0); // 甲 自身
+        assert_eq!(rendered.rendered_offset(5), 3); // "**" → 乙
+        // 软换行映射：渲染行数与源行数 1:1，换行字节映射到源换行位置
+        let (_, rendered) = parse_inline("甲一\n甲二");
+        assert_eq!(rendered.source_offset(rendered.text.len() / 2), 6); // '\n' 位置
     }
 
     #[test]

@@ -40,7 +40,9 @@ use nmd_ui::block_prototype::{
     AiContinue as BlockAiContinue, AiPolish as BlockAiPolish,
     ToggleBold as BlockToggleBold, ToggleItalic as BlockToggleItalic, Undo as BlockUndo,
     Up as BlockUp, WordLeft as BlockWordLeft, WordRight as BlockWordRight,
-    TogglePerf as BlockTogglePerf,
+    TogglePerf as BlockTogglePerf, Heading1 as BlockHeading1, Heading2 as BlockHeading2,
+    Heading3 as BlockHeading3, Heading4 as BlockHeading4, Heading5 as BlockHeading5,
+    Heading6 as BlockHeading6, BodyText as BlockBodyText,
 };
 
 fn main() {
@@ -103,6 +105,14 @@ fn main() {
             KeyBinding::new("shift-enter", BlockSearchPrev, Some("TextInput")),
             // 帧耗时 overlay（Phase 1 度量）
             KeyBinding::new("f12", BlockTogglePerf, Some("BlockEditor")),
+            // 标题级别（Typora 行为）
+            KeyBinding::new("ctrl-1", BlockHeading1, Some("BlockEditor")),
+            KeyBinding::new("ctrl-2", BlockHeading2, Some("BlockEditor")),
+            KeyBinding::new("ctrl-3", BlockHeading3, Some("BlockEditor")),
+            KeyBinding::new("ctrl-4", BlockHeading4, Some("BlockEditor")),
+            KeyBinding::new("ctrl-5", BlockHeading5, Some("BlockEditor")),
+            KeyBinding::new("ctrl-6", BlockHeading6, Some("BlockEditor")),
+            KeyBinding::new("ctrl-0", BlockBodyText, Some("BlockEditor")),
             // 通用输入组件（搜索/替换框，key context: TextInput）
             KeyBinding::new("backspace", nmd_ui::text_input::Backspace, Some("TextInput")),
             KeyBinding::new("delete", nmd_ui::text_input::Delete, Some("TextInput")),

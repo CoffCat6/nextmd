@@ -24,6 +24,35 @@ pub struct BlockInfo {
     pub kind: BlockKind,
 }
 
+/// 单次编辑的波及信息（渲染层维护视觉行数缓存用，Phase 2-G1）。
+///
+/// 行区间为**该编辑完成后的坐标**；多次编辑按应用顺序消费，渲染层
+/// 逐条 splice + 重算即可与文档状态保持一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditRecord {
+    /// 编辑点（后置坐标）。
+    pub offset: usize,
+    /// 字节数变化（插入为正、删除为负）。
+    pub byte_delta: isize,
+    /// 行数变化（插入新行为正、删除为负）。
+    pub line_delta: isize,
+    /// 波及的首行（后置坐标，与重解析窗口一致，保守覆盖）。
+    pub first_line: usize,
+    /// 波及的末行（含）。
+    pub last_line: usize,
+}
+
+/// 消费一次编辑日志（`Document::take_edit_log`）。
+#[derive(Debug, Clone, Default)]
+pub struct EditLog {
+    pub records: Vec<EditRecord>,
+    /// 日志溢出（批量编辑超上限）：调用方须全量重算派生缓存。
+    pub overflow: bool,
+}
+
+/// 编辑日志上限（超限置 overflow，防批量替换撑爆内存）。
+const EDIT_LOG_CAP: usize = 4096;
+
 /// 文档：全文文本 + 块映射。
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -38,6 +67,9 @@ pub struct Document {
     edit_epoch: u64,
     /// 字数缓存（不含空白；insert/delete 增量维护）。
     char_count: usize,
+    /// 编辑日志（渲染层 take 后清空；Phase 2-G1 视觉行数增量维护）。
+    edit_log: Vec<EditRecord>,
+    edit_log_overflow: bool,
 }
 
 impl Default for Document {
@@ -59,6 +91,8 @@ impl Document {
             block_revisions,
             edit_epoch: 0,
             char_count,
+            edit_log: Vec::new(),
+            edit_log_overflow: false,
         }
     }
 
@@ -88,6 +122,24 @@ impl Document {
     /// 全局编辑代次（每次 insert/delete +1；渲染层脏检测用）。
     pub fn edit_epoch(&self) -> u64 {
         self.edit_epoch
+    }
+
+    /// 取走编辑日志（渲染层在每帧渲染开头消费一次）。
+    pub fn take_edit_log(&mut self) -> EditLog {
+        EditLog {
+            records: std::mem::take(&mut self.edit_log),
+            overflow: std::mem::replace(&mut self.edit_log_overflow, false),
+        }
+    }
+
+    /// 记录一次编辑的波及信息（行区间为后置坐标）。
+    fn push_edit_record(&mut self, record: EditRecord) {
+        if self.edit_log.len() >= EDIT_LOG_CAP {
+            self.edit_log.clear();
+            self.edit_log_overflow = true;
+            return;
+        }
+        self.edit_log.push(record);
     }
 
     /// 块 i 的内容版本（与 edit_epoch 同源；按块缓存失效用）。
@@ -220,7 +272,8 @@ impl Document {
         self.char_count += text.chars().filter(|c| !c.is_whitespace()).count();
         let char_offset = self.text.byte_to_char(offset);
         self.text.insert(char_offset, text);
-        self.reparse_around(offset, text.len() as isize);
+        let line_delta = text.matches('\n').count() as isize;
+        self.reparse_around(offset, text.len() as isize, line_delta);
         offset + text.len()
     }
 
@@ -234,7 +287,8 @@ impl Document {
         let start = self.text.byte_to_char(range.start);
         let end = self.text.byte_to_char(range.end);
         self.text.remove(start..end);
-        self.reparse_around(range.start, -(removed.len() as isize));
+        let line_delta = -(removed.matches('\n').count() as isize);
+        self.reparse_around(range.start, -(removed.len() as isize), line_delta);
         removed
     }
 
@@ -246,7 +300,7 @@ impl Document {
     /// * 窗口之外的块结构未变，仅整体平移 delta。
     /// * ± 1 块的安全边界吸收类型翻转（如行首敲 `#` 让段落变标题）、
     ///   相邻块的合并/分裂；窗口内是完整块，围栏状态自洽。
-    fn reparse_around(&mut self, offset: usize, delta: isize) {
+    fn reparse_around(&mut self, offset: usize, delta: isize, line_delta: isize) {
         if self.text.len_bytes() == 0 {
             self.blocks.clear();
             self.block_revisions.clear();
@@ -274,6 +328,13 @@ impl Document {
             // 编辑行在所有块之后（尾部空行区）：窗口延伸到最后一块
             None => self.blocks.len().saturating_sub(1),
         };
+        self.push_edit_record(EditRecord {
+            offset,
+            byte_delta: delta,
+            line_delta,
+            first_line: start_line,
+            last_line: end_line,
+        });
         self.reparse_span(lo, hi, delta, start_line_byte, self.line_end(end_line));
     }
 

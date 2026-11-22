@@ -314,12 +314,16 @@ pub fn enter(
             }
             insert_text(doc, sel, history, &continuation, now);
         }
+        Some(BlockKind::Heading { .. }) => {
+            // ATX 标题是行级块：单换行即回到段落体（Typora 行为）
+            insert_text(doc, sel, history, "\n", now);
+        }
         Some(kind) if kind.continues_with_newline() => {
-            // 代码块：续行
+            // 列表/引用续行标记、代码块续行
             insert_text(doc, sel, history, "\n", now);
         }
         Some(_) => {
-            // 段落/标题：空行分隔
+            // 段落等：空行分隔
             insert_text(doc, sel, history, "\n\n", now);
         }
         None => {
@@ -471,6 +475,25 @@ mod tests {
         enter(&mut doc, &mut sel, &mut hist, t(100));
         assert_eq!(doc.to_markdown(), "> 引言\n");
         assert_eq!(doc.block_count(), 1);
+    }
+
+    #[test]
+    fn enter_on_heading_returns_to_paragraph_body() {
+        let mut doc = Document::from_markdown("## 标题");
+        let mut hist = History::new();
+        let mut sel = Selection::collapsed(doc.len_bytes());
+        enter(&mut doc, &mut sel, &mut hist, t(0));
+        // 单换行：标题结束，光标落在段落体行首
+        assert_eq!(doc.to_markdown(), "## 标题\n");
+        insert_text(&mut doc, &mut sel, &mut hist, "正文", t(100));
+        assert_eq!(doc.to_markdown(), "## 标题\n正文");
+        assert_eq!(
+            doc.blocks().iter().map(|b| b.kind.clone()).collect::<Vec<_>>(),
+            vec![
+                nmd_core::BlockKind::Heading { level: 2 },
+                nmd_core::BlockKind::Paragraph
+            ]
+        );
     }
 
     #[test]
