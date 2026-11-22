@@ -62,6 +62,11 @@ impl Document {
         self.text.to_string()
     }
 
+    /// 字数（不含空白字符；状态栏统计用）。
+    pub fn char_count(&self) -> usize {
+        self.text.chars().filter(|c| !c.is_whitespace()).count()
+    }
+
     pub fn len_bytes(&self) -> usize {
         self.text.len_bytes()
     }

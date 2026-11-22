@@ -7,5 +7,7 @@ description = "NextMD GPUI 组件：块渲染器、编辑器视图、面板、�
 
 [dependencies]
 gpui.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+smallvec = "1"
 nmd-core.workspace = true
 nmd-engine.workspace = true

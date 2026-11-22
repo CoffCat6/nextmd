@@ -11,20 +11,12 @@
 
 use std::ops::Range;
 
-use crate::block::{BlockKind, ListMarker};
+use crate::block::{BlockKind, ListMarker, TableAlignment};
 
 /// 解析全文为块列表。区间按字节计，升序且互不重叠。
 pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
     let mut blocks: Vec<(Range<usize>, BlockKind)> = Vec::new();
     let mut open: Option<(usize, BlockKind)> = None;
-
-    let close_open = |blocks: &mut Vec<(Range<usize>, BlockKind)>,
-                      open: &mut Option<(usize, BlockKind)>,
-                      end: usize| {
-        if let Some((start, kind)) = open.take() {
-            blocks.push((start..end, kind));
-        }
-    };
 
     let mut line_start = 0;
     loop {
@@ -32,13 +24,6 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
             .find('\n')
             .map_or(text.len(), |pos| line_start + pos);
         let line = &text[line_start..line_end];
-
-        // 关闭在当前行行首之前开启的块：块尾 = 前一行换行符之前
-        let close_before = |blocks: &mut Vec<(Range<usize>, BlockKind)>,
-                            open: &mut Option<(usize, BlockKind)>,
-                            line_start: usize| {
-            close_open(blocks, open, line_start.saturating_sub(1));
-        };
 
         // 代码块内：一切行都是内容，只识别围栏关闭
         if let Some((_, BlockKind::CodeBlock { .. })) = &open {
@@ -73,6 +58,39 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
                     info: (!info.is_empty()).then(|| info.to_string()),
                 },
             ));
+        } else if trimmed.starts_with('|') && is_table_delimiter(trimmed) && line_start > 0 {
+            // 表格：前一行是表头（含 |），当前行是分隔行 → 回溯收编全部行
+            let header_start = prev_line_start(text, line_start);
+            if header_line_is_table(text[header_start..line_start].trim_end_matches('\n')) {
+                // 开着的块若只覆盖表头行（表头曾被当段落开启）→ 吸收进表格；
+                // 否则在表头之前关闭
+                if let Some((start, kind)) = open.take()
+                    && start < header_start {
+                        blocks.push((start..header_start.saturating_sub(1), kind));
+                    }
+                open = None;
+                let table_start = header_start;
+                let mut table_end = line_end;
+                line_start = advance_after_delimiter(text, line_end + 1, &mut table_end);
+                blocks.push((
+                    table_start..table_end,
+                    BlockKind::Table {
+                        alignments: parse_alignments(trimmed),
+                    },
+                ));
+                // continue 前需保持 line_start 已推进；下轮循环按新行解析
+                if line_start >= text.len() {
+                    break;
+                }
+                continue;
+            } else {
+                open_paragraph_or_extend(&mut blocks, &mut open, line_start);
+                if line_end == text.len() {
+                    break;
+                }
+                line_start = line_end + 1;
+                continue;
+            }
         } else if trimmed.starts_with('>') {
             match &open {
                 Some((_, BlockKind::Quote)) => {}
@@ -84,12 +102,11 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
         } else if let Some((marker, _)) = list_marker(trimmed) {
             close_before(&mut blocks, &mut open, line_start);
             blocks.push((line_start..line_end, BlockKind::ListItem(marker)));
+        } else if let Some((alt, url)) = standalone_image(trimmed) {
+            close_before(&mut blocks, &mut open, line_start);
+            blocks.push((line_start..line_end, BlockKind::Image { alt, url }));
         } else {
-            // 普通行：延续段落或开启新段落
-            if !matches!(&open, Some((_, BlockKind::Paragraph))) {
-                close_before(&mut blocks, &mut open, line_start);
-                open = Some((line_start, BlockKind::Paragraph));
-            }
+            open_paragraph_or_extend(&mut blocks, &mut open, line_start);
         }
 
         if line_end == text.len() {
@@ -109,6 +126,122 @@ pub fn block_kind_of(text: &str) -> BlockKind {
         .next()
         .map(|(_, kind)| kind)
         .unwrap_or(BlockKind::Paragraph)
+}
+
+/// 关闭在 end 之前开启的块。
+fn close_open(
+    blocks: &mut Vec<(Range<usize>, BlockKind)>,
+    open: &mut Option<(usize, BlockKind)>,
+    end: usize,
+) {
+    if let Some((start, kind)) = open.take() {
+        blocks.push((start..end, kind));
+    }
+}
+
+/// 关闭在当前行行首之前开启的块：块尾 = 前一行换行符之前。
+fn close_before(
+    blocks: &mut Vec<(Range<usize>, BlockKind)>,
+    open: &mut Option<(usize, BlockKind)>,
+    line_start: usize,
+) {
+    close_open(blocks, open, line_start.saturating_sub(1));
+}
+
+/// 普通行：延续段落或开启新段落。
+fn open_paragraph_or_extend(
+    blocks: &mut Vec<(Range<usize>, BlockKind)>,
+    open: &mut Option<(usize, BlockKind)>,
+    line_start: usize,
+) {
+    if !matches!(&open, Some((_, BlockKind::Paragraph))) {
+        close_before(blocks, open, line_start);
+        *open = Some((line_start, BlockKind::Paragraph));
+    }
+}
+
+/// GFM 分隔行：只含 |、-、: 与空格，且至少一个分段有 '-'。
+fn is_table_delimiter(trimmed: &str) -> bool {
+    let segments: Vec<&str> = trimmed
+        .split('|')
+        .map(|seg| seg.trim())
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    !segments.is_empty()
+        && segments
+            .iter()
+            .all(|seg| {
+                let body = seg
+                    .strip_prefix(':')
+                    .unwrap_or(seg)
+                    .strip_suffix(':')
+                    .unwrap_or(seg);
+                !body.is_empty() && body.bytes().all(|b| b == b'-')
+            })
+}
+
+/// 分隔行 → 各列对齐。
+fn parse_alignments(trimmed: &str) -> Vec<TableAlignment> {
+    trimmed
+        .split('|')
+        .map(|seg| seg.trim())
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| match (seg.starts_with(':'), seg.ends_with(':')) {
+            (true, true) => TableAlignment::Center,
+            (true, false) => TableAlignment::Left,
+            (false, true) => TableAlignment::Right,
+            (false, false) => TableAlignment::None,
+        })
+        .collect()
+}
+
+/// 前一行行首（line_start 指向当前行首，其前一字符为 '\n'）。
+fn prev_line_start(text: &str, line_start: usize) -> usize {
+    if line_start == 0 {
+        return 0;
+    }
+    text[..line_start - 1]
+        .rfind('\n')
+        .map_or(0, |pos| pos + 1)
+}
+
+/// 表头行判定：含 '|' 且不是分隔行本身。
+fn header_line_is_table(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    trimmed.contains('|') && !is_table_delimiter(trimmed)
+}
+
+/// 从分隔行尾推进，收编所有以 '|' 开头的表体行，返回新行首并更新表尾。
+fn advance_after_delimiter(
+    text: &str,
+    mut cursor: usize,
+    table_end: &mut usize,
+) -> usize {
+    loop {
+        if cursor >= text.len() {
+            return cursor;
+        }
+        let line_end = text[cursor..].find('\n').map_or(text.len(), |pos| cursor + pos);
+        let line = &text[cursor..line_end];
+        if !line.trim_start_matches([' ', '\t']).starts_with('|') {
+            return cursor;
+        }
+        *table_end = line_end;
+        if line_end >= text.len() {
+            return line_end;
+        }
+        cursor = line_end + 1;
+    }
+}
+
+/// 独立图片行：整行恰为 `![alt](url)`。
+pub fn standalone_image(trimmed: &str) -> Option<(String, String)> {
+    let rest = trimmed.strip_prefix("![")?;
+    let close_alt = rest.find("](")?;
+    let alt = &rest[..close_alt];
+    let after = &rest[close_alt + 2..];
+    let url = after.strip_suffix(')')?;
+    (!url.is_empty()).then(|| (alt.to_string(), url.to_string()))
 }
 
 fn heading_level(trimmed: &str) -> Option<u8> {
@@ -240,6 +373,12 @@ mod tests {
         parse_blocks(text).into_iter().map(|(_, k)| k).collect()
     }
 
+    /// 编辑后块映射与全文解析一致（增量重解析的正确性前提）
+    fn doc_check(text: &str) {
+        let doc = crate::Document::from_markdown(text);
+        doc.check_invariants();
+    }
+
     #[test]
     fn headings_and_paragraphs() {
         let text = "# 标题一\n\n正文第一行\n正文第二行\n\n## 小节";
@@ -345,6 +484,62 @@ mod tests {
         assert_eq!(blocks[1].0, 5..8); // 两个换行在 3、4
         // 间隙只有换行
         assert_eq!(&text[blocks[0].0.end..blocks[1].0.start], "\n\n");
+    }
+
+    #[test]
+    fn gfm_tables() {
+        let text = "| 名称 | 数量 |\n| --- | :---: |\n| 苹果 | 3 |\n| 梨 | 5 |";
+        let blocks = parse_blocks(text);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].1,
+            BlockKind::Table {
+                alignments: vec![TableAlignment::None, TableAlignment::Center]
+            }
+        );
+        assert_eq!(&text[blocks[0].0.clone()], text);
+        doc_check(text);
+    }
+
+    #[test]
+    fn table_with_following_paragraph() {
+        let text = "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n正文段落";
+        let blocks = parse_blocks(text);
+        assert_eq!(
+            kinds(text),
+            vec![
+                BlockKind::Table {
+                    alignments: vec![TableAlignment::None, TableAlignment::None]
+                },
+                BlockKind::Paragraph,
+            ]
+        );
+        doc_check(text);
+    }
+
+    #[test]
+    fn pipe_line_without_delimiter_is_paragraph() {
+        assert_eq!(kinds("只是 | 一条 | 竖线"), vec![BlockKind::Paragraph]);
+        assert_eq!(kinds("| 没有分隔行"), vec![BlockKind::Paragraph]);
+    }
+
+    #[test]
+    fn standalone_images() {
+        let text = "![截图](assets/pic.png)";
+        let blocks = parse_blocks(text);
+        assert_eq!(
+            blocks[0].1,
+            BlockKind::Image {
+                alt: "截图".into(),
+                url: "assets/pic.png".into()
+            }
+        );
+        // 行内图片不是独立图片块
+        assert_eq!(
+            kinds("看这张 ![图](x.png) 好看"),
+            vec![BlockKind::Paragraph]
+        );
+        doc_check(text);
     }
 
     #[test]

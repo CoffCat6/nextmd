@@ -13,7 +13,7 @@
 use std::ops::Range;
 
 use gpui::{
-    point, px, relative, size, App, Bounds, ClipboardItem, Context, CursorStyle, Element,
+    point, px, relative, size, App, Bounds, ClipboardItem, Context, Corners, CursorStyle, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString,
@@ -22,6 +22,9 @@ use gpui::{
 use nmd_core::{
     BlockKind, Document, InlineSpan, InlineStyle, RenderedInline, inline::parse_inline, parser,
 };
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
 use crate::theme::{Theme, theme_for};
 use nmd_engine::{History, Selection, commands, cursor};
 
@@ -31,7 +34,7 @@ actions!(
         Backspace, DeleteForward, Enter, Left, Right, Up, Down, Home, End,
         WordLeft, WordRight, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectHome, SelectEnd, SelectWordLeft, SelectWordRight, SelectAll,
-        Copy, Cut, Paste, Undo, Redo, Save, Open, New, ToggleBold, ToggleItalic,
+        Copy, Cut, Paste, Undo, Redo, Save, Open, New, ToggleBold, ToggleItalic, ExportHtml,
     ]
 );
 
@@ -47,6 +50,8 @@ pub enum EditorEvent {
     NewRequested,
     /// 点击最近文件条目：打开指定路径。
     OpenPath(std::path::PathBuf),
+    /// 导出 HTML（app 层决定路径并写盘）。
+    ExportHtml,
 }
 
 impl gpui::EventEmitter<EditorEvent> for BlockPrototype {}
@@ -81,6 +86,8 @@ pub struct BlockPrototype {
     /// 渲染态缓存（按块索引对齐；编辑后失效）。
     rendered: Vec<RenderedInline>,
     rendered_dirty: bool,
+    /// 图片缓存。
+    image_cache: ImageCache,
     /// 每行布局缓存（prepaint/paint 阶段刷新，按全文行号索引）。
     entries: Vec<LineEntry>,
     // ---- 文件状态（持久化动作由 app 层经 EditorEvent 执行） ----
@@ -98,6 +105,9 @@ pub struct BlockPrototype {
     note: Option<String>,
 }
 
+/// 图片解码缓存：url 解析键 → (渲染图, 宽, 高)；None = 加载失败。
+pub type ImageCache = HashMap<String, Option<(Arc<gpui::RenderImage>, u32, u32)>>;
+
 /// 一行的布局与绘制信息。
 struct LineEntry {
     shaped: Option<ShapedLine>,
@@ -106,6 +116,11 @@ struct LineEntry {
     /// 可用宽度（总宽 - 缩进）。
     width: Pixels,
     font_size: Pixels,
+    /// 行高（图片行 = 图片显示高度）。
+    height: Pixels,
+    /// 所属块类型（M2 虚拟化渲染分支用）。
+    #[allow(dead_code)]
+    kind: Option<BlockKind>,
 }
 
 impl BlockPrototype {
@@ -122,6 +137,7 @@ impl BlockPrototype {
             is_selecting: false,
             rendered: Vec::new(),
             rendered_dirty: true,
+            image_cache: HashMap::new(),
             entries: Vec::new(),
             path: None,
             recents: Vec::new(),
@@ -432,6 +448,14 @@ impl BlockPrototype {
         cx.emit(EditorEvent::NewRequested);
     }
 
+    fn export_html_action(&mut self, _: &ExportHtml, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(EditorEvent::ExportHtml);
+    }
+
+    fn export_html_button(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(EditorEvent::ExportHtml);
+    }
+
     fn toggle_recents_panel(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.show_recents = !self.show_recents;
         cx.notify();
@@ -545,7 +569,7 @@ impl BlockPrototype {
             .position(|entry| {
                 position.y >= entry.origin.y - px(LINE_GAP / 2.)
                     && position.y
-                        <= entry.origin.y + line_height_of(entry.font_size) + px(LINE_GAP / 2.)
+                        <= entry.origin.y + entry.height + px(LINE_GAP / 2.)
             })
             .or(if self.entries.is_empty() {
                 None
@@ -841,22 +865,25 @@ impl Render for BlockPrototype {
             .doc
             .block_at(self.sel.head.min(self.doc.len_bytes()))
             .map_or_else(|| "—".to_string(), |b| (b + 1).to_string());
+        let char_count = self.doc.char_count();
         let status = if self.sel.is_empty() {
             format!(
-                "行 {}/{} · 列 {} · 块 {}/{}",
+                "行 {}/{} · 列 {} · 块 {}/{} · {} 字",
                 line + 1,
                 self.doc.line_count(),
                 self.desired_col,
                 block_label,
                 self.doc.block_count(),
+                char_count,
             )
         } else {
             format!(
-                "行 {}/{} · 已选 {selection_len} 字符 · 块 {}/{}",
+                "行 {}/{} · 已选 {selection_len} 字符 · 块 {}/{} · {} 字",
                 line + 1,
                 self.doc.line_count(),
                 block_label,
                 self.doc.block_count(),
+                char_count,
             )
         };
 
@@ -908,6 +935,21 @@ impl Render for BlockPrototype {
                                         cx.listener(Self::toggle_recents_panel),
                                     )
                                     .child("最近文件"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(theme.body_bg))
+                                    .text_color(rgb(theme.muted))
+                                    .text_sm()
+                                    .hover(|style| style.text_color(rgb(theme.fg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::export_html_button),
+                                    )
+                                    .child("导出 HTML"),
                             ),
                     )
                     .child(
@@ -980,6 +1022,7 @@ impl Render for BlockPrototype {
                     .on_action(cx.listener(Self::save))
                     .on_action(cx.listener(Self::open))
                     .on_action(cx.listener(Self::new_doc))
+                    .on_action(cx.listener(Self::export_html_action))
                     .on_action(cx.listener(Self::toggle_bold))
                     .on_action(cx.listener(Self::toggle_italic))
                     .on_key_down(cx.listener(Self::on_key_down))
@@ -1014,8 +1057,21 @@ struct BlocksElement {
 
 struct PrepaintState {
     entries: Vec<LineEntry>,
-    underlays: Vec<PaintQuad>, // 代码块底色 / 选区 / 勾选框（先画）
-    overlays: Vec<PaintQuad>,  // 分割线 / 引用条 / 强调条 / 光标（后画）
+    underlays: Vec<PaintQuad>, // 代码块底色 / 选区 / 勾选框 / 表格底（先画）
+    overlays: Vec<PaintQuad>,  // 分割线 / 引用条 / 强调条 / 表格线 / 光标
+    table_rows: Vec<TableRowPaint>,
+    images: Vec<(Arc<gpui::RenderImage>, Bounds<Pixels>)>,
+}
+
+/// 表格一行的绘制数据（网格线与单元格文本在 paint 阶段绘制）。
+struct TableRowPaint {
+    row_bounds: Bounds<Pixels>,
+    cells: Vec<String>,
+    alignments: Vec<nmd_core::TableAlignment>,
+    is_header: bool,
+    /// 分隔行标记（M2 表格编辑用）。
+    #[allow(dead_code)]
+    separator_row: bool,
 }
 
 fn line_height_of(font_size: Pixels) -> Pixels {
@@ -1055,10 +1111,30 @@ impl Element for BlocksElement {
         let total: f32 = (0..count)
             .map(|line| {
                 let ls = view.doc.line_start(line);
-                f32::from(view.doc.block_at(ls).map_or(base_size, |index| {
+                let base = f32::from(view.doc.block_at(ls).map_or(base_size, |index| {
                     block_font_size(&view.doc.block(index).kind, base_size)
-                })) * 1.45
-                    + LINE_GAP
+                })) * 1.45;
+                // 图片行：用缓存里的已显示高度估算（未加载时按默认行高）
+                match view.doc.block_at(ls) {
+                    Some(index)
+                        if matches!(view.doc.block(index).kind, BlockKind::Image { .. }) =>
+                    {
+                        let url = match &view.doc.block(index).kind {
+                            BlockKind::Image { url, .. } => {
+                                resolve_image_url(
+                                    url,
+                                    view.path.as_ref().and_then(|p| p.parent()),
+                                )
+                            }
+                            _ => String::new(),
+                        };
+                        view.image_cache.get(&url).and_then(|c| c.as_ref()).map_or(
+                            base + LINE_GAP,
+                            |(_, _, h)| *h as f32 * 1.0 + LINE_GAP + 4.0,
+                        )
+                    }
+                    _ => base + LINE_GAP,
+                }
             })
             .sum();
         let mut style = Style::default();
@@ -1067,6 +1143,7 @@ impl Element for BlocksElement {
         (window.request_layout(style, [], cx), ())
     }
 
+    #[allow(unused_assignments, unused_mut)]
     fn prepaint(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -1078,7 +1155,7 @@ impl Element for BlocksElement {
     ) -> Self::PrepaintState {
         let theme = theme_for(window.appearance());
         // 读取视图状态（Document 克隆廉价：rope 为 Arc）
-        let (doc, sel, marked_range, mut rendered, rendered_dirty) = {
+        let (doc, sel, marked_range, mut rendered, rendered_dirty, doc_dir, mut image_cache) = {
             let view = self.view.read(cx);
             (
                 view.doc.clone(),
@@ -1086,8 +1163,11 @@ impl Element for BlocksElement {
                 view.marked_range.clone(),
                 view.rendered.clone(),
                 view.rendered_dirty,
+                view.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)),
+                view.image_cache.clone(),
             )
         };
+        let view_state_doc_dir = doc_dir;
         let base_font = window.text_style().font();
         let base_size = window.text_style().font_size.to_pixels(window.rem_size());
         let active_block = doc.block_at(sel.head.min(doc.len_bytes()));
@@ -1116,6 +1196,8 @@ impl Element for BlocksElement {
         let mut entries = Vec::with_capacity(doc.line_count());
         let mut underlays = Vec::new();
         let mut overlays = Vec::new();
+        let mut table_rows: Vec<TableRowPaint> = Vec::new();
+        let mut images: Vec<(Arc<gpui::RenderImage>, Bounds<Pixels>)> = Vec::new();
         let mut y = bounds.origin.y;
 
         for line in 0..doc.line_count() {
@@ -1128,16 +1210,21 @@ impl Element for BlocksElement {
             });
 
             let kind = block.map(|index| doc.block(index).kind.clone());
+            let is_active = block.is_some() && block == active_block;
+
             let font_size = kind
                 .as_ref()
                 .map_or(base_size, |kind| block_font_size(kind, base_size));
-            let indent = block_indent(kind.as_ref(), is_source);
-            let line_h = line_height_of(font_size);
-            let origin = point(bounds.origin.x + px(indent), y);
-            let width = bounds.size.width - px(indent);
+            let _indent = block_indent(kind.as_ref(), is_source);
+            let base_line_h = line_height_of(font_size);
 
-            // 行内容：编辑态 = 源行 + 行内辅助跨度；渲染态 = 剥离标记的排版结果
-            let (line_text, spans, prefix) = if is_source {
+            // 各类型的行内容与行高
+            let mut line_h = base_line_h;
+            let mut shaped: Option<ShapedLine> = None;
+            let _entry_kind = kind.clone();
+
+            if is_source {
+                // 源码态：源行 + 行内辅助色（表格/图片/分割线行也显示源码）
                 let text = doc.text_slice(line_start..line_end);
                 let spans = block
                     .filter(|index| Some(*index) == active_block)
@@ -1150,98 +1237,240 @@ impl Element for BlocksElement {
                         )
                     })
                     .unwrap_or_default();
-                (text, spans, String::new())
-            } else {
-                let index = block.unwrap();
-                let block_info = doc.block(index);
-                let first_line = doc.line_of(block_info.start);
-                let last_line = doc.line_of(block_info.end.saturating_sub(1).max(block_info.start));
-                let line_in_block = line - first_line;
-                let source_count = last_line - first_line + 1;
-                let rendered_lines: Vec<&str> = rendered
-                    .get(index)
-                    .map(|r| r.lines().collect())
-                    .unwrap_or_default();
-                if rendered_lines.len() == source_count
-                    && let Some(content) = rendered_lines.get(line_in_block)
-                {
-                    // 渲染跨度换算到行内（行在渲染文本中的相对区间）
-                    let line_off: usize = rendered
-                        .get(index)
-                        .map(|r| {
-                            r.text
-                                .split('\n')
-                                .take(line_in_block)
-                                .map(|l| l.len() + 1)
-                                .sum()
-                        })
-                        .unwrap_or(0);
-                    let spans = rendered
-                        .get(index)
-                        .map(|r| spans_for_line(&r.spans, line_off, line_off + content.len()))
-                        .unwrap_or_default();
-                    (
-                        content.to_string(),
-                        spans,
-                        item_prefix(&kind, line == first_line),
-                    )
-                } else {
-                    // 行数不一致（解析差异兜底）：退回源码态
-                    (doc.text_slice(line_start..line_end), Vec::new(), String::new())
+                let (font, color, indent) =
+                    line_visual(&theme, kind.as_ref(), is_active, base_font.clone());
+                let origin = point(bounds.origin.x + px(indent), y);
+                let width = bounds.size.width - px(indent);
+                let runs = runs_from_spans(&theme, &text, &spans, font, color, 0);
+                let mut runs = runs;
+                if let Some(marked) = &marked_range {
+                    apply_mark_underline(&theme, &mut runs, &text, marked, line_start);
                 }
-            };
-
-            // 行文本 = 前缀 + 内容（渲染态列表前缀在这里）
-            let full_text = format!("{prefix}{line_text}");
-            let prefix_len = prefix.len();
-            let color = line_color(&theme, kind.as_ref());
-            let mut runs = runs_from_spans(
-                &theme,
-                &full_text,
-                &spans,
-                base_font.clone(),
-                color,
-                prefix_len,
-            );
-            if is_source && let Some(marked) = &marked_range {
-                apply_mark_underline(&theme, &mut runs, &full_text, marked, line_start);
-            }
-
-            let shaped = if matches!(kind.as_ref(), Some(BlockKind::ThematicBreak)) {
-                None
-            } else {
-                Some(
+                shaped = Some(
                     window
                         .text_system()
-                        .shape_line(SharedString::from(full_text), font_size, &runs, None),
-                )
-            };
-
-            // 任务列表勾选框（渲染态）
-            if !is_source
-                && let Some(checked) = task_checked(&kind)
-            {
-                let box_size = px(14.);
-                let box_y = y + (line_h - box_size) / 2.;
-                // 框贴编辑区左缘（文字缩进 26px 起步，互不重叠）
-                let box_bounds = Bounds::new(
-                    point(bounds.origin.x + px(8.), box_y),
-                    size(box_size, box_size),
+                        .shape_line(SharedString::from(text), font_size, &runs, None),
                 );
-                if checked {
-                    underlays.push(fill(box_bounds, rgb(theme.blue)));
-                } else {
-                    underlays.push(fill(box_bounds, rgb(theme.checkbox_unchecked)));
-                }
+                entries.push(LineEntry {
+                    shaped,
+                    origin,
+                    width,
+                    font_size,
+                    height: line_h,
+                    kind: kind.clone(),
+                });
+                y += line_h + px(LINE_GAP);
+                continue;
             }
 
-            entries.push(LineEntry {
-                shaped,
-                origin,
-                width,
-                font_size,
-            });
-            y += line_h + px(LINE_GAP);
+            match kind.as_ref() {
+                Some(BlockKind::Table { .. }) => {
+                    // 表格渲染态：本行 = 表格的一行，网格在 paint 阶段绘制
+                    let index = block.unwrap();
+                    let table = doc.block(index);
+                    let first_line = doc.line_of(table.start);
+                    let row = line - first_line;
+                    let text = doc.text_slice(line_start..line_end);
+                    let cells = split_table_cells(&text);
+                    if let Some(alignments) = table_alignments(&kind).cloned() {
+                        table_rows.push(TableRowPaint {
+                            row_bounds: Bounds::new(
+                                point(bounds.origin.x, y),
+                                size(bounds.size.width, base_line_h),
+                            ),
+                            cells,
+                            alignments,
+                            is_header: row == 0,
+                            separator_row: row == 1,
+                        });
+                    }
+                    entries.push(LineEntry {
+                        shaped: None,
+                        origin: point(bounds.origin.x, y),
+                        width: bounds.size.width,
+                        font_size,
+                        height: base_line_h,
+                        kind: kind.clone(),
+                    });
+                    y += base_line_h + px(LINE_GAP);
+                }
+                Some(BlockKind::Image { alt, url }) => {
+                    // 图片渲染态：加载（带缓存）+ 等比缩放到可用宽度
+                    let img_key = resolve_image_url(url, view_state_doc_dir.as_deref());
+                    let cached = cached_image(&mut image_cache, &img_key);
+                    match &cached {
+                        Some((render_image, src_w, src_h)) => {
+                            let avail = bounds.size.width - px(12.);
+                            let max_h = px(320.);
+                            let scale = (f32::from(avail) / *src_w as f32)
+                                .min(f32::from(max_h) / *src_h as f32)
+                                .min(1.0);
+                            let disp_w = px(*src_w as f32 * scale);
+                            let disp_h = px(*src_h as f32 * scale);
+                            let origin = point(bounds.origin.x + px(6.), y);
+                            images.push((
+                                render_image.clone(),
+                                Bounds::new(origin, size(disp_w, disp_h)),
+                            ));
+                            entries.push(LineEntry {
+                                shaped: None,
+                                origin,
+                                width: disp_w,
+                                font_size,
+                                height: disp_h,
+                                kind: kind.clone(),
+                            });
+                            y += disp_h + px(LINE_GAP);
+                        }
+                        None => {
+                            // 加载失败：绘制占位行
+                            let placeholder = format!("🖼 无法加载图片：{alt}（{url}）");
+                            let runs = vec![TextRun {
+                                len: placeholder.len(),
+                                font: base_font.clone(),
+                                color: rgb(theme.muted).into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }];
+                            shaped = Some(
+                                window.text_system().shape_line(
+                                    SharedString::from(placeholder),
+                                    font_size,
+                                    &runs,
+                                    None,
+                                ),
+                            );
+                            entries.push(LineEntry {
+                                shaped,
+                                origin: point(bounds.origin.x, y),
+                                width: bounds.size.width,
+                                font_size,
+                                height: line_h,
+                                kind: kind.clone(),
+                            });
+                            y += line_h + px(LINE_GAP);
+                        }
+                    }
+                }
+                Some(BlockKind::ThematicBreak) => {
+                    // 渲染态分割线：横线由块级图形绘制；行占位
+                    entries.push(LineEntry {
+                        shaped: None,
+                        origin: point(bounds.origin.x, y),
+                        width: bounds.size.width,
+                        font_size,
+                        height: base_line_h,
+                        kind: kind.clone(),
+                    });
+                    y += base_line_h + px(LINE_GAP);
+                }
+                _ => {
+                    // 其余块渲染态：剥离标记的排版行（原逻辑）
+                    let index = block.unwrap();
+                    let block_info = doc.block(index);
+                    let first_line = doc.line_of(block_info.start);
+                    let last_line =
+                        doc.line_of(block_info.end.saturating_sub(1).max(block_info.start));
+                    let line_in_block = line - first_line;
+                    let source_count = last_line - first_line + 1;
+                    let rendered_lines: Vec<&str> = rendered
+                        .get(index)
+                        .map(|r| r.lines().collect())
+                        .unwrap_or_default();
+                    if rendered_lines.len() == source_count
+                        && let Some(content) = rendered_lines.get(line_in_block)
+                    {
+                        let line_off: usize = rendered
+                            .get(index)
+                            .map(|r| {
+                                r.text.split('\n').take(line_in_block).map(|l| l.len() + 1).sum()
+                            })
+                            .unwrap_or(0);
+                        let spans = rendered
+                            .get(index)
+                            .map(|r| spans_for_line(&r.spans, line_off, line_off + content.len()))
+                            .unwrap_or_default();
+                        let (font, color, indent) =
+                            line_visual(&theme, kind.as_ref(), false, base_font.clone());
+                        let origin = point(bounds.origin.x + px(indent), y);
+                        let width = bounds.size.width - px(indent);
+                        let prefix = item_prefix(&kind, line == first_line);
+                        let full_text = format!("{prefix}{content}");
+                        let runs = runs_from_spans(
+                            &theme,
+                            &full_text,
+                            &spans,
+                            font,
+                            color,
+                            prefix.len(),
+                        );
+                        shaped = Some(
+                            window.text_system().shape_line(
+                                SharedString::from(full_text),
+                                font_size,
+                                &runs,
+                                None,
+                            ),
+                        );
+                        entries.push(LineEntry {
+                            shaped,
+                            origin,
+                            width,
+                            font_size,
+                            height: line_h,
+                            kind: kind.clone(),
+                        });
+                        // 任务列表勾选框（首行；框贴编辑区左缘）
+                        if line == first_line
+                            && let Some(BlockKind::ListItem(nmd_core::ListMarker::Task {
+                                checked,
+                                ..
+                            })) = kind.as_ref()
+                        {
+                            let box_size = px(14.);
+                            let box_y = origin.y + (line_h - box_size) / 2.;
+                            let box_bounds = Bounds::new(
+                                point(bounds.origin.x + px(8.), box_y),
+                                size(box_size, box_size),
+                            );
+                            if *checked {
+                                underlays.push(fill(box_bounds, rgb(theme.blue)));
+                            } else {
+                                underlays.push(fill(box_bounds, rgb(theme.checkbox_unchecked)));
+                            }
+                        }
+                        y += line_h + px(LINE_GAP);
+                    } else {
+                        // 行数不一致兜底：源码态
+                        let text = doc.text_slice(line_start..line_end);
+                        shaped = Some(
+                            window.text_system().shape_line(
+                                SharedString::from(text.clone()),
+                                font_size,
+                                &[TextRun {
+                                    len: text.len(),
+                                    font: base_font.clone(),
+                                    color: rgb(theme.fg).into(),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                }],
+                                None,
+                            ),
+                        );
+                        entries.push(LineEntry {
+                            shaped,
+                            origin: point(bounds.origin.x, y),
+                            width: bounds.size.width,
+                            font_size,
+                            height: line_h,
+                            kind: kind.clone(),
+                        });
+                        y += line_h + px(LINE_GAP);
+                    }
+                }
+            }
         }
 
         // 块级图形（代码块底色、引用条、分割线、活动块强调条）
@@ -1305,7 +1534,7 @@ impl Element for BlocksElement {
                 underlays.push(fill(
                     Bounds::new(
                         point(entry.origin.x + x0, entry.origin.y),
-                        size(px(x1 - f32::from(x0)), line_height_of(entry.font_size)),
+                        size(px(x1 - f32::from(x0)), entry.height),
                     ),
                     rgb(theme.selection),
                 ));
@@ -1326,7 +1555,7 @@ impl Element for BlocksElement {
             overlays.push(fill(
                 Bounds::new(
                     point(entry.origin.x + x, entry.origin.y),
-                    size(px(2.), line_height_of(entry.font_size)),
+                    size(px(2.), entry.height),
                 ),
                 rgb(theme.blue),
             ));
@@ -1339,11 +1568,16 @@ impl Element for BlocksElement {
                 view.rendered_dirty = false;
             });
         }
+        self.view.update(cx, |view, _| {
+            view.image_cache = image_cache;
+        });
 
         PrepaintState {
             entries,
             underlays,
             overlays,
+            table_rows,
+            images,
         }
     }
 
@@ -1370,12 +1604,19 @@ impl Element for BlocksElement {
         for entry in &prepaint.entries {
             if let Some(shaped) = &entry.shaped {
                 shaped
-                    .paint(entry.origin, line_height_of(entry.font_size), window, cx)
+                    .paint(entry.origin, entry.height, window, cx)
                     .unwrap();
             }
         }
         for quad in prepaint.overlays.drain(..) {
             window.paint_quad(quad);
+        }
+        // 表格网格 + 单元格文本
+        for row in &prepaint.table_rows {
+            paint_table_row(row, window, cx, &theme_of_window(window));
+        }
+        for (image, bounds) in &prepaint.images {
+            let _ = window.paint_image(*bounds, Corners::default(), image.clone(), 0, false);
         }
 
         let entries = std::mem::take(&mut prepaint.entries);
@@ -1385,12 +1626,67 @@ impl Element for BlocksElement {
     }
 }
 
-/// 任务列表项的勾选状态（渲染态画勾选框）。
-fn task_checked(kind: &Option<BlockKind>) -> Option<bool> {
-    match kind.as_ref()? {
-        BlockKind::ListItem(nmd_core::ListMarker::Task { checked, .. }) => Some(*checked),
-        _ => None,
+/// paint 阶段取主题（与 prepaint 同源：窗口外观）。
+fn theme_of_window(window: &Window) -> Theme {
+    theme_for(window.appearance())
+}
+
+/// 表格单行绘制：底色、网格线、单元格文本（v1 单行截断，不换行）。
+fn paint_table_row(row: &TableRowPaint, window: &mut Window, cx: &mut App, theme: &Theme) {
+    let bounds = row.row_bounds;
+    let line_h = bounds.size.height;
+    let columns = row.alignments.len().max(1);
+    let col_w = bounds.size.width / columns as f32;
+
+    // 表头底色
+    if row.is_header {
+        window.paint_quad(fill(bounds, rgb(theme.body_bg)));
     }
+
+    // 单元格文本
+    let font = gpui::font("Noto Sans CJK SC");
+    let mut font = font;
+    if row.is_header {
+        font.weight = gpui::FontWeight(700.);
+    }
+    for (col, cell) in row.cells.iter().enumerate().take(columns) {
+        let x = bounds.left() + col_w * col as f32 + px(8.);
+        let run = TextRun {
+            len: cell.len(),
+            font: font.clone(),
+            color: rgb(theme.fg).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window.text_system().shape_line(
+            SharedString::from(cell.clone()),
+            px(15.),
+            &[run],
+            Some(col_w - px(16.)),
+        );
+        // 对齐：v1 统一左对齐（列宽 = 均分；Center/Right 的偏移在 M2 精化）
+        let _ = row.alignments.get(col);
+        shaped
+            .paint(point(x, bounds.top() + px(4.)), line_h, window, cx)
+            .unwrap();
+    }
+
+    // 网格线：列分隔 + 行分隔
+    for col in 1..columns {
+        let x = bounds.left() + col_w * col as f32;
+        window.paint_quad(fill(
+            Bounds::new(point(x, bounds.top()), size(px(1.), line_h)),
+            rgb(theme.overlay),
+        ));
+    }
+    window.paint_quad(fill(
+        Bounds::new(
+            point(bounds.left(), bounds.bottom() - px(1.)),
+            size(bounds.size.width, px(1.)),
+        ),
+        rgb(theme.overlay),
+    ));
 }
 
 /// 渲染态列表项前缀（首行；其余行不需要）。
@@ -1421,12 +1717,37 @@ fn block_indent(kind: Option<&BlockKind>, is_source: bool) -> f32 {
     }
 }
 
-/// 行文字颜色。
-fn line_color(theme: &Theme, kind: Option<&BlockKind>) -> gpui::Hsla {
+/// 行的视觉样式：字体、颜色、缩进（块级图形由第二遍统一绘制）。
+#[allow(clippy::type_complexity)]
+fn line_visual(
+    theme: &Theme,
+    kind: Option<&BlockKind>,
+    is_active: bool,
+    base_font: gpui::Font,
+) -> (gpui::Font, gpui::Hsla, f32) {
+    let color = if is_active {
+        rgb(theme.fg).into()
+    } else {
+        rgb(theme.muted).into()
+    };
     match kind {
-        Some(BlockKind::Quote) => rgb(theme.muted).into(),
-        Some(BlockKind::CodeBlock { .. }) => rgb(theme.green).into(),
-        _ => rgb(theme.fg).into(),
+        Some(BlockKind::Heading { .. }) => {
+            let mut font = base_font;
+            font.weight = gpui::FontWeight(700.);
+            (font, rgb(theme.fg).into(), 0.)
+        }
+        Some(BlockKind::Quote) => {
+            let mut font = base_font;
+            font.style = gpui::FontStyle::Italic;
+            (font, rgb(theme.muted).into(), 20.)
+        }
+        Some(BlockKind::CodeBlock { .. }) => {
+            let mut font = base_font;
+            font.family = MONO_FONT.into();
+            (font, rgb(theme.green).into(), 12.)
+        }
+        Some(BlockKind::ListItem(_)) => (base_font, color, 16.),
+        _ => (base_font, color, 0.),
     }
 }
 
@@ -1661,3 +1982,65 @@ fn recents_panel(
         .children(rows)
         .into_any_element()
 }
+
+/// 表格行切分单元格：去掉首尾空段，逐格 trim。
+fn split_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+/// 从块类型取表格对齐（非表格返回 None）。
+fn table_alignments(kind: &Option<BlockKind>) -> Option<&Vec<nmd_core::TableAlignment>> {
+    match kind.as_ref()? {
+        BlockKind::Table { alignments } => Some(alignments),
+        _ => None,
+    }
+}
+
+/// 解析图片 url 到加载键：绝对路径 / file:// / 相对文档目录 / 工作目录。
+fn resolve_image_url(url: &str, doc_dir: Option<&Path>) -> String {
+    if let Some(rest) = url.strip_prefix("file://") {
+        return rest.to_string();
+    }
+    if Path::new(url).is_absolute() {
+        return url.to_string();
+    }
+    if let Some(dir) = doc_dir {
+        return dir.join(url).to_string_lossy().into_owned();
+    }
+    url.to_string()
+}
+
+/// 加载并解码图片（带缓存；失败缓存 None 避免重复 IO）。
+fn load_image(cache: &mut ImageCache, key: &str) -> Option<(Arc<gpui::RenderImage>, u32, u32)> {
+    if let Some(hit) = cache.get(key) {
+        return hit.clone();
+    }
+    let loaded = (|| {
+        let bytes = std::fs::read(key).ok()?;
+        let format = image::ImageFormat::from_path(key).ok()?;
+        let decoded = image::load_from_memory_with_format(&bytes, format).ok()?;
+        let mut buffer = decoded.into_rgba8();
+        let (w, h) = (buffer.width(), buffer.height());
+        // RGBA → BGRA（gpui 渲染管线要求）
+        for pixel in buffer.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let frame = image::Frame::new(buffer);
+        let render_image = gpui::RenderImage::new(smallvec::smallvec![frame]);
+        Some((std::sync::Arc::new(render_image), w, h))
+    })();
+    cache.insert(key.to_string(), loaded.clone());
+    loaded
+}
+
+/// 视图缓存的便捷入口（委托 load_image）。
+fn cached_image(cache: &mut ImageCache, key: &str) -> Option<(Arc<gpui::RenderImage>, u32, u32)> {
+    load_image(cache, key)
+}
+

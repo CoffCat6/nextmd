@@ -15,6 +15,6 @@ pub mod document;
 pub mod inline;
 pub mod parser;
 
-pub use block::{BlockKind, ListMarker};
+pub use block::{BlockKind, ListMarker, TableAlignment};
 pub use document::{BlockInfo, Document};
 pub use inline::{InlineSpan, InlineStyle, RenderedInline};

@@ -18,6 +18,19 @@ pub enum BlockKind {
     CodeBlock { info: Option<String> },
     /// 分割线。
     ThematicBreak,
+    /// GFM 表格（源文本含全部行；单元格在渲染时按列切分）。
+    Table { alignments: Vec<TableAlignment> },
+    /// 独立图片行 `![alt](url)`（渲染态加载并绘制本地图片）。
+    Image { alt: String, url: String },
+}
+
+/// 表格列对齐（GFM 分隔行 `:---` / `:---:` / `---:`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAlignment {
+    None,
+    Left,
+    Center,
+    Right,
 }
 
 /// 列表项标记。
@@ -39,6 +52,12 @@ impl BlockKind {
             self,
             BlockKind::ListItem(_) | BlockKind::Quote | BlockKind::CodeBlock { .. }
         )
+    }
+
+    /// 是否为"整块渲染"块：渲染态不显示源码，只画图形/内容
+    /// （图片、分割线；代码块例外——始终源码态）。
+    pub fn is_fully_rendered(&self) -> bool {
+        matches!(self, BlockKind::Image { .. } | BlockKind::ThematicBreak)
     }
 }
 

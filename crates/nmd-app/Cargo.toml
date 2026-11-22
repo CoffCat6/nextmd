@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 gpui.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false, features = ["simd", "html"] }
 nmd-core.workspace = true
 nmd-ui.workspace = true
 unicode-segmentation = "1"

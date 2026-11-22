@@ -7,6 +7,7 @@
 //! 键位绑定按 key_context 区分（"TextInput" = 沙盒输入框，
 //! "BlockEditor" = 块原型编辑区），同一按键在不同视图派发到各自 action。
 
+mod export;
 mod ime_sandbox;
 mod storage;
 
@@ -17,6 +18,7 @@ use gpui::{
 use ime_sandbox::ImeSandbox;
 use std::path::PathBuf;
 use nmd_ui::block_prototype::{
+    ExportHtml as BlockExportHtml,
     Backspace as BlockBackspace, BlockPrototype, Copy as BlockCopy, Cut as BlockCut,
     DeleteForward as BlockDelete, Down as BlockDown, EditorEvent, End as BlockEnd, Enter,
     Home as BlockHome, Left as BlockLeft, New as BlockNew, Open as BlockOpen, Paste as BlockPaste,
@@ -74,6 +76,7 @@ fn main() {
             KeyBinding::new("ctrl-v", BlockPaste, Some("BlockEditor")),
             KeyBinding::new("ctrl-b", BlockToggleBold, Some("BlockEditor")),
             KeyBinding::new("ctrl-i", BlockToggleItalic, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-e", BlockExportHtml, Some("BlockEditor")),
             KeyBinding::new("ctrl-s", BlockSave, Some("BlockEditor")),
             KeyBinding::new("ctrl-o", BlockOpen, Some("BlockEditor")),
             KeyBinding::new("ctrl-n", BlockNew, Some("BlockEditor")),
@@ -151,6 +154,7 @@ fn main() {
                 EditorEvent::OpenRequested => open_document(&root, cx),
                 EditorEvent::NewRequested => new_document(&root, cx),
                 EditorEvent::OpenPath(path) => load_document_path(&root.clone(), cx, path.clone()),
+                EditorEvent::ExportHtml => export_html(&root, cx),
             })
             .detach();
 
@@ -287,6 +291,60 @@ fn open_document(root: &Entity<BlockPrototype>, cx: &mut App) {
 fn refresh_recents(root: &Entity<BlockPrototype>, cx: &mut App) {
     let recents = storage::load_recents();
     root.update(cx, |view, cx| view.set_recents(recents, cx));
+}
+
+/// 导出 HTML：与文档同目录同名 .html（未命名走另存为）。
+fn export_html(root: &Entity<BlockPrototype>, cx: &mut App) {
+    let (title, markdown, doc_path) = root.update(cx, |view, _| {
+        (
+            view.path()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "未命名".into()),
+            view.content(),
+            view.path().map(|p| p.to_path_buf()),
+        )
+    });
+    let html = export::markdown_to_html(&title, &markdown);
+
+    match doc_path {
+        Some(doc) => {
+            let mut target = doc.clone();
+            target.set_extension("html");
+            write_export(root, cx, target, html);
+        }
+        None => {
+            let root = root.clone();
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let receiver = cx.prompt_for_new_path(&home, Some("未命名.html"));
+            cx.spawn(async move |cx| {
+                if let Ok(Ok(Some(target))) = receiver.await {
+                    if let Err(err) = std::fs::write(&target, &html) {
+                        eprintln!("导出失败：{err}");
+                        return;
+                    }
+                    root.update(cx, |view, cx| {
+                        view.set_note(Some(format!("已导出 {}", target.display())), cx);
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
+    }
+}
+
+/// 同步上下文的导出落盘 + 顶栏提示。
+fn write_export(root: &Entity<BlockPrototype>, cx: &mut App, target: PathBuf, html: String) {
+    match std::fs::write(&target, &html) {
+        Ok(()) => {
+            root.update(cx, |view, cx| {
+                view.set_note(Some(format!("已导出 {}", target.display())), cx);
+            });
+        }
+        Err(err) => eprintln!("导出失败：{err}"),
+    }
 }
 
 /// 新建：替换为空文档并清除恢复快照。
