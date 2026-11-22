@@ -1,0 +1,58 @@
+//! 块类型定义（P0 范围，见计划书 2.1）。
+//!
+//! 块映射是解析器对全文 Rope 的派生视图：块 = 一段连续源文本 + 类型。
+//! 类型携带渲染所需的最小元数据；样式推导在 nmd-ui。
+
+/// 文档中的一个块。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockKind {
+    /// 段落（可含多个源行，行内以单个 `\n` 连接）。
+    Paragraph,
+    /// ATX 标题 `#`–`######`。
+    Heading { level: u8 },
+    /// 列表项（每行一项；连续项行在渲染时归组）。
+    ListItem(ListMarker),
+    /// 引用块（连续 `>` 行；源文本含 `>` 前缀）。
+    Quote,
+    /// 围栏代码块（源文本含首尾围栏行）。
+    CodeBlock { info: Option<String> },
+    /// 分割线。
+    ThematicBreak,
+}
+
+/// 列表项标记。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListMarker {
+    /// 无序列表：`-` / `*` / `+`。
+    Bullet(char),
+    /// 有序列表：序号 + `.` 或 `)`。
+    Ordered { number: u32, delimiter: char },
+    /// 任务列表：无序标记 + `[ ]` / `[x]`。
+    Task { marker: char, checked: bool },
+}
+
+impl BlockKind {
+    /// 是否为"行级延续"块：在其末尾按 Enter 时只插入单个换行
+    /// （代码块续行、列表新项、引用续行），其余块插入空行分隔。
+    pub fn continues_with_newline(&self) -> bool {
+        matches!(
+            self,
+            BlockKind::ListItem(_) | BlockKind::Quote | BlockKind::CodeBlock { .. }
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newline_continuation_semantics() {
+        assert!(!BlockKind::Paragraph.continues_with_newline());
+        assert!(!BlockKind::Heading { level: 1 }.continues_with_newline());
+        assert!(BlockKind::ListItem(ListMarker::Bullet('-')).continues_with_newline());
+        assert!(BlockKind::Quote.continues_with_newline());
+        assert!(BlockKind::CodeBlock { info: None }.continues_with_newline());
+        assert!(!BlockKind::ThematicBreak.continues_with_newline());
+    }
+}

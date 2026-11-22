@@ -1,0 +1,344 @@
+//! 块级 Markdown 解析器（计划书 4.4：先按行切块，行内解析在 M1 后半接入 pulldown-cmark）。
+//!
+//! 输入全文文本，输出块列表：`(字节区间, BlockKind)`。区间外的文本只有
+//! 块与块之间的分隔换行/空行。规则为简化版 CommonMark（P0 范围）：
+//!
+//! * ATX 标题、围栏代码块（``` / ~~~，含语言信息串）、分割线
+//! * 引用（连续 `>` 行合为一块）、列表项（无序/有序/任务，每行一项）
+//! * 段落（连续非空、非特殊行合为一块；空行结束段落）
+//!
+//! 简化项（M1 后续补齐）：无缩进续行归并、setext 标题、嵌套结构。
+
+use std::ops::Range;
+
+use crate::block::{BlockKind, ListMarker};
+
+/// 解析全文为块列表。区间按字节计，升序且互不重叠。
+pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
+    let mut blocks: Vec<(Range<usize>, BlockKind)> = Vec::new();
+    let mut open: Option<(usize, BlockKind)> = None;
+
+    let close_open = |blocks: &mut Vec<(Range<usize>, BlockKind)>,
+                      open: &mut Option<(usize, BlockKind)>,
+                      end: usize| {
+        if let Some((start, kind)) = open.take() {
+            blocks.push((start..end, kind));
+        }
+    };
+
+    let mut line_start = 0;
+    loop {
+        let line_end = text[line_start..]
+            .find('\n')
+            .map_or(text.len(), |pos| line_start + pos);
+        let line = &text[line_start..line_end];
+
+        // 关闭在当前行行首之前开启的块：块尾 = 前一行换行符之前
+        let close_before = |blocks: &mut Vec<(Range<usize>, BlockKind)>,
+                            open: &mut Option<(usize, BlockKind)>,
+                            line_start: usize| {
+            close_open(blocks, open, line_start.saturating_sub(1));
+        };
+
+        // 代码块内：一切行都是内容，只识别围栏关闭
+        if let Some((_, BlockKind::CodeBlock { .. })) = &open {
+            if is_closing_fence(line) {
+                close_open(&mut blocks, &mut open, line_end);
+            }
+            if line_end == text.len() {
+                break;
+            }
+            line_start = line_end + 1;
+            continue;
+        }
+
+        let trimmed = line.trim_matches([' ', '\t']);
+        let indent = line.len() - trimmed.len();
+
+        if trimmed.is_empty() {
+            // 空行：结束段落等开着的块，自身不产生块
+            close_before(&mut blocks, &mut open, line_start);
+        } else if let Some(level) = heading_level(trimmed) {
+            close_before(&mut blocks, &mut open, line_start);
+            blocks.push((line_start..line_end, BlockKind::Heading { level }));
+        } else if is_thematic_break(trimmed) {
+            close_before(&mut blocks, &mut open, line_start);
+            blocks.push((line_start..line_end, BlockKind::ThematicBreak));
+        } else if let Some(info) = opening_fence(trimmed, indent) {
+            close_before(&mut blocks, &mut open, line_start);
+            open = Some((
+                line_start,
+                BlockKind::CodeBlock {
+                    info: (!info.is_empty()).then(|| info.to_string()),
+                },
+            ));
+        } else if trimmed.starts_with('>') {
+            match &open {
+                Some((_, BlockKind::Quote)) => {}
+                _ => {
+                    close_before(&mut blocks, &mut open, line_start);
+                    open = Some((line_start, BlockKind::Quote));
+                }
+            }
+        } else if let Some(marker) = list_marker(trimmed) {
+            close_before(&mut blocks, &mut open, line_start);
+            blocks.push((line_start..line_end, BlockKind::ListItem(marker)));
+        } else {
+            // 普通行：延续段落或开启新段落
+            if !matches!(&open, Some((_, BlockKind::Paragraph))) {
+                close_before(&mut blocks, &mut open, line_start);
+                open = Some((line_start, BlockKind::Paragraph));
+            }
+        }
+
+        if line_end == text.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+
+    close_open(&mut blocks, &mut open, text.len());
+    blocks
+}
+
+/// 单块分类：给定一段块文本，返回其类型（增量重解析用）。
+pub fn block_kind_of(text: &str) -> BlockKind {
+    parse_blocks(text)
+        .into_iter()
+        .next()
+        .map(|(_, kind)| kind)
+        .unwrap_or(BlockKind::Paragraph)
+}
+
+fn heading_level(trimmed: &str) -> Option<u8> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    // `#` 后须为行尾或空格（`#标题`、`#######` 均不算标题）
+    (rest.is_empty() || rest.starts_with(' ')).then_some(hashes as u8)
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    let ch = match trimmed.chars().next() {
+        Some(c @ ('-' | '*' | '_')) => c,
+        _ => return false,
+    };
+    // 至少 3 个同字符，允许字符间夹杂空格
+    let mut count = 0;
+    for c in trimmed.chars() {
+        if c == ch {
+            count += 1;
+        } else if c != ' ' && c != '\t' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+/// 围栏开启行：返回语言信息串（可为空）。缩进限 3 空格（CommonMark）。
+fn opening_fence(trimmed: &str, indent: usize) -> Option<&str> {
+    if indent > 3 {
+        return None;
+    }
+    let fence_char = trimmed.chars().next()?;
+    if fence_char != '`' && fence_char != '~' {
+        return None;
+    }
+    let run = trimmed.chars().take_while(|&c| c == fence_char).count();
+    if run < 3 {
+        return None;
+    }
+    let info = &trimmed[run..];
+    // 信息串不能包含反引号（CommonMark 规则）
+    (fence_char == '~' || !info.contains('`')).then_some(info.trim())
+}
+
+fn is_closing_fence(line: &str) -> bool {
+    let trimmed = line.trim_matches([' ', '\t']);
+    let fence_char = match trimmed.chars().next() {
+        Some(c @ ('`' | '~')) => c,
+        _ => return false,
+    };
+    let run = trimmed.chars().take_while(|&c| c == fence_char).count();
+    run >= 3 && trimmed[run..].trim().is_empty()
+}
+
+/// 识别列表项标记。
+fn list_marker(trimmed: &str) -> Option<ListMarker> {
+    // 任务列表优先：`- [ ] ` / `- [x] `
+    let mut chars = trimmed.chars();
+    let bullet = chars.next()?;
+    if !matches!(bullet, '-' | '*' | '+') {
+        return ordered_marker(trimmed);
+    }
+    let rest = &trimmed[bullet.len_utf8()..];
+    if let Some(task) = task_marker(rest) {
+        return Some(task);
+    }
+    // 无序标记后必须有空格（否则是分割线或普通文本）
+    rest.starts_with(' ')
+        .then_some(ListMarker::Bullet(bullet))
+}
+
+fn task_marker(rest: &str) -> Option<ListMarker> {
+    let rest = rest.strip_prefix(' ')?.strip_prefix('[')?;
+    let mut chars = rest.chars();
+    let checked = match chars.next()? {
+        ' ' => false,
+        'x' | 'X' => true,
+        _ => return None,
+    };
+    let rest = chars.as_str();
+    let rest = rest.strip_prefix(']')?;
+    rest.starts_with(' ')
+        .then_some(ListMarker::Task {
+            marker: '-',
+            checked,
+        })
+}
+
+fn ordered_marker(trimmed: &str) -> Option<ListMarker> {
+    let digits: usize = trimmed.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 || digits > 9 {
+        return None;
+    }
+    let number: u32 = trimmed[..digits].parse().ok()?;
+    let delimiter = trimmed[digits..].chars().next()?;
+    if !matches!(delimiter, '.' | ')') {
+        return None;
+    }
+    trimmed[digits + delimiter.len_utf8()..]
+        .starts_with(' ')
+        .then_some(ListMarker::Ordered {
+            number,
+            delimiter,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(text: &str) -> Vec<BlockKind> {
+        parse_blocks(text).into_iter().map(|(_, k)| k).collect()
+    }
+
+    #[test]
+    fn headings_and_paragraphs() {
+        let text = "# 标题一\n\n正文第一行\n正文第二行\n\n## 小节";
+        assert_eq!(
+            kinds(text),
+            vec![
+                BlockKind::Heading { level: 1 },
+                BlockKind::Paragraph,
+                BlockKind::Heading { level: 2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn seven_hashes_is_paragraph() {
+        assert_eq!(kinds("####### x"), vec![BlockKind::Paragraph]);
+        assert_eq!(kinds("#nospace"), vec![BlockKind::Paragraph]);
+    }
+
+    #[test]
+    fn lists_and_tasks() {
+        let text = "- 买菜\n* 散步\n+ 睡觉\n1. 第一\n2) 第二\n- [ ] 待办\n- [x] 完成";
+        assert_eq!(
+            kinds(text),
+            vec![
+                BlockKind::ListItem(ListMarker::Bullet('-')),
+                BlockKind::ListItem(ListMarker::Bullet('*')),
+                BlockKind::ListItem(ListMarker::Bullet('+')),
+                BlockKind::ListItem(ListMarker::Ordered {
+                    number: 1,
+                    delimiter: '.'
+                }),
+                BlockKind::ListItem(ListMarker::Ordered {
+                    number: 2,
+                    delimiter: ')'
+                }),
+                BlockKind::ListItem(ListMarker::Task {
+                    marker: '-',
+                    checked: false
+                }),
+                BlockKind::ListItem(ListMarker::Task {
+                    marker: '-',
+                    checked: true
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn quote_groups_consecutive_lines() {
+        let text = "> 第一行\n> 第二行\n\n正文";
+        let blocks = parse_blocks(text);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].1, BlockKind::Quote);
+        assert_eq!(&text[blocks[0].0.clone()], "> 第一行\n> 第二行");
+    }
+
+    #[test]
+    fn fenced_code_block_with_lang() {
+        let text = "```rust\nlet a = 1;\nlet b = 2;\n```";
+        let blocks = parse_blocks(text);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].1,
+            BlockKind::CodeBlock {
+                info: Some("rust".into())
+            }
+        );
+        assert_eq!(&text[blocks[0].0.clone()], text);
+
+        // 未闭合围栏延伸到文末
+        let text = "前言\n```\n未闭合";
+        assert_eq!(
+            kinds(text),
+            vec![BlockKind::Paragraph, BlockKind::CodeBlock { info: None }]
+        );
+    }
+
+    #[test]
+    fn fence_content_may_contain_hashes_and_blanks() {
+        let text = "```\n# 不是标题\n\n空行也是内容\n```";
+        assert_eq!(
+            kinds(text),
+            vec![BlockKind::CodeBlock { info: None }]
+        );
+    }
+
+    #[test]
+    fn thematic_breaks() {
+        assert_eq!(kinds("---"), vec![BlockKind::ThematicBreak]);
+        assert_eq!(kinds("* * *"), vec![BlockKind::ThematicBreak]);
+        assert_eq!(kinds("____"), vec![BlockKind::ThematicBreak]);
+        // 两个 '-' 不是分割线，是空段落行？两个 '-' 无空格 → 非列表（无空格）
+        assert_eq!(kinds("--"), vec![BlockKind::Paragraph]);
+        assert_eq!(kinds("- item"), vec![BlockKind::ListItem(ListMarker::Bullet('-'))]);
+    }
+
+    #[test]
+    fn ranges_are_contiguous_with_separator_gaps() {
+        let text = "甲\n\n乙";
+        let blocks = parse_blocks(text);
+        assert_eq!(blocks[0].0, 0..3); // 甲 = 3 字节
+        assert_eq!(blocks[1].0, 5..8); // 两个换行在 3、4
+        // 间隙只有换行
+        assert_eq!(&text[blocks[0].0.end..blocks[1].0.start], "\n\n");
+    }
+
+    #[test]
+    fn roundtrip_idempotent() {
+        let text = "# 标题\n\n段落一\n段落二\n\n- 项 A\n- 项 B\n\n```\ncode\n```\n\n> 引用\n\n---";
+        let blocks = parse_blocks(text);
+        // 每个块单独拿出来重新分类，类型不变（增量重解析的正确性前提）
+        for (range, kind) in &blocks {
+            assert_eq!(&block_kind_of(&text[range.clone()]), kind);
+        }
+    }
+}

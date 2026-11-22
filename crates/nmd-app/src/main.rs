@@ -16,7 +16,8 @@ use gpui::{
 use ime_sandbox::ImeSandbox;
 use nmd_ui::block_prototype::{
     Backspace as BlockBackspace, BlockPrototype, Down as BlockDown, End as BlockEnd, Enter,
-    Home as BlockHome, Left as BlockLeft, Right as BlockRight, Up as BlockUp,
+    Home as BlockHome, Left as BlockLeft, Redo as BlockRedo, Right as BlockRight,
+    Undo as BlockUndo, Up as BlockUp,
 };
 
 fn main() {
@@ -44,6 +45,9 @@ fn main() {
             KeyBinding::new("down", BlockDown, Some("BlockEditor")),
             KeyBinding::new("home", BlockHome, Some("BlockEditor")),
             KeyBinding::new("end", BlockEnd, Some("BlockEditor")),
+            KeyBinding::new("ctrl-z", BlockUndo, Some("BlockEditor")),
+            KeyBinding::new("ctrl-y", BlockRedo, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-z", BlockRedo, Some("BlockEditor")),
             // 通用
             KeyBinding::new("ctrl-q", ime_sandbox::Quit, None),
         ]);

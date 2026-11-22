@@ -1,117 +1,155 @@
-//! 编辑命令（W3 原型：改文档 + 移光标一体；M1 升级为事务 + 撤销栈）。
+//! 编辑命令（M1：全局坐标 + 事务记录）。
 //!
-//! 命令在 (块索引, 块内字节偏移) 坐标上定义；IME 提交与键盘直输共用
-//! [`insert_text`]。区块的拆分/合并与文本编辑共用同一套光标更新语义，
-//! 为 M1 的统一事务栈打底（计划书难点 4）。
-
-use std::ops::Range;
+//! 命令 = 文档原语调用 + 逆操作入撤销栈 + 光标更新。跨块语义即
+//! Markdown 语义：Enter 插入换行（行级延续块插单个 `\n`，其余插空行
+//! 分隔）、块首 Backspace 删 `\n` 使相邻块自然合并——块结构由解析器
+//! 自愈，命令层无需感知块边界（对比 W3 原型的显式拆分/合并）。
 
 use nmd_core::Document;
 
-use crate::cursor::{Cursor, prev_boundary};
+use crate::cursor;
+use crate::history::{CommandKind, History, RopeEdit};
 
-/// 在光标处插入文本，光标落到插入文本之后。
-pub fn insert_text(doc: &mut Document, c: &mut Cursor, text: &str) {
-    doc.insert_text(c.block, c.offset, text);
-    c.offset += text.len();
+/// 在光标处插入文本（打字、IME 提交、粘贴共用）。
+pub fn insert_text(
+    doc: &mut Document,
+    cursor: &mut usize,
+    history: &mut History,
+    text: &str,
+    now: std::time::Instant,
+) {
+    let at = *cursor;
+    let end = doc.insert(at, text);
+    history.record(
+        RopeEdit::Insert {
+            at,
+            text: text.to_string(),
+        },
+        CommandKind::Input,
+        now,
+    );
+    *cursor = end;
 }
 
-/// 用 `text` 替换块内字节区间（IME 组词替换/键盘选区删除共用），
-/// 光标落到替换文本之后。
-pub fn replace_text(doc: &mut Document, c: &mut Cursor, range: Range<usize>, text: &str) {
-    doc.delete_range(c.block, range.clone());
-    doc.insert_text(c.block, range.start, text);
-    c.offset = range.start + text.len();
-}
-
-/// Backspace：删除光标前一个字素；在块首则并入上一块，光标落在合并点。
-pub fn backspace(doc: &mut Document, c: &mut Cursor) {
-    if c.offset > 0 {
-        let boundary = prev_boundary(doc.block_text(c.block), c.offset);
-        doc.delete_range(c.block, boundary..c.offset);
-        c.offset = boundary;
-    } else if c.block > 0
-        && let Some(point) = doc.merge_with_previous(c.block)
-    {
-        c.block -= 1;
-        c.offset = point;
+/// Backspace：删除前一个字素。在行首则删除 '\n'，Markdown 层面
+/// 自然实现跨块合并（`\n\n` 两次退格完成段间合并）。
+pub fn backspace(
+    doc: &mut Document,
+    cursor: &mut usize,
+    history: &mut History,
+    now: std::time::Instant,
+) {
+    if *cursor == 0 {
+        return;
     }
+    let start = cursor::left(doc, *cursor);
+    let removed = doc.delete(start..*cursor);
+    history.record(
+        RopeEdit::Delete {
+            range: start..*cursor,
+            text: removed,
+        },
+        CommandKind::Delete,
+        now,
+    );
+    *cursor = start;
 }
 
-/// Enter：在光标处拆分段落块，光标落到新块首。
-pub fn split_block(doc: &mut Document, c: &mut Cursor) {
-    let new_block = doc.split_block(c.block, c.offset);
-    c.block = new_block;
-    c.offset = 0;
+/// Enter：按块类型插入换行——段落/标题插空行分隔（新段落），
+/// 列表项/引用/代码块插单个换行（行级延续），空行插单个换行。
+pub fn enter(
+    doc: &mut Document,
+    cursor: &mut usize,
+    history: &mut History,
+    now: std::time::Instant,
+) {
+    let newline = match doc.block_kind_at(*cursor) {
+        Some(kind) if kind.continues_with_newline() => "\n",
+        Some(_) => "\n\n",
+        None => "\n",
+    };
+    insert_text(doc, cursor, history, newline, now);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::History;
+    use nmd_core::BlockKind;
+
+    // 未来时刻序列：ms 单调递增即时间前进，且 duration_since 恒安全
+    fn t(ms: u64) -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_millis(ms)
+    }
 
     #[test]
     fn backspace_deletes_previous_grapheme() {
-        let mut doc = Document::from_lines(&["你好ab"]);
-        let mut c = Cursor::new(0, 6); // "好"之后
-        backspace(&mut doc, &mut c);
-        assert_eq!(doc.block_text(0), "你ab");
-        assert_eq!(c, Cursor::new(0, 3));
-        backspace(&mut doc, &mut c);
-        assert_eq!(doc.block_text(0), "ab");
-        assert_eq!(c, Cursor::new(0, 0));
-        // 文档首：原地不动
-        backspace(&mut doc, &mut c);
-        assert_eq!(doc.block_text(0), "ab");
+        let mut doc = Document::from_markdown("你好ab");
+        let mut hist = History::new();
+        let mut cursor = 6; // "好"之后
+        backspace(&mut doc, &mut cursor, &mut hist, t(0));
+        assert_eq!(doc.to_markdown(), "你ab");
+        assert_eq!(cursor, 3);
+        backspace(&mut doc, &mut cursor, &mut hist, t(100));
+        assert_eq!(doc.to_markdown(), "ab");
+        assert_eq!(cursor, 0);
+        // 文档首原地不动
+        backspace(&mut doc, &mut cursor, &mut hist, t(200));
+        assert_eq!(doc.to_markdown(), "ab");
     }
 
     #[test]
-    fn backspace_at_block_start_merges_into_previous() {
-        let mut doc = Document::from_lines(&["ab", "中文", "cd"]);
-        let mut c = Cursor::new(1, 0);
-        backspace(&mut doc, &mut c);
-        // 块 1 并入块 0，光标落在合并点（原"ab"长度 = 2 字节）
-        assert_eq!(doc.block_text(0), "ab中文");
+    fn backspace_at_line_start_joins_blocks() {
+        let mut doc = Document::from_markdown("甲段\n\n乙段");
+        let mut hist = History::new();
+        let mut cursor = 8; // "乙段" 行首（块首）
+        backspace(&mut doc, &mut cursor, &mut hist, t(0));
+        // 删掉一个 '\n' → Markdown 软换行 → 两个段落合并为一块
+        assert_eq!(doc.to_markdown(), "甲段\n乙段");
+        assert_eq!(doc.block_count(), 1);
+        assert_eq!(cursor, 7);
+        backspace(&mut doc, &mut cursor, &mut hist, t(100));
+        assert_eq!(doc.to_markdown(), "甲段乙段");
+        assert_eq!(cursor, 6);
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn enter_splits_paragraph_with_blank_line() {
+        let mut doc = Document::from_markdown("甲乙");
+        let mut hist = History::new();
+        let mut cursor = 3; // "甲"之后
+        enter(&mut doc, &mut cursor, &mut hist, t(0));
+        assert_eq!(doc.to_markdown(), "甲\n\n乙");
         assert_eq!(doc.block_count(), 2);
-        assert_eq!(c, Cursor::new(0, 2));
-        // 合并点继续退格：删除前一个字素 "b"（a=1,b=1,中=3,文=3）
-        backspace(&mut doc, &mut c);
-        assert_eq!(doc.block_text(0), "a中文");
-        assert_eq!(c, Cursor::new(0, 1));
+        assert_eq!(cursor, 5); // 新段行首
+        doc.check_invariants();
     }
 
     #[test]
-    fn split_block_puts_cursor_at_new_block_start() {
-        let mut doc = Document::from_lines(&["abcd"]);
-        let mut c = Cursor::new(0, 2);
-        split_block(&mut doc, &mut c);
-        assert_eq!(doc.block_text(0), "ab");
-        assert_eq!(doc.block_text(1), "cd");
-        assert_eq!(c, Cursor::new(1, 0));
+    fn enter_semantics_per_block_kind() {
+        // 列表项：单换行
+        let mut doc = Document::from_markdown("- 项");
+        let mut hist = History::new();
+        let mut cursor = 5; // "- 项" = 5 字节
+        enter(&mut doc, &mut cursor, &mut hist, t(0));
+        assert_eq!(doc.to_markdown(), "- 项\n");
+        assert_eq!(cursor, 6);
 
-        // 拆分后继续 Enter 会不断生成空块
-        split_block(&mut doc, &mut c);
-        assert_eq!(doc.block_count(), 3);
-        assert_eq!(doc.block_text(1), "");
-    }
+        // 代码块：单换行
+        let mut doc = Document::from_markdown("```\ncode\n```");
+        let mut hist = History::new();
+        let mut cursor = 9; // code 行内
+        enter(&mut doc, &mut cursor, &mut hist, t(0));
+        assert_eq!(doc.to_markdown(), "```\ncode\n\n```");
+        assert_eq!(doc.block_kind_at(11), Some(&BlockKind::CodeBlock { info: None }));
 
-    #[test]
-    fn insert_text_advances_cursor_by_bytes() {
-        let mut doc = Document::from_lines(&[""]);
-        let mut c = Cursor::new(0, 0);
-        insert_text(&mut doc, &mut c, "你");
-        assert_eq!(doc.block_text(0), "你");
-        assert_eq!(c, Cursor::new(0, 3));
-        insert_text(&mut doc, &mut c, "好");
-        assert_eq!(doc.block_text(0), "你好");
-        assert_eq!(c, Cursor::new(0, 6));
-    }
-
-    #[test]
-    fn replace_text_updates_cursor() {
-        let mut doc = Document::from_lines(&["你好"]);
-        let mut c = Cursor::new(0, 3);
-        replace_text(&mut doc, &mut c, 0..3, "Hello");
-        assert_eq!(doc.block_text(0), "Hello好");
-        assert_eq!(c, Cursor::new(0, 5));
+        // 标题末尾：空行分隔（标题结束、新段落）
+        let mut doc = Document::from_markdown("# 标题");
+        let mut hist = History::new();
+        let mut cursor = 8; // "# 标题" = 8 字节
+        enter(&mut doc, &mut cursor, &mut hist, t(0));
+        assert_eq!(doc.to_markdown(), "# 标题\n\n");
+        assert_eq!(doc.block_kind_at(0), Some(&BlockKind::Heading { level: 1 }));
     }
 }

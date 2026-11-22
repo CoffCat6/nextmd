@@ -1,114 +1,88 @@
-//! 光标与跨块移动（W3 原型）。
+//! 光标移动（M1：全局字节坐标，计划书难点 3 的"统一抽象"）。
 //!
-//! 坐标 = (块索引, 块内字节偏移)。所有移动命令是纯函数：
-//! 只计算新光标，不改文档（改文档的命令见 [`crate::commands`]）。
+//! 光标就是全文 Rope 上的一个字节偏移，块结构由 nmd-core 派生。
+//! 移动命令是纯函数：只计算新偏移，不改文档。
 //!
-//! 行为对齐 Typora：
-//! * ← 在块首 → 移到上一块末尾；→ 在块尾 → 移到下一块开头
-//! * ↑/↓ 跨块并记忆"期望列"（W3 用字符数；M1 升级为像素列）
-//! * 边界处不再移动（不跳窗口、不折叠块）
+//! * ←/→ 按字素移动，跨行时自然跨块（'\n' 是独立字素簇）
+//! * ↑/↓ 行级移动并记忆期望列（字符列；像素列在渲染层成型后升级）
+//! * 行首/行尾即 Home/End 语义；文档边界处原地不动
 
-use nmd_core::Document;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// 光标：块索引 + 块内字节偏移。
-///
-/// 不变量：offset 必须落在字符边界上。引擎的所有命令都维持该不变量；
-/// UI 层（IME UTF-16 换算、点击命中）负责把外部偏移换算到边界后传入。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cursor {
-    pub block: usize,
-    pub offset: usize,
-}
+use nmd_core::Document;
 
-impl Cursor {
-    pub fn new(block: usize, offset: usize) -> Self {
-        Self { block, offset }
+/// ←：行内退一个字素；行首跨到上一行末尾（吃掉 '\n'）；文档首原地不动。
+pub fn left(doc: &Document, offset: usize) -> usize {
+    if offset == 0 {
+        return 0;
     }
-
-    /// 把越界光标钳回文档范围内。
-    pub fn clamp(&self, doc: &Document) -> Self {
-        let block = self.block.min(doc.block_count().saturating_sub(1));
-        let offset = self.offset.min(doc.block_len(block));
-        Self { block, offset }
-    }
-}
-
-/// offset 前一个字素边界（无前置内容时为 0）。
-pub(crate) fn prev_boundary(text: &str, offset: usize) -> usize {
-    text[..offset]
-        .graphemes(true)
-        .next_back()
-        .map_or(0, |g| offset - g.len())
-}
-
-/// offset 后一个字素边界（无后续内容时为 len）。
-pub(crate) fn next_boundary(text: &str, offset: usize) -> usize {
-    text[offset..]
-        .graphemes(true)
-        .next()
-        .map_or(text.len(), |g| offset + g.len())
-}
-
-/// 当前光标的列（字符数）。视图用它维护跨块上下移动的"期望列"。
-pub fn col_of(doc: &Document, c: Cursor) -> usize {
-    doc.block_text(c.block)[..c.offset].chars().count()
-}
-
-/// 列（字符数）→ 块内字节偏移；超出行宽时钳到行尾。
-fn col_to_offset(text: &str, col: usize) -> usize {
-    for (seen, (index, _)) in text.char_indices().enumerate() {
-        if seen == col {
-            return index;
-        }
-    }
-    text.len()
-}
-
-fn to_col(doc: &Document, block: usize, col: usize) -> Cursor {
-    let text = doc.block_text(block);
-    let max = text.chars().count();
-    Cursor::new(block, col_to_offset(text, col.min(max)))
-}
-
-/// ←：块内退一个字素；块首跨到上一块末尾；文档首则原地不动。
-pub fn left(doc: &Document, c: Cursor) -> Cursor {
-    if c.offset > 0 {
-        Cursor::new(c.block, prev_boundary(doc.block_text(c.block), c.offset))
-    } else if c.block > 0 {
-        Cursor::new(c.block - 1, doc.block_len(c.block - 1))
+    let line_start = doc.line_start(doc.line_of(offset));
+    if offset > line_start {
+        let text = doc.text_slice(line_start..doc.line_end(doc.line_of(offset)));
+        let local = offset - line_start;
+        text[..local]
+            .graphemes(true)
+            .next_back()
+            .map_or(line_start, |g| offset - g.len())
     } else {
-        c
+        // 行首：上一个字素是上一行行尾的 '\n'
+        offset - 1
     }
 }
 
-/// →：块内进一个字素；块尾跨到下一块开头；文档末则原地不动。
-pub fn right(doc: &Document, c: Cursor) -> Cursor {
-    if c.offset < doc.block_len(c.block) {
-        Cursor::new(c.block, next_boundary(doc.block_text(c.block), c.offset))
-    } else if c.block + 1 < doc.block_count() {
-        Cursor::new(c.block + 1, 0)
+/// →：行内进一个字素；行尾跨到下一行行首；文档末原地不动。
+pub fn right(doc: &Document, offset: usize) -> usize {
+    if offset >= doc.len_bytes() {
+        return offset;
+    }
+    let line = doc.line_of(offset);
+    let line_end = doc.line_end(line);
+    if offset < line_end {
+        let text = doc.text_slice(doc.line_start(line)..line_end);
+        let local = offset - doc.line_start(line);
+        text[local..]
+            .graphemes(true)
+            .next()
+            .map_or(line_end, |g| offset + g.len())
     } else {
-        c
+        // 行尾（含最后一行之外的边界）：'\n' 是独立字素
+        offset + 1
     }
 }
 
-/// ↑：移到上一块，尽量保持期望列；已在首块则原地不动。
-pub fn up(doc: &Document, c: Cursor, target_col: usize) -> Cursor {
-    if c.block == 0 {
-        c
+/// 当前光标的列（行内字符数）。视图用它维护 ↑/↓ 的期望列。
+pub fn col_of(doc: &Document, offset: usize) -> usize {
+    doc.col_of(offset)
+}
+
+/// ↑：移到上一行并尽量保持期望列；已在首行原地不动。
+pub fn up(doc: &Document, offset: usize, target_col: usize) -> usize {
+    let line = doc.line_of(offset);
+    if line == 0 {
+        offset
     } else {
-        to_col(doc, c.block - 1, target_col)
+        doc.offset_at_col(line - 1, target_col)
     }
 }
 
-/// ↓：移到下一块，尽量保持期望列；已在末块则原地不动。
-pub fn down(doc: &Document, c: Cursor, target_col: usize) -> Cursor {
-    if c.block + 1 >= doc.block_count() {
-        c
+/// ↓：移到下一行并尽量保持期望列；已在末行原地不动。
+pub fn down(doc: &Document, offset: usize, target_col: usize) -> usize {
+    let line = doc.line_of(offset);
+    if line + 1 >= doc.line_count() {
+        offset
     } else {
-        to_col(doc, c.block + 1, target_col)
+        doc.offset_at_col(line + 1, target_col)
     }
+}
+
+/// Home：行首。
+pub fn line_start(doc: &Document, offset: usize) -> usize {
+    doc.line_start(doc.line_of(offset))
+}
+
+/// End：行内容末尾（不含换行）。
+pub fn line_end(doc: &Document, offset: usize) -> usize {
+    doc.line_end(doc.line_of(offset))
 }
 
 #[cfg(test)]
@@ -116,51 +90,56 @@ mod tests {
     use super::*;
 
     fn doc() -> Document {
-        Document::from_lines(&["ab", "中文cd", "xyz"])
+        Document::from_markdown("第一行\n第二行")
     }
 
     #[test]
-    fn left_and_right_wrap_across_blocks() {
-        let d = doc();
-        // →：块 0 尾 → 块 1 首
-        let c = right(&d, Cursor::new(0, 2));
-        assert_eq!(c, Cursor::new(1, 0));
-        // ←：块 1 首 → 块 0 尾
-        let c = left(&d, c);
-        assert_eq!(c, Cursor::new(0, 2));
-
-        // 文档边界不越界
-        assert_eq!(left(&d, Cursor::new(0, 0)), Cursor::new(0, 0));
-        assert_eq!(right(&d, Cursor::new(2, 3)), Cursor::new(2, 3));
+    fn left_right_cross_lines() {
+        let d = doc(); // 第(0..3)一(3..6)行(6..9)\n(9) 第(10..13)二(13..16)行(16..19)
+        // → 从行尾跨到下一行行首
+        assert_eq!(right(&d, 9), 10);
+        assert_eq!(right(&d, 6), 9); // "一" → "行"
+        // ← 从行首跨到上一行行尾
+        assert_eq!(left(&d, 10), 9);
+        assert_eq!(left(&d, 13), 10);
+        // 文档边界
+        assert_eq!(left(&d, 0), 0);
+        assert_eq!(right(&d, 19), 19);
     }
 
     #[test]
     fn left_right_respect_graphemes() {
-        let d = doc(); // 块 1 "中文cd"：中=0..3 文=3..6
-        assert_eq!(left(&d, Cursor::new(1, 6)), Cursor::new(1, 3));
-        assert_eq!(right(&d, Cursor::new(1, 0)), Cursor::new(1, 3));
+        let d = Document::from_markdown("中文ab");
+        assert_eq!(right(&d, 0), 3);
+        assert_eq!(left(&d, 6), 3);
+        assert_eq!(left(&d, 3), 0);
     }
 
     #[test]
     fn up_down_keep_desired_column_in_chars() {
-        let d = doc(); // 块 1 "中文cd"：col 1 = "中" 之后 = 字节 3
-        // 块 0 (0,1) col=1 ↓ → 块 1 字节 3
-        assert_eq!(down(&d, Cursor::new(0, 1), 1), Cursor::new(1, 3));
-        // 块 2 (2,0) col=0 ↑ → 块 1 字节 0
-        assert_eq!(up(&d, Cursor::new(2, 0), 0), Cursor::new(1, 0));
-        // 期望列超出目标块行宽：钳到行尾（"中文cd" = 8 字节）
-        assert_eq!(down(&d, Cursor::new(0, 0), 99), Cursor::new(1, 8));
-        // 块边界不动
-        assert_eq!(up(&d, Cursor::new(0, 0), 0), Cursor::new(0, 0));
-        assert_eq!(down(&d, Cursor::new(2, 1), 0), Cursor::new(2, 1));
+        let d = Document::from_markdown("第一行\n第二行");
+        // (0 行, col 1) ↓ → 第 1 行 col 1 = 字节 13
+        assert_eq!(down(&d, 3, 1), 13);
+        // (1 行, col 0) ↑ → 第 0 行行首
+        assert_eq!(up(&d, 10, 0), 0);
+        // 期望列超出目标行宽 → 钳到行尾
+        assert_eq!(down(&d, 0, 99), 19);
+        // 行边界不动
+        assert_eq!(up(&d, 0, 0), 0);
+        assert_eq!(down(&d, 19, 0), 19);
     }
 
     #[test]
-    fn col_conversion_roundtrip() {
-        let d = doc();
-        // (1,6) = "中文" 之后 → col 2
-        assert_eq!(col_of(&d, Cursor::new(1, 6)), 2);
-        // clamp 修正非法块/偏移（块 1 "xyz" 3 字节）
-        assert_eq!(Cursor::new(9, 99).clamp(&d), Cursor::new(2, 3));
+    fn home_end_and_blank_lines() {
+        let d = Document::from_markdown("甲\n\n乙");
+        // 空行也是一行（第 1 行）
+        assert_eq!(d.line_count(), 3);
+        assert_eq!(line_start(&d, 4), 4);
+        assert_eq!(line_end(&d, 4), 4);
+        // 空行（列 0）上 ↑ → 上一行 col 0；↓ → 下一行 col 0
+        assert_eq!(up(&d, 4, 0), 0);
+        assert_eq!(down(&d, 4, 0), 5);
+        // 乙行 col 1 上 ↑ → 上一行（空行）列钳制到行尾 4
+        assert_eq!(up(&d, 6, 1), 4);
     }
 }

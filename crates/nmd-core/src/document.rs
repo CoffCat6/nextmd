@@ -1,177 +1,446 @@
-//! 块级文档模型（W3 原型：`Vec<Block>` + String，rope 化在 M1）。
+//! 文档模型：全文 Rope + 块映射（计划书 4.3 数据流的核心实现）。
 //!
-//! 坐标抽象（计划书 4.4 / 难点 3）：全局偏移 = Σ 前序块长 + 块内偏移。
-//! 跨块命令在引擎层以 (块索引, 块内偏移) 定义；全局坐标换算由本模块提供。
-//! M1 引入 rope 后保持接口不变、替换实现。
+//! 架构（M1 W4 定型）：
+//! * `text: Rope` 是唯一文本事实源，坐标 = 全局字节偏移（计划书难点 3
+//!   的"统一抽象"落地：不再区分文档坐标/块内坐标）。
+//! * `blocks: Vec<BlockInfo>` 是解析器对 Rope 的派生视图，块 = 区间 + 类型。
+//! * 编辑 = Rope 修改 → 受影响窗口整体重解析 → 拼回块映射（增量解析，
+//!   见计划书 4.3"仅重解析受影响块"）。
+//! * Enter/Backspace 的跨块语义即 Markdown 语义：插 `\n`/删 `\n`，
+//!   结构自愈，无需维护块结构的逆操作（事务因此只需记录文本逆操作）。
 
 use std::ops::Range;
 
-/// 文档中的一个块。W3 仅有段落文本；块类型（标题/列表/代码块…）在 M1 引入。
+use ropey::Rope;
+
+use crate::block::BlockKind;
+use crate::parser;
+
+/// 块映射条目：块在全文 Rope 中的字节区间（不含块尾换行）+ 类型。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Block {
-    pub text: String,
+pub struct BlockInfo {
+    pub start: usize,
+    pub end: usize,
+    pub kind: BlockKind,
 }
 
-impl Block {
-    pub fn new(text: impl Into<String>) -> Self {
-        Self { text: text.into() }
-    }
-
-    pub fn len(&self) -> usize {
-        self.text.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-}
-
-/// 有序块数组即文档。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// 文档：全文文本 + 块映射。
+#[derive(Debug, Clone)]
 pub struct Document {
-    pub blocks: Vec<Block>,
+    text: Rope,
+    blocks: Vec<BlockInfo>,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::from_markdown("")
+    }
 }
 
 impl Document {
-    pub fn from_lines(lines: &[&str]) -> Self {
-        Self {
-            blocks: lines.iter().map(|line| Block::new(*line)).collect(),
-        }
+    /// 从 Markdown 文本构建文档。
+    pub fn from_markdown(text: &str) -> Self {
+        let text = Rope::from_str(text);
+        let blocks = Self::build_blocks(&text);
+        Self { text, blocks }
     }
+
+    fn build_blocks(text: &Rope) -> Vec<BlockInfo> {
+        let full = text.to_string();
+        parser::parse_blocks(&full)
+            .into_iter()
+            .map(|(range, kind)| BlockInfo {
+                start: range.start,
+                end: range.end,
+                kind,
+            })
+            .collect()
+    }
+
+    /// 全文文本（Markdown 序列化即 Rope 本身）。
+    pub fn to_markdown(&self) -> String {
+        self.text.to_string()
+    }
+
+    pub fn len_bytes(&self) -> usize {
+        self.text.len_bytes()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.len_bytes() == 0
+    }
+
+    // ---- 文本访问 ----
+
+    /// 全文文本切片（字节区间，须落在字符边界）。
+    pub fn text_slice(&self, range: Range<usize>) -> String {
+        let start = self.text.byte_to_char(range.start);
+        let end = self.text.byte_to_char(range.end);
+        self.text.slice(start..end).to_string()
+    }
+
+    // ---- 行访问（光标行级移动的基础） ----
+
+    /// offset 所在行号（0 起）。
+    pub fn line_of(&self, offset: usize) -> usize {
+        self.text.byte_to_line(offset)
+    }
+
+    /// 行首字节偏移。
+    pub fn line_start(&self, line: usize) -> usize {
+        self.text.line_to_byte(line)
+    }
+
+    /// 行内容结束偏移（不含换行符）。全文末尾没有换行时即 len。
+    pub fn line_end(&self, line: usize) -> usize {
+        let next_start = self.text.line_to_byte(line + 1);
+        let mut end = next_start;
+        while end > self.text.line_to_byte(line) {
+            let prev = end - 1;
+            match self.text.byte(prev) {
+                b'\n' | b'\r' => end = prev,
+                _ => break,
+            }
+        }
+        end
+    }
+
+    /// 总行数（≥ 1）。
+    pub fn line_count(&self) -> usize {
+        self.text.len_lines()
+    }
+
+    /// 行内列（字符数）。
+    pub fn col_of(&self, offset: usize) -> usize {
+        let line = self.line_of(offset);
+        self.text_slice(self.line_start(line)..offset).chars().count()
+    }
+
+    /// 行首 + 列（字符数）→ 全局偏移；列超出行宽时钳到行尾。
+    pub fn offset_at_col(&self, line: usize, col: usize) -> usize {
+        let start = self.line_start(line);
+        let end = self.line_end(line);
+        for (seen, (index, _)) in self.text_slice(start..end).char_indices().enumerate() {
+            if seen == col {
+                return start + index;
+            }
+        }
+        end
+    }
+
+    // ---- 块访问 ----
 
     pub fn block_count(&self) -> usize {
         self.blocks.len()
     }
 
-    pub fn block_text(&self, index: usize) -> &str {
-        &self.blocks[index].text
+    pub fn block(&self, index: usize) -> &BlockInfo {
+        &self.blocks[index]
     }
 
-    pub fn block_len(&self, index: usize) -> usize {
-        self.blocks[index].len()
+    pub fn blocks(&self) -> &[BlockInfo] {
+        &self.blocks
     }
 
-    /// 在块内 (index, offset) 处插入文本。offset 必须落在字符边界。
-    pub fn insert_text(&mut self, index: usize, offset: usize, text: &str) {
-        debug_assert!(index < self.blocks.len());
-        debug_assert!(self.blocks[index].text.is_char_boundary(offset));
-        self.blocks[index].text.insert_str(offset, text);
+    /// 块文本（不含块尾换行）。
+    pub fn block_text(&self, index: usize) -> String {
+        let block = &self.blocks[index];
+        self.text_slice(block.start..block.end)
     }
 
-    /// 删除块内字节区间。区间端点必须落在字符边界。
-    pub fn delete_range(&mut self, index: usize, range: Range<usize>) {
-        debug_assert!(index < self.blocks.len());
-        let text = &mut self.blocks[index].text;
-        debug_assert!(text.is_char_boundary(range.start));
-        debug_assert!(text.is_char_boundary(range.end));
-        text.replace_range(range, "");
+    /// offset 所在块（含块尾位置：光标停在块尾仍归属该块）；不在任何块中返回 None。
+    pub fn block_at(&self, offset: usize) -> Option<usize> {
+        self.blocks
+            .binary_search_by(|b| {
+                if offset < b.start {
+                    std::cmp::Ordering::Greater
+                } else if offset > b.end {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .ok()
     }
 
-    /// 在 (index, offset) 处把一个段落块拆成两块，返回新（后）块的索引。
-    pub fn split_block(&mut self, index: usize, offset: usize) -> usize {
-        debug_assert!(index < self.blocks.len());
-        debug_assert!(self.blocks[index].text.is_char_boundary(offset));
-        let tail = self.blocks[index].text[offset..].to_owned();
-        self.blocks[index].text.truncate(offset);
-        self.blocks.insert(index + 1, Block::new(tail));
-        index + 1
+    /// offset 所在块类型；光标在空行（分隔区）时返回 None。
+    pub fn block_kind_at(&self, offset: usize) -> Option<&BlockKind> {
+        self.block_at(offset).map(|index| &self.blocks[index].kind)
     }
 
-    /// 与上一块合并（Backspace 在块首），返回合并点（原上一块长度）；
-    /// 首块没有上一块，返回 None。
-    pub fn merge_with_previous(&mut self, index: usize) -> Option<usize> {
-        if index == 0 {
-            return None;
+    /// 最后一个 start ≤ offset 的块（用于把空行上的光标归属到邻近块）。
+    pub fn block_before(&self, offset: usize) -> Option<usize> {
+        match self.blocks.binary_search_by(|b| b.start.cmp(&offset)) {
+            Ok(index) => Some(index),
+            Err(insert_at) => insert_at.checked_sub(1),
         }
-        let point = self.blocks[index - 1].len();
-        let removed = self.blocks.remove(index);
-        self.blocks[index - 1].text.push_str(&removed.text);
-        Some(point)
     }
 
-    // ---- 全局坐标换算（W3 验证目标：统一抽象可用） ----
+    // ---- 编辑（全局字节偏移；字符边界由调用方保证） ----
 
-    /// 全文档总字节数。
-    pub fn global_len(&self) -> usize {
-        self.blocks.iter().map(Block::len).sum()
+    /// 在 offset 处插入文本，返回插入的结束偏移。
+    pub fn insert(&mut self, offset: usize, text: &str) -> usize {
+        let char_offset = self.text.byte_to_char(offset);
+        self.text.insert(char_offset, text);
+        self.reparse_around(offset, text.len() as isize);
+        offset + text.len()
     }
 
-    /// (块索引, 块内偏移) → 全局偏移。
-    pub fn to_global(&self, block: usize, offset: usize) -> usize {
-        self.blocks[..block].iter().map(Block::len).sum::<usize>() + offset
+    /// 删除字节区间，返回被删除的文本（供事务记录逆操作）。
+    pub fn delete(&mut self, range: Range<usize>) -> String {
+        let removed = self.text_slice(range.clone());
+        let start = self.text.byte_to_char(range.start);
+        let end = self.text.byte_to_char(range.end);
+        self.text.remove(start..end);
+        self.reparse_around(range.start, -(removed.len() as isize));
+        removed
     }
 
-    /// 全局偏移 → (块索引, 块内偏移)；超出文档末尾时钳制到末块末尾。
-    pub fn from_global(&self, global: usize) -> (usize, usize) {
-        let mut acc = 0;
-        for (index, block) in self.blocks.iter().enumerate() {
-            if global < acc + block.len() {
-                return (index, global - acc);
+    /// 受影响窗口整体重解析（计划书 4.3"仅重解析受影响块"）。
+    ///
+    /// * `offset`：编辑点（新文本坐标）；`delta`：文本字节数变化（插入为正、删除为负）。
+    /// * 窗口 = 编辑触及行所在的块 ± 1 块，文本范围必须覆盖编辑行实际内容
+    ///   与窗口内块的旧边界平移后的新位置。
+    /// * 窗口之外的块结构未变，仅整体平移 delta。
+    /// * ± 1 块的安全边界吸收类型翻转（如行首敲 `#` 让段落变标题）、
+    ///   相邻块的合并/分裂；窗口内是完整块，围栏状态自洽。
+    fn reparse_around(&mut self, offset: usize, delta: isize) {
+        if self.text.len_bytes() == 0 {
+            self.blocks.clear();
+            return;
+        }
+        let len = self.text.len_bytes();
+        let offset = offset.min(len);
+        let start_line = self.text.byte_to_line(offset);
+        // 编辑影响的另一端：位移量决定波及的行范围（删除后行合并）
+        let end_offset = (offset as isize + delta.abs()).max(0) as usize;
+        let end_line = self.text.byte_to_line(end_offset.min(len));
+        let start_line_byte = self.text.line_to_byte(start_line);
+        let end_line_byte = self.text.line_to_byte(end_line);
+
+        let lo_block = self
+            .block_at(start_line_byte)
+            .or_else(|| self.block_before(start_line_byte));
+        let hi_block = self
+            .block_at(end_line_byte)
+            .or_else(|| self.block_before(end_line_byte));
+
+        let lo = lo_block.map_or(0, |index| index.saturating_sub(1));
+        let hi = match hi_block {
+            Some(index) => (index + 1).min(self.blocks.len().saturating_sub(1)),
+            // 编辑行在所有块之后（尾部空行区）：窗口延伸到最后一块
+            None => self.blocks.len().saturating_sub(1),
+        };
+        self.reparse_span(lo, hi, delta, start_line_byte, self.line_end(end_line));
+    }
+
+    /// 重解析 [lo, hi] 块区间并拼回映射；窗口文本至少覆盖
+    /// [window_start, window_end]（编辑触及的区域），并把窗口外的
+    /// 块区间整体平移 delta。
+    fn reparse_span(
+        &mut self,
+        lo: usize,
+        hi: usize,
+        delta: isize,
+        window_start: usize,
+        window_end: usize,
+    ) {
+        if self.blocks.is_empty() {
+            self.blocks = Self::build_blocks(&self.text);
+            return;
+        }
+        let len = self.text.len_bytes();
+        let lo = lo.min(self.blocks.len() - 1);
+        let hi = hi.min(self.blocks.len() - 1);
+        let start = window_start.min(self.blocks[lo].start);
+        // 旧块边界随编辑平移后再取并集（插入把块尾推远、删除把它拉近）
+        let shifted_end = (self.blocks[hi].end as isize + delta).clamp(0, len as isize) as usize;
+        let end = shifted_end.max(window_end).min(len);
+        let window = self.text_slice(start..end);
+        let mut parsed: Vec<BlockInfo> = parser::parse_blocks(&window)
+            .into_iter()
+            .map(|(range, kind)| BlockInfo {
+                start: start + range.start,
+                end: start + range.end,
+                kind,
+            })
+            .collect();
+        let parsed_len = parsed.len();
+        splice_replace(&mut self.blocks, lo, hi, &mut parsed);
+        // 窗口外的旧块结构未变，仅随文本整体平移；
+        // splice 后它们从 lo + parsed_len 处开始
+        for block in &mut self.blocks[lo + parsed_len..] {
+            block.start = (block.start as isize + delta).clamp(0, len as isize) as usize;
+            block.end = (block.end as isize + delta).clamp(0, len as isize) as usize;
+        }
+    }
+
+    // ---- 不变量（测试与调试） ----
+
+    /// 校验块映射与文本一致（区间升序不重叠、间隙仅换行、与全文解析等价）。
+    pub fn check_invariants(&self) {
+        let mut cursor = 0;
+        for block in &self.blocks {
+            assert!(block.start >= cursor, "块区间乱序");
+            assert!(block.end >= block.start && block.end <= self.text.len_bytes());
+            for byte in cursor..block.start {
+                assert!(
+                    matches!(self.text.byte(byte), b'\n' | b'\r'),
+                    "块间分隔必须是换行"
+                );
             }
-            acc += block.len();
+            cursor = block.end;
         }
-        match self.blocks.len() {
-            0 => (0, 0),
-            n => (n - 1, self.blocks[n - 1].len()),
-        }
+        let rebuilt = Self::build_blocks(&self.text);
+        assert_eq!(self.blocks, rebuilt, "块映射与全文解析不一致");
     }
+}
+
+fn splice_replace(blocks: &mut Vec<BlockInfo>, lo: usize, hi: usize, parsed: &mut Vec<BlockInfo>) {
+    blocks.splice(lo..=hi, parsed.drain(..));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block::ListMarker;
 
-    #[test]
-    fn split_and_merge_roundtrip() {
-        let mut doc = Document::from_lines(&["ab cd", "ef"]);
-        let new = doc.split_block(0, 2); // "ab" | " cd"（空格归后块）
-        assert_eq!(new, 1);
-        assert_eq!(doc.block_text(0), "ab");
-        assert_eq!(doc.block_text(1), " cd");
-        assert_eq!(doc.block_text(2), "ef");
-
-        // 合并回 block 0，合并点 = 原块 0 长度
-        let point = doc.merge_with_previous(1).unwrap();
-        assert_eq!(point, 2);
-        assert_eq!(doc.block_text(0), "ab cd");
-        assert_eq!(doc.block_text(1), "ef");
-
-        // 首块不可合并
-        assert!(doc.merge_with_previous(0).is_none());
+    fn kinds(doc: &Document) -> Vec<BlockKind> {
+        doc.blocks().iter().map(|b| b.kind.clone()).collect()
     }
 
     #[test]
-    fn insert_and_delete_respect_char_boundaries() {
-        let mut doc = Document::from_lines(&["你好"]);
-        doc.insert_text(0, 3, "a"); // “你”后插入
-        assert_eq!(doc.block_text(0), "你a好");
-        doc.delete_range(0, 3..4);
-        assert_eq!(doc.block_text(0), "你好");
+    fn from_markdown_and_roundtrip() {
+        let source = "# 标题\n\n段落一\n段落二\n\n- 项 A\n- 项 B\n\n```\ncode\n```\n\n> 引用\n\n---\n";
+        let doc = Document::from_markdown(source);
+        assert_eq!(doc.to_markdown(), source);
+        assert_eq!(
+            kinds(&doc),
+            vec![
+                BlockKind::Heading { level: 1 },
+                BlockKind::Paragraph,
+                BlockKind::ListItem(ListMarker::Bullet('-')),
+                BlockKind::ListItem(ListMarker::Bullet('-')),
+                BlockKind::CodeBlock { info: None },
+                BlockKind::Quote,
+                BlockKind::ThematicBreak,
+            ]
+        );
+        doc.check_invariants();
     }
 
     #[test]
-    fn global_offset_roundtrip_with_cjk() {
-        let doc = Document::from_lines(&["你好", "abc", "世界"]);
-        // 你=3 字节 → 块 1 起点 = 6；中=3 字节 → 块 2 起点 = 9
-        assert_eq!(doc.to_global(1, 0), 6);
-        assert_eq!(doc.to_global(2, 3), 12);
-        assert_eq!(doc.global_len(), 15);
-
-        assert_eq!(doc.from_global(0), (0, 0));
-        assert_eq!(doc.from_global(6), (1, 0));
-        assert_eq!(doc.from_global(9), (2, 0));
-        assert_eq!(doc.from_global(12), (2, 3));
-
-        // 越界钳制到末块末尾（"世界"共 6 字节）
-        assert_eq!(doc.from_global(999), (2, 6));
-        // 与 to_global 互逆
-        assert_eq!(doc.from_global(doc.to_global(1, 2)), (1, 2));
+    fn insert_newlines_then_type_splits_paragraph() {
+        let mut doc = Document::from_markdown("你好世界");
+        // 末尾 Enter：插入 "\n\n"，光标落在空行上（空行不产生块）
+        let end = doc.insert(12, "\n\n");
+        assert_eq!(end, 14);
+        assert_eq!(kinds(&doc), vec![BlockKind::Paragraph]);
+        assert_eq!(doc.to_markdown(), "你好世界\n\n");
+        // 在空行上输入 → 新段落出现
+        doc.insert(end, "新段");
+        assert_eq!(
+            kinds(&doc),
+            vec![BlockKind::Paragraph, BlockKind::Paragraph]
+        );
+        doc.check_invariants();
     }
 
     #[test]
-    fn empty_document_has_sane_global_conversion() {
-        let doc = Document::default();
-        assert_eq!(doc.from_global(0), (0, 0));
-        assert_eq!(doc.global_len(), 0);
+    fn delete_newline_merges_paragraphs() {
+        let mut doc = Document::from_markdown("甲段\n\n乙段");
+        // 块 0 = 0..6（甲段），分隔换行在 6、7
+        doc.delete(6..7);
+        assert_eq!(kinds(&doc), vec![BlockKind::Paragraph]);
+        assert_eq!(doc.to_markdown(), "甲段\n乙段");
+        // 再删一个换行 → 完全拼接
+        doc.delete(6..7);
+        assert_eq!(doc.to_markdown(), "甲段乙段");
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn typing_hash_at_line_start_turns_paragraph_into_heading() {
+        let mut doc = Document::from_markdown("正文");
+        doc.insert(0, "# ");
+        assert_eq!(kinds(&doc), vec![BlockKind::Heading { level: 1 }]);
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn editing_inside_fence_keeps_fence_intact() {
+        let mut doc = Document::from_markdown("```\n第一行\n```");
+        // 在代码块内部第一行行尾插入文本（"第一行" = 4..13）
+        doc.insert(13, "插入");
+        assert_eq!(
+            kinds(&doc),
+            vec![BlockKind::CodeBlock { info: None }]
+        );
+        assert_eq!(doc.to_markdown(), "```\n第一行插入\n```");
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn blank_line_cursor_then_typing_creates_paragraph() {
+        let mut doc = Document::from_markdown("上段\n\n");
+        // 光标在尾部空行（无块区域）
+        assert_eq!(doc.block_at(doc.len_bytes()), None);
+        doc.insert(doc.len_bytes(), "下段");
+        assert_eq!(
+            kinds(&doc),
+            vec![BlockKind::Paragraph, BlockKind::Paragraph]
+        );
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn line_navigation_helpers() {
+        let doc = Document::from_markdown("第一行\n第二行");
+        assert_eq!(doc.line_count(), 2);
+        assert_eq!(doc.line_of(4), 0);
+        assert_eq!(doc.line_of(5), 0); // 字节 5 在"一"字中间，仍在第 0 行
+        assert_eq!(doc.line_of(10), 1);
+        assert_eq!(doc.line_end(0), 9); // "第一行" = 9 字节
+        assert_eq!(doc.col_of(13), 1); // 第(10..13) 之后 = 1 字符
+        assert_eq!(doc.offset_at_col(1, 1), 13);
+        assert_eq!(doc.offset_at_col(1, 99), doc.line_end(1));
+    }
+
+    #[test]
+    fn edit_before_later_blocks_shifts_their_ranges() {
+        let mut doc = Document::from_markdown("第一段\n\n第二段\n\n第三段");
+        doc.insert(0, "补"); // 在首块行首插入
+        doc.check_invariants(); // 不变量校验含"块映射 == 全文解析"
+        // 首块变标题，其余块仍为段落
+        doc.insert(0, "# ");
+        doc.check_invariants();
+        assert_eq!(doc.block(0).kind, BlockKind::Heading { level: 1 });
+        assert_eq!(doc.block_text(doc.block_count() - 1), "第三段");
+        doc.delete(0..3);
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn block_at_inclusive_end_and_empty_document() {
+        let doc = Document::from_markdown("甲乙");
+        assert_eq!(doc.block_at(6), Some(0)); // 块尾（含）
+        assert_eq!(doc.block_at(7), None);
+
+        let mut empty = Document::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.block_count(), 0);
+        empty.insert(0, "新内容");
+        assert_eq!(kinds(&empty), vec![BlockKind::Paragraph]);
+    }
+
+    #[test]
+    fn reparse_matches_full_parse_after_sequence_of_edits() {
+        let mut doc = Document::from_markdown("# 标题\n\n正文");
+        doc.insert(doc.len_bytes(), "\n\n- 新项");
+        doc.insert(0, "## ");
+        doc.delete(0..3); // 删掉 "## "
+        doc.insert(doc.len_bytes(), "尾巴");
+        doc.delete(0..1); // 删掉 "#"，标题降级为段落
+        doc.check_invariants();
     }
 }

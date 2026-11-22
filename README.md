@@ -71,8 +71,8 @@ nextmd/
 - GPU：需要 Vulkan 支持（Mesa 或闭源驱动均可）；无 GPU 环境可用 wgpu 软件渲染兜底
 
 ```bash
-cargo run -p nmd-app                 # 默认：块数组原型（M0 W3，跨块光标验证）
-NMD_VIEW=ime cargo run -p nmd-app    # IME 沙盒（M0 W2，IME 验证/诊断工具）
+cargo run -p nmd-app                 # 默认：块编辑器（M1，类型化块渲染 + 撤销重做）
+NMD_VIEW=ime cargo run -p nmd-app    # IME 沙盒（M0 W2 遗产，IME 诊断工具）
 ```
 
 > IME 相关视图需 fcitx5 在运行。Wayland 路径走 zwp_text_input_v3；如遇问题可用

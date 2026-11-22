@@ -6,3 +6,4 @@ license.workspace = true
 description = "NextMD 文档模型：块结构、Rope、Markdown 解析与事务"
 
 [dependencies]
+ropey = "1"
