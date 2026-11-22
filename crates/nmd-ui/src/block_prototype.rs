@@ -1,12 +1,14 @@
-//! M1 块编辑器视图（W6-8：选区 + 键盘命令状态机接入）。
+//! M1 块编辑器视图（W9-10：块渲染态 + 行内样式）。
 //!
-//! 文档迁移到 nmd-core 的 Rope + 块映射模型后，本视图为 **行级渲染**：
-//! 每行按所属块的类型取样式（标题字号/加粗、引用缩进斜体、代码块等宽
-//! 底色、分割线绘制横线），选区/光标/IME 全部工作在全局坐标上；IME 的
-//! 文本域是活动块（W2 沙盒方案在块模型上的推广）。
+//! 计划书 4.4 的核心模型落地：每个块两种呈现态——
+//! * **编辑态**（光标所在块）：显示 Markdown 源码 + 行内语法辅助色
+//!   （`**加粗**` 加粗、行内代码等宽等），IME/光标在此工作
+//! * **渲染态**（其余块）：绘制剥离标记后的排版结果（行内粗斜体/
+//!   删除线/链接样式，列表圆点/编号/勾选框前缀，引用斜体左条）
 //!
-//! 编辑命令全部经 nmd-engine（含事务记录）：选区移动、词级移动、
-//! 鼠标拖选、剪贴板、列表/引用自动续项、Ctrl+Z/Y 撤销重做。
+//! 渲染行数与源行数 1:1（软换行保留、无自动换行），因此光标移动、
+//! 点击命中、选区渲染全部沿用源行坐标系；代码块整体始终编辑态。
+//! 行内解析经 nmd-core::inline（pulldown-cmark），按块缓存、编辑时失效。
 
 use std::ops::Range;
 
@@ -17,7 +19,9 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString,
     Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, prelude::*, rgb,
 };
-use nmd_core::{BlockKind, Document};
+use nmd_core::{
+    BlockKind, Document, InlineSpan, InlineStyle, RenderedInline, inline::parse_inline, parser,
+};
 use nmd_engine::{History, Selection, commands, cursor};
 
 actions!(
@@ -42,7 +46,7 @@ const OVERLAY: u32 = 0x6c7086;
 const SELECTION: u32 = 0x89b4fa30;
 
 const LINE_GAP: f32 = 10.;
-/// 代码块等宽字体（中英混排；M2 设置面板可配）
+/// 等宽字体（代码块与行内代码；中英混排，M2 设置面板可配）
 const MONO_FONT: &str = "Maple Mono NF CN";
 
 pub fn ime_backend() -> &'static str {
@@ -54,9 +58,6 @@ pub fn ime_backend() -> &'static str {
 }
 
 /// 块编辑器视图。
-///
-/// 状态不变量：选区两端都是全文 Rope 上的全局字节偏移（字符边界），
-/// 块结构由文档派生，视图不持有第二份坐标系统。
 pub struct BlockPrototype {
     doc: Document,
     history: History,
@@ -68,6 +69,9 @@ pub struct BlockPrototype {
     marked_range: Option<Range<usize>>,
     /// 鼠标拖选中。
     is_selecting: bool,
+    /// 渲染态缓存（按块索引对齐；编辑后失效）。
+    rendered: Vec<RenderedInline>,
+    rendered_dirty: bool,
     /// 每行布局缓存（prepaint/paint 阶段刷新，按全文行号索引）。
     entries: Vec<LineEntry>,
 }
@@ -86,7 +90,7 @@ impl BlockPrototype {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             doc: Document::from_markdown(
-                "# 树莓派烘焙手记\n\n周末试了冷萃版司康，比上周的曲奇成功。\n\n- 面团冷藏 30 分钟\n- [ ] 预热烤箱到 200°C\n\n> 烘焙的关键是耐心，其次才是配方。\n\n```rust\nlet oven = Oven::preheat(200);\n```\n\n---\n\n接下来试试磅蛋糕。",
+                "# 树莓派烘焙手记\n\n周末试了**冷萃版**司康，配方来自[烘焙笔记](https://example.com)。\n\n- 面团冷藏 30 分钟\n- [ ] 预热烤箱到 200°C\n- [x] 称量干料\n\n> 烘焙的关键是`耐心`，其次才是配方。\n\n```rust\nlet oven = Oven::preheat(200);\n```\n\n下周计划：改用 ~~低筋面粉~~ 高筋面粉，\n观察成品组织。",
             ),
             history: History::new(),
             focus: cx.focus_handle(),
@@ -94,6 +98,8 @@ impl BlockPrototype {
             desired_col: 0,
             marked_range: None,
             is_selecting: false,
+            rendered: Vec::new(),
+            rendered_dirty: true,
             entries: Vec::new(),
         }
     }
@@ -107,6 +113,10 @@ impl BlockPrototype {
     /// 组词中移动光标时，preedit 文本保留为普通文本。
     fn commit_mark(&mut self) {
         self.marked_range = None;
+    }
+
+    fn mark_dirty(&mut self) {
+        self.rendered_dirty = true;
     }
 
     fn clamp_sel(&mut self) {
@@ -232,6 +242,7 @@ impl BlockPrototype {
         self.commit_mark();
         let now = self.now();
         commands::backspace(&mut self.doc, &mut self.sel, &mut self.history, now);
+        self.mark_dirty();
         self.sync_col();
         window.invalidate_character_coordinates();
         cx.notify();
@@ -241,6 +252,7 @@ impl BlockPrototype {
         self.commit_mark();
         let now = self.now();
         commands::delete_forward(&mut self.doc, &mut self.sel, &mut self.history, now);
+        self.mark_dirty();
         self.sync_col();
         window.invalidate_character_coordinates();
         cx.notify();
@@ -250,6 +262,7 @@ impl BlockPrototype {
         self.commit_mark();
         let now = self.now();
         commands::enter(&mut self.doc, &mut self.sel, &mut self.history, now);
+        self.mark_dirty();
         self.sync_col();
         window.invalidate_character_coordinates();
         cx.notify();
@@ -260,6 +273,7 @@ impl BlockPrototype {
             self.commit_mark();
             self.sel = Selection::collapsed(anchor);
             self.clamp_sel();
+            self.mark_dirty();
             self.sync_col();
             window.invalidate_character_coordinates();
             cx.notify();
@@ -271,6 +285,7 @@ impl BlockPrototype {
             self.commit_mark();
             self.sel = Selection::collapsed(anchor);
             self.clamp_sel();
+            self.mark_dirty();
             self.sync_col();
             window.invalidate_character_coordinates();
             cx.notify();
@@ -296,6 +311,7 @@ impl BlockPrototype {
         let range = self.sel.range();
         let now = self.now();
         commands::delete_range(&mut self.doc, &mut self.sel, &mut self.history, range, now);
+        self.mark_dirty();
         self.sync_col();
         cx.notify();
     }
@@ -307,6 +323,7 @@ impl BlockPrototype {
         self.commit_mark();
         let now = self.now();
         commands::paste(&mut self.doc, &mut self.sel, &mut self.history, &text, now);
+        self.mark_dirty();
         self.clamp_sel();
         self.sync_col();
         window.invalidate_character_coordinates();
@@ -328,6 +345,7 @@ impl BlockPrototype {
         }
         let now = self.now();
         commands::insert_text(&mut self.doc, &mut self.sel, &mut self.history, &text, now);
+        self.mark_dirty();
         self.sync_col();
         window.invalidate_character_coordinates();
         cx.stop_propagation();
@@ -385,8 +403,11 @@ impl BlockPrototype {
             })
     }
 
+    /// 点击 → 全局偏移。渲染态行的标记前缀被剥离，命中位置按
+    /// "源行首 + 前缀 + 渲染列" 近似换算（行内标记会引入少量漂移）。
     fn offset_at_point_in_line(&self, position: Point<Pixels>, line: usize) -> usize {
         let line_start = self.doc.line_start(line);
+        let line_len = self.doc.line_end(line) - line_start;
         let Some(entry) = self.entries.get(line) else {
             return line_start;
         };
@@ -394,15 +415,47 @@ impl BlockPrototype {
             return line_start;
         };
         let local = shaped.closest_index_for_x(position.x - entry.origin.x);
-        line_start + local
+        // 渲染态行：补回被剥离的前缀长度
+        let extra = if self.entry_is_rendered(line) {
+            self.rendered_prefix_len(line)
+        } else {
+            0
+        };
+        line_start + (local + extra).min(line_len)
+    }
+
+    /// 该行是否属于渲染态块（非活动块的行）。
+    fn entry_is_rendered(&self, line: usize) -> bool {
+        let line_start = self.doc.line_start(line);
+        match self.doc.block_at(line_start) {
+            Some(index) => {
+                Some(index) != self.doc.block_at(self.sel.head.min(self.doc.len_bytes()))
+                    && !matches!(self.doc.block(index).kind, BlockKind::CodeBlock { .. })
+            }
+            None => false,
+        }
+    }
+
+    /// 渲染态行被剥离的标记前缀字节数（点击换算用）。
+    fn rendered_prefix_len(&self, line: usize) -> usize {
+        let line_start = self.doc.line_start(line);
+        let line_text = self.doc.text_slice(line_start..self.doc.line_end(line));
+        let Some(index) = self.doc.block_at(line_start) else {
+            return 0;
+        };
+        match &self.doc.block(index).kind {
+            BlockKind::Heading { level } => usize::from(*level) + 1, // "# ".len()
+            BlockKind::Quote => 2,                                  // "> ".len()
+            BlockKind::ListItem(_) => parser::list_item_prefix(&line_text)
+                .map_or(0, |(_, len)| len),
+            _ => 0,
+        }
     }
 
     // ---- IME 协议（UTF-16）：文本域 = 活动块 ----
 
-    /// IME 文本域：(基准全局偏移, 域文本)。光标在块内时域为该块，
-    /// 在空行（分隔区）时域为空文本、基准即光标位置。
     fn ime_domain(&self) -> (usize, String) {
-        match self.doc.block_at(self.sel.head) {
+        match self.doc.block_at(self.sel.head.min(self.doc.len_bytes())) {
             Some(index) => {
                 let base = self.doc.block(index).start;
                 (base, self.doc.block_text(index))
@@ -411,7 +464,6 @@ impl BlockPrototype {
         }
     }
 
-    /// 域内 UTF-16 偏移 → 全局字节偏移。
     fn offset_from_utf16(&self, base: usize, text: &str, utf16: usize) -> usize {
         let mut utf8_offset = 0;
         let mut utf16_count = 0;
@@ -425,7 +477,6 @@ impl BlockPrototype {
         base + utf8_offset
     }
 
-    /// 全局字节偏移 → 域内 UTF-16 偏移（越界钳到域末）。
     fn offset_to_utf16(&self, base: usize, text: &str, offset: usize) -> usize {
         let offset = offset.min(base + text.len());
         text[..offset - base].chars().map(char::len_utf16).sum()
@@ -512,7 +563,15 @@ impl EntityInputHandler for BlockPrototype {
             .unwrap_or_else(|| self.sel.range());
         self.commit_mark();
         let now = self.now();
-        commands::replace_range(&mut self.doc, &mut self.sel, &mut self.history, range, new_text, now);
+        commands::replace_range(
+            &mut self.doc,
+            &mut self.sel,
+            &mut self.history,
+            range,
+            new_text,
+            now,
+        );
+        self.mark_dirty();
         self.clamp_sel();
         self.sync_col();
         window.invalidate_character_coordinates();
@@ -542,6 +601,7 @@ impl EntityInputHandler for BlockPrototype {
             new_text,
             now,
         );
+        self.mark_dirty();
         self.marked_range = if new_text.is_empty() {
             None
         } else {
@@ -556,7 +616,6 @@ impl EntityInputHandler for BlockPrototype {
         cx.notify();
     }
 
-    /// 候选框定位：全局区间映射到行布局的窗口矩形。
     fn bounds_for_range(
         &mut self,
         range_utf16: Range<usize>,
@@ -639,7 +698,9 @@ impl Render for BlockPrototype {
             .p_4()
             .bg(rgb(BG))
             .text_color(rgb(FG))
-            // 顶栏
+            // gpui Linux 默认字体（.SystemUIFont → IBM Plex Sans）在本机缺失，
+            // 显式指定含 Bold 字面的中文字体（计划书"中文一等公民"）
+            .font_family("Noto Sans CJK SC")
             .child(
                 div()
                     .flex()
@@ -666,7 +727,6 @@ impl Render for BlockPrototype {
                     )
                     .child(div().text_sm().text_color(rgb(MUTED)).child(status)),
             )
-            // 编辑区
             .child(
                 div()
                     .key_context("BlockEditor")
@@ -714,13 +774,13 @@ impl Render for BlockPrototype {
                 div()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("Shift+方向键选区 · Ctrl+←/→ 词级移动 · 拖拽选择 · 列表/引用自动续项（空项 Enter 退出） · Ctrl+C/X/V · Ctrl+Z/Y"),
+                    .child("点击任意块进入编辑态（源码 + 语法辅助色），其余块保持渲染态 · Shift/Ctrl 选区与词移动 · 列表引用自动续项 · Ctrl+Z/Y"),
             )
     }
 }
 
 // ---------------------------------------------------------------------------
-// BlocksElement：行级渲染（每行按所属块类型取样式）
+// BlocksElement：行级渲染（渲染态/编辑态按块切换）
 // ---------------------------------------------------------------------------
 
 struct BlocksElement {
@@ -729,7 +789,7 @@ struct BlocksElement {
 
 struct PrepaintState {
     entries: Vec<LineEntry>,
-    underlays: Vec<PaintQuad>, // 代码块底色 / 选区（先画）
+    underlays: Vec<PaintQuad>, // 代码块底色 / 选区 / 勾选框（先画）
     overlays: Vec<PaintQuad>,  // 分割线 / 引用条 / 强调条 / 光标（后画）
 }
 
@@ -764,7 +824,6 @@ impl Element for BlocksElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        // 高度按行数与行高估算（与 prepaint 的实际布局一致）
         let view = self.view.read(cx);
         let count = view.doc.line_count();
         let base_size = window.text_style().font_size.to_pixels(window.rem_size());
@@ -792,47 +851,162 @@ impl Element for BlocksElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let view = self.view.read(cx);
-        let doc = &view.doc;
+        // 读取视图状态（Document 克隆廉价：rope 为 Arc）
+        let (doc, sel, marked_range, mut rendered, rendered_dirty) = {
+            let view = self.view.read(cx);
+            (
+                view.doc.clone(),
+                view.sel,
+                view.marked_range.clone(),
+                view.rendered.clone(),
+                view.rendered_dirty,
+            )
+        };
         let base_font = window.text_style().font();
         let base_size = window.text_style().font_size.to_pixels(window.rem_size());
-        let active_block = doc.block_at(view.sel.head.min(doc.len_bytes()));
-        let marked_range = view.marked_range.clone();
-        let selection = view.sel.range();
-        let focused = view.focus.is_focused(window);
+        let active_block = doc.block_at(sel.head.min(doc.len_bytes()));
+        let selection = sel.range();
+        let focused = self.view.read(cx).focus.is_focused(window);
 
-        // 第一遍：逐行布局（文本 + 类型缩进/字号/颜色）
+        // 渲染态缓存（编辑后失效，整表重建；写回不触发重渲染）
+        let cache_stale = rendered_dirty || rendered.len() != doc.block_count();
+        if cache_stale {
+            rendered = doc
+                .blocks()
+                .iter()
+                .enumerate()
+                .map(|(index, block)| match &block.kind {
+                    // 代码块始终源码态，渲染结果不会被用到
+                    BlockKind::CodeBlock { .. } => RenderedInline::default(),
+                    _ => parse_inline(&doc.block_text(index)).1,
+                })
+                .collect();
+        }
+        // 活动块的源码辅助跨度（仅一个块，逐帧解析可接受）
+        let active_source_spans: Vec<InlineSpan> = active_block.map_or(Vec::new(), |index| {
+            parse_inline(&doc.block_text(index)).0
+        });
+
         let mut entries = Vec::with_capacity(doc.line_count());
+        let mut underlays = Vec::new();
+        let mut overlays = Vec::new();
         let mut y = bounds.origin.y;
+
         for line in 0..doc.line_count() {
             let line_start = doc.line_start(line);
             let line_end = doc.line_end(line);
             let block = doc.block_at(line_start);
+            let is_source = block.is_none_or(|index| {
+                Some(index) == active_block
+                    || matches!(doc.block(index).kind, BlockKind::CodeBlock { .. })
+            });
 
             let kind = block.map(|index| doc.block(index).kind.clone());
-            let is_active = block.is_some() && block == active_block;
-
-            let text = doc.text_slice(line_start..line_end);
             let font_size = kind
                 .as_ref()
                 .map_or(base_size, |kind| block_font_size(kind, base_size));
-            let (font, color, indent) = line_visual(kind.as_ref(), is_active, base_font.clone());
-
+            let indent = block_indent(kind.as_ref(), is_source);
             let line_h = line_height_of(font_size);
             let origin = point(bounds.origin.x + px(indent), y);
             let width = bounds.size.width - px(indent);
 
+            // 行内容：编辑态 = 源行 + 行内辅助跨度；渲染态 = 剥离标记的排版结果
+            let (line_text, spans, prefix) = if is_source {
+                let text = doc.text_slice(line_start..line_end);
+                let spans = block
+                    .filter(|index| Some(*index) == active_block)
+                    .map(|index| {
+                        let block_start = doc.block(index).start;
+                        spans_for_line(
+                            &active_source_spans,
+                            line_start - block_start,
+                            line_end - block_start,
+                        )
+                    })
+                    .unwrap_or_default();
+                (text, spans, String::new())
+            } else {
+                let index = block.unwrap();
+                let block_info = doc.block(index);
+                let first_line = doc.line_of(block_info.start);
+                let last_line = doc.line_of(block_info.end.saturating_sub(1).max(block_info.start));
+                let line_in_block = line - first_line;
+                let source_count = last_line - first_line + 1;
+                let rendered_lines: Vec<&str> = rendered
+                    .get(index)
+                    .map(|r| r.lines().collect())
+                    .unwrap_or_default();
+                if rendered_lines.len() == source_count
+                    && let Some(content) = rendered_lines.get(line_in_block)
+                {
+                    // 渲染跨度换算到行内（行在渲染文本中的相对区间）
+                    let line_off: usize = rendered
+                        .get(index)
+                        .map(|r| {
+                            r.text
+                                .split('\n')
+                                .take(line_in_block)
+                                .map(|l| l.len() + 1)
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    let spans = rendered
+                        .get(index)
+                        .map(|r| spans_for_line(&r.spans, line_off, line_off + content.len()))
+                        .unwrap_or_default();
+                    (
+                        content.to_string(),
+                        spans,
+                        item_prefix(&kind, line == first_line),
+                    )
+                } else {
+                    // 行数不一致（解析差异兜底）：退回源码态
+                    (doc.text_slice(line_start..line_end), Vec::new(), String::new())
+                }
+            };
+
+            // 行文本 = 前缀 + 内容（渲染态列表前缀在这里）
+            let full_text = format!("{prefix}{line_text}");
+            let prefix_len = prefix.len();
+            let color = line_color(kind.as_ref());
+            let mut runs = runs_from_spans(
+                &full_text,
+                &spans,
+                base_font.clone(),
+                color,
+                prefix_len,
+            );
+            if is_source && let Some(marked) = &marked_range {
+                apply_mark_underline(&mut runs, &full_text, marked, line_start);
+            }
+
             let shaped = if matches!(kind.as_ref(), Some(BlockKind::ThematicBreak)) {
                 None
             } else {
-                let runs = line_runs(&text, font, color, marked_range.as_ref(), line_start);
-                Some(window.text_system().shape_line(
-                    SharedString::from(text.clone()),
-                    font_size,
-                    &runs,
-                    None,
-                ))
+                Some(
+                    window
+                        .text_system()
+                        .shape_line(SharedString::from(full_text), font_size, &runs, None),
+                )
             };
+
+            // 任务列表勾选框（渲染态）
+            if !is_source
+                && let Some(checked) = task_checked(&kind)
+            {
+                let box_size = px(14.);
+                let box_y = y + (line_h - box_size) / 2.;
+                // 框贴编辑区左缘（文字缩进 26px 起步，互不重叠）
+                let box_bounds = Bounds::new(
+                    point(bounds.origin.x + px(8.), box_y),
+                    size(box_size, box_size),
+                );
+                if checked {
+                    underlays.push(fill(box_bounds, rgb(BLUE)));
+                } else {
+                    underlays.push(fill(box_bounds, rgba(0x6c708640)));
+                }
+            }
 
             entries.push(LineEntry {
                 shaped,
@@ -843,9 +1017,7 @@ impl Element for BlocksElement {
             y += line_h + px(LINE_GAP);
         }
 
-        // 第二遍：块级图形（代码块底色、引用条、分割线、活动块强调条）
-        let mut underlays = Vec::new();
-        let mut overlays = Vec::new();
+        // 块级图形（代码块底色、引用条、分割线、活动块强调条）
         for (index, block) in doc.blocks().iter().enumerate() {
             let first_line = doc.line_of(block.start);
             let last_line = doc.line_of(block.end.saturating_sub(1).max(block.start));
@@ -857,25 +1029,16 @@ impl Element for BlocksElement {
             let bottom = last.origin.y + line_height_of(last.font_size);
             match &block.kind {
                 BlockKind::CodeBlock { .. } => underlays.push(fill(
-                    Bounds::new(
-                        point(bounds.origin.x, top),
-                        size(bounds.size.width, bottom - top),
-                    ),
+                    Bounds::new(point(bounds.origin.x, top), size(bounds.size.width, bottom - top)),
                     rgb(0x11111b),
                 )),
                 BlockKind::Quote => overlays.push(fill(
-                    Bounds::new(
-                        point(bounds.origin.x + px(6.), top),
-                        size(px(2.), bottom - top),
-                    ),
+                    Bounds::new(point(bounds.origin.x + px(6.), top), size(px(2.), bottom - top)),
                     rgba(0x6c708680),
                 )),
                 BlockKind::ThematicBreak => overlays.push(fill(
                     Bounds::new(
-                        point(
-                            bounds.origin.x + px(4.),
-                            top + line_height_of(first.font_size) / 2.,
-                        ),
+                        point(bounds.origin.x + px(4.), top + line_height_of(first.font_size) / 2.),
                         size(bounds.size.width - px(8.), px(1.)),
                     ),
                     rgb(OVERLAY),
@@ -884,16 +1047,13 @@ impl Element for BlocksElement {
             }
             if Some(index) == active_block {
                 overlays.push(fill(
-                    Bounds::new(
-                        point(bounds.origin.x - px(8.), top),
-                        size(px(2.), bottom - top),
-                    ),
+                    Bounds::new(point(bounds.origin.x - px(8.), top), size(px(2.), bottom - top)),
                     rgba(0x89b4fa60),
                 ));
             }
         }
 
-        // 选区高亮：逐行求交集
+        // 选区高亮
         if !selection.is_empty() {
             for (line, entry) in entries.iter().enumerate() {
                 let ls = doc.line_start(line);
@@ -906,11 +1066,7 @@ impl Element for BlocksElement {
                 let Some(shaped) = &entry.shaped else {
                     continue;
                 };
-                let x0 = if start == ls {
-                    px(0.)
-                } else {
-                    shaped.x_for_index(start - ls)
-                };
+                let x0 = if start == ls { px(0.) } else { shaped.x_for_index(start - ls) };
                 let x1 = if end == le {
                     f32::from(entry.width)
                 } else {
@@ -922,23 +1078,20 @@ impl Element for BlocksElement {
                 underlays.push(fill(
                     Bounds::new(
                         point(entry.origin.x + x0, entry.origin.y),
-                        size(
-                            px(x1 - f32::from(x0)),
-                            line_height_of(entry.font_size),
-                        ),
+                        size(px(x1 - f32::from(x0)), line_height_of(entry.font_size)),
                     ),
                     rgb(SELECTION),
                 ));
             }
         }
 
-        // 光标
+        // 光标（塌缩点；光标所在块恒为源码态）
         if focused
-            && view.sel.is_empty()
-            && let Some(entry) = entries.get(doc.line_of(view.sel.head.min(doc.len_bytes())))
+            && sel.is_empty()
+            && let Some(entry) = entries.get(doc.line_of(sel.head.min(doc.len_bytes())))
         {
-            let cursor_line = doc.line_of(view.sel.head.min(doc.len_bytes()));
-            let local = view.sel.head - doc.line_start(cursor_line);
+            let cursor_line = doc.line_of(sel.head.min(doc.len_bytes()));
+            let local = sel.head - doc.line_start(cursor_line);
             let x = entry
                 .shaped
                 .as_ref()
@@ -950,6 +1103,14 @@ impl Element for BlocksElement {
                 ),
                 rgb(BLUE),
             ));
+        }
+
+        // 缓存写回（不 notify：布局不变，下一帧直接复用）
+        if cache_stale {
+            self.view.update(cx, |view, _| {
+                view.rendered = rendered;
+                view.rendered_dirty = false;
+            });
         }
 
         PrepaintState {
@@ -970,7 +1131,6 @@ impl Element for BlocksElement {
         cx: &mut App,
     ) {
         let focus_handle = self.view.read(cx).focus.clone();
-        // 注册输入处理器：IME 事件路由到活动块
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.view.clone()),
@@ -991,12 +1151,205 @@ impl Element for BlocksElement {
             window.paint_quad(quad);
         }
 
-        // 刷新缓存（命中测试 / 候选框定位 / 点击定位用）
         let entries = std::mem::take(&mut prepaint.entries);
         self.view.update(cx, |view, _cx| {
             view.entries = entries;
         });
     }
+}
+
+/// 任务列表项的勾选状态（渲染态画勾选框）。
+fn task_checked(kind: &Option<BlockKind>) -> Option<bool> {
+    match kind.as_ref()? {
+        BlockKind::ListItem(nmd_core::ListMarker::Task { checked, .. }) => Some(*checked),
+        _ => None,
+    }
+}
+
+/// 渲染态列表项前缀（首行；其余行不需要）。
+fn item_prefix(kind: &Option<BlockKind>, is_first_line: bool) -> String {
+    if !is_first_line {
+        return String::new();
+    }
+    match kind.as_ref() {
+        Some(BlockKind::ListItem(nmd_core::ListMarker::Bullet(_))) => "• ".into(),
+        Some(BlockKind::ListItem(nmd_core::ListMarker::Ordered { number, delimiter })) => {
+            format!("{number}{delimiter} ")
+        }
+        // 任务项用勾选框图形，无文字前缀
+        Some(BlockKind::ListItem(nmd_core::ListMarker::Task { .. })) => String::new(),
+        _ => String::new(),
+    }
+}
+
+/// 行缩进（像素）。
+fn block_indent(kind: Option<&BlockKind>, is_source: bool) -> f32 {
+    match kind {
+        Some(BlockKind::Quote) => 20.,
+        Some(BlockKind::CodeBlock { .. }) => 12.,
+        // 渲染态任务行文字要给勾选框让位
+        Some(BlockKind::ListItem(nmd_core::ListMarker::Task { .. })) if !is_source => 26.,
+        Some(BlockKind::ListItem(_)) => 16.,
+        _ => 0.,
+    }
+}
+
+/// 行文字颜色。
+fn line_color(kind: Option<&BlockKind>) -> gpui::Hsla {
+    match kind {
+        Some(BlockKind::Quote) => rgb(MUTED).into(),
+        Some(BlockKind::CodeBlock { .. }) => rgb(GREEN).into(),
+        _ => rgb(FG).into(),
+    }
+}
+
+/// 把块级跨度裁剪到行内（返回区间相对行首）。
+fn spans_for_line(spans: &[InlineSpan], rel_start: usize, rel_end: usize) -> Vec<InlineSpan> {
+    spans
+        .iter()
+        .filter_map(|span| {
+            let start = span.range.start.max(rel_start);
+            let end = span.range.end.min(rel_end);
+            (start < end).then(|| InlineSpan {
+                range: start - rel_start..end - rel_start,
+                style: span.style,
+            })
+        })
+        .collect()
+}
+
+/// 从行内样式跨度构造 TextRun（逐字节并集样式，间隙默认样式）。
+/// `spans_offset`：跨度相对行文本的偏移（渲染态前缀占位，前缀弱化色）。
+fn runs_from_spans(
+    text: &str,
+    spans: &[InlineSpan],
+    base_font: gpui::Font,
+    color: gpui::Hsla,
+    spans_offset: usize,
+) -> Vec<TextRun> {
+    let len = text.len();
+    if len == 0 {
+        return vec![TextRun {
+            len: 0,
+            font: base_font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+    }
+    // 逐字节样式并集
+    let mut styles = vec![InlineStyle::default(); len];
+    for span in spans {
+        let end = span.range.end.min(len);
+        for (byte, s) in styles[..end]
+            .iter_mut()
+            .enumerate()
+            .skip(span.range.start)
+        {
+            s.bold |= span.style.bold;
+            s.italic |= span.style.italic;
+            s.strike |= span.style.strike;
+            s.code |= span.style.code;
+            s.link |= span.style.link;
+        }
+    }
+    // 合并连续同样式段
+    let mut runs = Vec::new();
+    let mut pos = 0usize;
+    while pos < len {
+        let style = styles[pos];
+        let mut end = pos + 1;
+        while end < len && styles[end] == style {
+            end += 1;
+        }
+        let mut font = base_font.clone();
+        if style.bold {
+            font.weight = gpui::FontWeight(700.);
+        }
+        if style.italic {
+            font.style = gpui::FontStyle::Italic;
+        }
+        if style.code {
+            font.family = MONO_FONT.into();
+        }
+        let run_color = if style.link {
+            rgb(BLUE).into()
+        } else if pos < spans_offset {
+            rgb(MUTED).into()
+        } else {
+            color
+        };
+        runs.push(TextRun {
+            len: end - pos,
+            font,
+            color: run_color,
+            background_color: style.code.then_some(rgb(BODY_BG).into()),
+            underline: style.link.then_some(UnderlineStyle {
+                color: Some(rgb(BLUE).into()),
+                thickness: px(1.),
+                wavy: false,
+            }),
+            strikethrough: style.strike.then_some(gpui::StrikethroughStyle {
+                color: Some(run_color),
+                thickness: px(1.5),
+            }),
+        });
+        pos = end;
+    }
+    runs
+}
+
+/// 在 IME 组词区间上加下划线（按字节切分已有 run）。
+fn apply_mark_underline(
+    runs: &mut Vec<TextRun>,
+    text: &str,
+    mark: &Range<usize>,
+    line_start: usize,
+) {
+    let mark_start = mark.start.saturating_sub(line_start);
+    let mark_end = mark.end.saturating_sub(line_start).min(text.len());
+    if mark_start >= mark_end || mark_start >= text.len() {
+        return;
+    }
+    let mut result = Vec::new();
+    let mut pos = 0usize;
+    for run in runs.drain(..) {
+        let start = pos;
+        let end = pos + run.len;
+        pos = end;
+        let mut cursor = start;
+        while cursor < end {
+            let seg_end = if cursor < mark_start {
+                end.min(mark_start)
+            } else if cursor < mark_end {
+                end.min(mark_end)
+            } else {
+                end
+            };
+            if seg_end <= cursor {
+                break;
+            }
+            let mut piece = run.clone();
+            piece.len = seg_end - cursor;
+            if cursor >= mark_start && seg_end <= mark_end {
+                piece.underline = Some(UnderlineStyle {
+                    color: Some(rgb(BLUE).into()),
+                    thickness: px(2.),
+                    wavy: false,
+                });
+            }
+            result.push(piece);
+            cursor = seg_end;
+        }
+        if cursor < end {
+            // 组词区间之后剩余部分
+            let mut piece = run;
+            piece.len = end - cursor;
+            result.push(piece);
+        }
+    }
+    *runs = result;
 }
 
 /// 块类型的字号（相对基础字号）。
@@ -1011,87 +1364,4 @@ fn block_font_size(kind: &BlockKind, base: Pixels) -> Pixels {
             },
         _ => base,
     }
-}
-
-/// 行的视觉样式：字体、颜色、缩进（块级图形由第二遍统一绘制）。
-#[allow(clippy::type_complexity)]
-fn line_visual(
-    kind: Option<&BlockKind>,
-    is_active: bool,
-    base_font: gpui::Font,
-) -> (gpui::Font, gpui::Hsla, f32) {
-    let color = if is_active {
-        rgb(FG).into()
-    } else {
-        rgb(MUTED).into()
-    };
-    match kind {
-        Some(BlockKind::Heading { .. }) => {
-            let mut font = base_font;
-            font.weight = gpui::FontWeight(700.);
-            (font, rgb(FG).into(), 0.)
-        }
-        Some(BlockKind::Quote) => {
-            let mut font = base_font;
-            font.style = gpui::FontStyle::Italic;
-            (font, rgb(MUTED).into(), 20.)
-        }
-        Some(BlockKind::CodeBlock { .. }) => {
-            let mut font = base_font;
-            font.family = MONO_FONT.into();
-            (font, rgb(GREEN).into(), 12.)
-        }
-        Some(BlockKind::ListItem(_)) => (base_font, color, 16.),
-        _ => (base_font, color, 0.),
-    }
-}
-
-/// 构造一行的 TextRun 序列（组词区间加下划线）。
-fn line_runs(
-    text: &str,
-    font: gpui::Font,
-    color: gpui::Hsla,
-    marked_range: Option<&Range<usize>>,
-    line_start: usize,
-) -> Vec<TextRun> {
-    let base = TextRun {
-        len: text.len(),
-        font,
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let Some(marked) = marked_range else {
-        return vec![base];
-    };
-    // 组词区间与本行的交集（全局字节 → 行内字节）
-    let line_end = line_start + text.len();
-    let mark_start = marked.start.clamp(line_start, line_end) - line_start;
-    let mark_end = marked.end.clamp(line_start, line_end) - line_start;
-    if mark_start >= mark_end {
-        return vec![base];
-    }
-    vec![
-        TextRun {
-            len: mark_start,
-            ..base.clone()
-        },
-        TextRun {
-            len: mark_end - mark_start,
-            underline: Some(UnderlineStyle {
-                color: Some(rgb(BLUE).into()),
-                thickness: px(2.),
-                wavy: false,
-            }),
-            ..base.clone()
-        },
-        TextRun {
-            len: text.len().saturating_sub(mark_end),
-            ..base
-        },
-    ]
-    .into_iter()
-    .filter(|run| run.len > 0)
-    .collect()
 }

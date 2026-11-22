@@ -12,7 +12,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod block;
 pub mod document;
+pub mod inline;
 pub mod parser;
 
 pub use block::{BlockKind, ListMarker};
 pub use document::{BlockInfo, Document};
+pub use inline::{InlineSpan, InlineStyle, RenderedInline};
