@@ -217,6 +217,10 @@ pub struct BlockPrototype {
     show_outline: bool,
     /// 设置面板展开中。
     show_settings: bool,
+    /// AI 设置输入框实体。
+    ai_endpoint_input: Entity<TextInput>,
+    ai_model_input: Entity<TextInput>,
+    ai_key_input: Entity<TextInput>,
     /// 工作区文件夹（None = 未打开）。
     workspace_dir: Option<PathBuf>,
     /// 工作区内的 .md 文件（app 层注入）。
@@ -292,6 +296,9 @@ impl BlockPrototype {
             show_recents: false,
             show_outline: true,
             show_settings: false,
+            ai_endpoint_input: cx.new(|cx| TextInput::new("https://api.openai.com/v1", cx)),
+            ai_model_input: cx.new(|cx| TextInput::new("gpt-4o-mini", cx)),
+            ai_key_input: cx.new(|cx| TextInput::new("sk-…", cx)),
             workspace_dir: None,
             workspace_files: Vec::new(),
             tabs: Vec::new(),
@@ -1481,7 +1488,16 @@ impl Render for BlockPrototype {
             // 显式指定含 Bold 字面的中文字体（计划书"中文一等公民"）
             // 设置面板
             .children(self.show_settings.then(|| {
-                settings_panel(&theme, &self.settings, cx)
+                settings_panel(
+                    &theme,
+                    &self.settings,
+                    &self.query_input,
+                    &self.replace_input,
+                    &self.ai_endpoint_input,
+                    &self.ai_model_input,
+                    &self.ai_key_input,
+                    cx,
+                )
             }))
             // 查找匹配逐帧重算（查询/文档变化自动生效）
             .children(self.search_open.then(|| {
@@ -1545,7 +1561,7 @@ impl Render for BlockPrototype {
                                         MouseButton::Left,
                                         cx.listener(Self::export_html_button),
                                     )
-                                    .child("导出 HTML"),
+                                    .child("HTML"),
                             )
                             .child(
                                 div()
@@ -1560,7 +1576,7 @@ impl Render for BlockPrototype {
                                         MouseButton::Left,
                                         cx.listener(Self::export_pdf_button),
                                     )
-                                    .child("导出 PDF"),
+                                    .child("PDF"),
                             )
                             .child(
                                 div()
@@ -1575,7 +1591,7 @@ impl Render for BlockPrototype {
                                         MouseButton::Left,
                                         cx.listener(Self::export_docx_button),
                                     )
-                                    .child("导出 DOCX"),
+                                    .child("DOCX"),
                             )
                             .child(
                                 div()
@@ -1598,10 +1614,7 @@ impl Render for BlockPrototype {
                                             cx.notify();
                                         }),
                                     )
-                                    .child({
-                                        let label = if self.ai_busy { "AI 思考中…" } else { "AI 续写" };
-                                        label
-                                    }),
+                                    .child(if self.ai_busy { "AI 思考中…" } else { "AI 续写" }),
                             )
                             .child(
                                 div()
@@ -3416,23 +3429,38 @@ fn search_bar(
 }
 
 
-/// 设置面板：字体/字号/主题，循环按钮即时生效（变更经 SettingsChanged 持久化）。
+
+/// 设置面板：字体/字号/主题 + AI 参数（TextInput），含保存按钮。
+#[allow(clippy::too_many_arguments)]
 fn settings_panel(
     theme: &Theme,
     settings: &UiSettings,
+    _query_input: &Entity<TextInput>,
+    _replace_input: &Entity<TextInput>,
+    ai_endpoint_input: &Entity<TextInput>,
+    ai_model_input: &Entity<TextInput>,
+    ai_key_input: &Entity<TextInput>,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
+    let _ = cx;
+    // 初始化 AI 输入框为当前设置值（仅首次显示时同步）
+    let ep = settings.ai_endpoint.clone();
+    let model = settings.ai_model.clone();
+    ai_endpoint_input.update(cx, move |input, cx_inner| {
+        if input.content().is_empty() {
+            input.set_content(ep, cx_inner);
+        }
+    });
+    ai_model_input.update(cx, move |input, cx_inner| {
+        if input.content().is_empty() {
+            input.set_content(model, cx_inner);
+        }
+    });
+
     fn setting_row(
         theme: &Theme,
         label: &str,
-        value: String,
-        on_click: impl Fn(
-            &mut BlockPrototype,
-            &MouseDownEvent,
-            &mut Window,
-            &mut Context<BlockPrototype>,
-        ) + 'static,
-        cx: &mut Context<BlockPrototype>,
+        value_element: gpui::AnyElement,
     ) -> gpui::AnyElement {
         div()
             .flex()
@@ -3446,120 +3474,216 @@ fn settings_panel(
                     .text_color(rgb(theme.fg))
                     .child(label.to_string()),
             )
+            .child(value_element)
+            .into_any_element()
+    }
+
+    fn cycle_value(
+        theme: &Theme,
+        value: String,
+        on_click: impl Fn(
+            &mut BlockPrototype,
+            &MouseDownEvent,
+            &mut Window,
+            &mut Context<BlockPrototype>,
+        ) + 'static,
+        cx: &mut Context<BlockPrototype>,
+    ) -> gpui::AnyElement {
+        div()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .bg(rgb(theme.body_bg))
+            .text_sm()
+            .text_color(rgb(theme.blue))
+            .hover(|style| style.text_color(rgb(theme.fg)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    on_click(this, event, window, cx);
+                }),
+            )
+            .child(value)
+            .into_any_element()
+    }
+
+    fn text_input_row(
+        theme: &Theme,
+        label: &str,
+        input: &Entity<TextInput>,
+        cx: &mut Context<BlockPrototype>,
+    ) -> gpui::AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .py_1()
             .child(
                 div()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(rgb(theme.body_bg))
-                    .text_sm()
-                    .text_color(rgb(theme.blue))
-                    .hover(|style| style.text_color(rgb(theme.fg)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            on_click(this, event, window, cx);
-                        }),
-                    )
-                    .child(value),
+                    .text_xs()
+                    .text_color(rgb(theme.muted))
+                    .child(label.to_string()),
             )
+            .child(input.clone())
             .into_any_element()
     }
 
     let size_value = format!("{:.0} px", settings.base_font_size);
+
     div()
-        .w(px(280.))
+        .id("settings-scroll")
+        .w(px(380.))
+        .max_h(px(480.))
         .flex()
         .flex_col()
         .gap_1()
-        .p_2()
+        .p_3()
         .rounded_md()
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.overlay))
+        .shadow_lg()
+        // 标题
         .child(
             div()
                 .text_xs()
                 .text_color(rgb(theme.muted))
-                .child("设置（点击值切换）"),
+                .child("外观"),
         )
+        // 字体设置
         .child(setting_row(
             theme,
             "正文字体",
-            settings.body_font.clone(),
-            |this, event, window, cx| this.cycle_body_font(event, window, cx),
-            cx,
+            cycle_value(
+                theme,
+                settings.body_font.clone(),
+                |this, event, window, cx| this.cycle_body_font(event, window, cx),
+                cx,
+            ),
         ))
         .child(setting_row(
             theme,
             "等宽字体",
-            settings.mono_font.clone(),
-            |this, event, window, cx| this.cycle_mono_font(event, window, cx),
-            cx,
+            cycle_value(
+                theme,
+                settings.mono_font.clone(),
+                |this, event, window, cx| this.cycle_mono_font(event, window, cx),
+                cx,
+            ),
         ))
+        // 字号步进
+        .child(setting_row(
+            theme,
+            "字号",
+            div()
+                .flex()
+                .flex_row()
+                .gap_1()
+                .items_center()
+                .child(
+                    div()
+                        .px_2()
+                        .rounded_md()
+                        .bg(rgb(theme.body_bg))
+                        .text_color(rgb(theme.blue))
+                        .text_sm()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                this.font_size_down(event, window, cx);
+                            }),
+                        )
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(theme.fg))
+                        .child(size_value),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .rounded_md()
+                        .bg(rgb(theme.body_bg))
+                        .text_color(rgb(theme.blue))
+                        .text_sm()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                this.font_size_up(event, window, cx);
+                            }),
+                        )
+                        .child("＋"),
+                )
+                .into_any_element(),
+        ))
+        // 主题
+        .child(setting_row(
+            theme,
+            "主题",
+            cycle_value(
+                theme,
+                settings.theme_mode.label().to_string(),
+                |this, event, window, cx| this.cycle_theme(event, window, cx),
+                cx,
+            ),
+        ))
+        // 分隔线
+        .child(
+            div()
+                .h(px(1.))
+                .bg(rgb(theme.overlay))
+                .my_2(),
+        )
+        // AI 设置标题
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme.muted))
+                .child("AI 辅助写作（OpenAI 兼容端点）"),
+        )
+        // AI 参数 TextInput
+        .child(text_input_row(theme, "API 端点", ai_endpoint_input, cx))
+        .child(text_input_row(theme, "模型名", ai_model_input, cx))
+        .child(text_input_row(theme, "API 密钥", ai_key_input, cx))
+        // 保存 AI 设置按钮
         .child(
             div()
                 .flex()
                 .flex_row()
-                .justify_between()
-                .items_center()
+                .justify_end()
                 .py_1()
                 .child(
-                    div().text_sm().text_color(rgb(theme.fg)).child("字号"),
-                )
-                .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .gap_1()
-                        .items_center()
-                        .child(
-                            div()
-                                .px_2()
-                                .rounded_md()
-                                .bg(rgb(theme.body_bg))
-                                .text_color(rgb(theme.blue))
-                                .text_sm()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                        this.font_size_down(event, window, cx);
-                                    }),
-                                )
-                                .child("−"),
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(theme.blue))
+                        .text_color(rgb(theme.bg))
+                        .text_sm()
+                        .hover(|style| style.opacity(0.85))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                // 从 TextInput 读值并写入设置
+                                let endpoint = this.ai_endpoint_input.read(cx).content();
+                                let model = this.ai_model_input.read(cx).content();
+                                let key = this.ai_key_input.read(cx).content();
+                                this.settings.ai_endpoint = endpoint;
+                                this.settings.ai_model = model;
+                                this.settings.ai_api_key = key;
+                                cx.emit(EditorEvent::SettingsChanged);
+                                this.set_note(Some("AI 设置已保存".into()), cx);
+                                cx.notify();
+                            }),
                         )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(theme.fg))
-                                .child(size_value),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .rounded_md()
-                                .bg(rgb(theme.body_bg))
-                                .text_color(rgb(theme.blue))
-                                .text_sm()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                        this.font_size_up(event, window, cx);
-                                    }),
-                                )
-                                .child("＋"),
-                        ),
+                        .child("保存 AI 设置"),
                 ),
         )
-        .child(setting_row(
-            theme,
-            "主题",
-            settings.theme_mode.label().to_string(),
-            |this, event, window, cx| this.cycle_theme(event, window, cx),
-            cx,
-        ))
         .into_any_element()
 }
+
 
 /// 工作区文件夹树：目录标题 + .md 文件列表（相对路径显示），点击打开。
 fn workspace_tree(
@@ -3615,8 +3739,6 @@ fn workspace_tree(
         .p_2()
         .rounded_md()
         .bg(rgb(theme.surface))
-        .id("workspace-scroll")
-        .overflow_y_scroll()
         .child(
             div()
                 .text_xs()
