@@ -74,6 +74,8 @@ pub enum EditorEvent {
     AiContinue(String),
     /// AI 润色（携带选区文本）。
     AiPolish(String),
+    /// 打开设置窗口。
+    SettingsWindow,
 }
 
 impl gpui::EventEmitter<EditorEvent> for BlockPrototype {}
@@ -727,7 +729,7 @@ impl BlockPrototype {
     }
 
     fn toggle_settings(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_settings = !self.show_settings;
+        cx.emit(EditorEvent::SettingsWindow);
         cx.notify();
     }
 
@@ -862,6 +864,12 @@ impl BlockPrototype {
 
     pub fn workspace_dir_path(&self) -> Option<&Path> {
         self.workspace_dir.as_deref()
+    }
+
+    /// 应用设置（设置窗口调用；即时生效）。
+    pub fn apply_settings(&mut self, settings: UiSettings, cx: &mut Context<Self>) {
+        self.settings = settings;
+        cx.notify();
     }
 
     pub fn set_settings(&mut self, settings: UiSettings, cx: &mut Context<Self>) {
@@ -1487,19 +1495,7 @@ impl Render for BlockPrototype {
             // gpui Linux 默认字体（.SystemUIFont → IBM Plex Sans）在本机缺失，
             // 显式指定含 Bold 字面的中文字体（计划书"中文一等公民"）
             // 设置面板
-            .children(self.show_settings.then(|| {
-                settings_panel(
-                    &theme,
-                    &self.settings,
-                    &self.query_input,
-                    &self.replace_input,
-                    &self.ai_endpoint_input,
-                    &self.ai_model_input,
-                    &self.ai_key_input,
-                    cx,
-                )
-            }))
-            // 查找匹配逐帧重算（查询/文档变化自动生效）
+                        // 查找匹配逐帧重算（查询/文档变化自动生效）
             .children(self.search_open.then(|| {
                 self.recompute_matches(cx);
                 search_bar(
@@ -2513,21 +2509,25 @@ fn paint_table_row(row: &TableRowPaint, window: &mut Window, cx: &mut App, theme
     let bounds = row.row_bounds;
     let line_h = bounds.size.height;
     let columns = row.alignments.len().max(1);
-    let col_w = bounds.size.width / columns as f32;
+    let col_w = (bounds.size.width / columns as f32).max(px(60.));
 
-    // 表头底色
+    // 行底色：表头深色，数据行交替（斑马纹）
     if row.is_header {
         window.paint_quad(fill(bounds, rgb(theme.body_bg)));
+    } else {
+        window.paint_quad(fill(bounds, rgb(theme.surface)));
     }
 
-    // 单元格文本
+    // 单元格文本（加 padding，超出截断）
     let font = gpui::font("Noto Sans CJK SC");
     let mut font = font;
     if row.is_header {
         font.weight = gpui::FontWeight(700.);
     }
+    let cell_pad = px(10.);
     for (col, cell) in row.cells.iter().enumerate().take(columns) {
-        let x = bounds.left() + col_w * col as f32 + px(8.);
+        let x = bounds.left() + col_w * col as f32 + cell_pad;
+        let cell_w = col_w - cell_pad * 2.0;
         let run = TextRun {
             len: cell.len(),
             font: font.clone(),
@@ -2536,20 +2536,21 @@ fn paint_table_row(row: &TableRowPaint, window: &mut Window, cx: &mut App, theme
             underline: None,
             strikethrough: None,
         };
-        let shaped = window.text_system().shape_line(
-            SharedString::from(cell.clone()),
-            px(15.),
-            &[run],
-            Some(col_w - px(16.)),
-        );
-        // 对齐：v1 统一左对齐（列宽 = 均分；Center/Right 的偏移在 M2 精化）
-        let _ = row.alignments.get(col);
-        shaped
-            .paint(point(x, bounds.top() + px(4.)), line_h, window, cx)
-            .unwrap();
+        if cell_w > px(20.) {
+            let shaped = window.text_system().shape_line(
+                SharedString::from(cell.clone()),
+                px(15.),
+                &[run],
+                Some(cell_w),
+            );
+            shaped
+                .paint(point(x, bounds.top() + px(4.)), line_h, window, cx)
+                .unwrap();
+        }
     }
 
-    // 网格线：列分隔 + 行分隔
+    // 网格线：列分隔（粗 1px）+ 行分隔（底边 1.5px，表头行 2px）
+    let line_w = if row.is_header { px(2.) } else { px(1.) };
     for col in 1..columns {
         let x = bounds.left() + col_w * col as f32;
         window.paint_quad(fill(
@@ -2559,8 +2560,8 @@ fn paint_table_row(row: &TableRowPaint, window: &mut Window, cx: &mut App, theme
     }
     window.paint_quad(fill(
         Bounds::new(
-            point(bounds.left(), bounds.bottom() - px(1.)),
-            size(bounds.size.width, px(1.)),
+            point(bounds.left(), bounds.bottom() - line_w),
+            size(bounds.size.width, line_w),
         ),
         rgb(theme.overlay),
     ));
@@ -3428,261 +3429,6 @@ fn search_bar(
         .into_any_element()
 }
 
-
-
-/// 设置面板：字体/字号/主题 + AI 参数（TextInput），含保存按钮。
-#[allow(clippy::too_many_arguments)]
-fn settings_panel(
-    theme: &Theme,
-    settings: &UiSettings,
-    _query_input: &Entity<TextInput>,
-    _replace_input: &Entity<TextInput>,
-    ai_endpoint_input: &Entity<TextInput>,
-    ai_model_input: &Entity<TextInput>,
-    ai_key_input: &Entity<TextInput>,
-    cx: &mut Context<BlockPrototype>,
-) -> gpui::AnyElement {
-    let _ = cx;
-    // 初始化 AI 输入框为当前设置值（仅首次显示时同步）
-    let ep = settings.ai_endpoint.clone();
-    let model = settings.ai_model.clone();
-    ai_endpoint_input.update(cx, move |input, cx_inner| {
-        if input.content().is_empty() {
-            input.set_content(ep, cx_inner);
-        }
-    });
-    ai_model_input.update(cx, move |input, cx_inner| {
-        if input.content().is_empty() {
-            input.set_content(model, cx_inner);
-        }
-    });
-
-    fn setting_row(
-        theme: &Theme,
-        label: &str,
-        value_element: gpui::AnyElement,
-    ) -> gpui::AnyElement {
-        div()
-            .flex()
-            .flex_row()
-            .justify_between()
-            .items_center()
-            .py_1()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(theme.fg))
-                    .child(label.to_string()),
-            )
-            .child(value_element)
-            .into_any_element()
-    }
-
-    fn cycle_value(
-        theme: &Theme,
-        value: String,
-        on_click: impl Fn(
-            &mut BlockPrototype,
-            &MouseDownEvent,
-            &mut Window,
-            &mut Context<BlockPrototype>,
-        ) + 'static,
-        cx: &mut Context<BlockPrototype>,
-    ) -> gpui::AnyElement {
-        div()
-            .px_2()
-            .py_0p5()
-            .rounded_md()
-            .bg(rgb(theme.body_bg))
-            .text_sm()
-            .text_color(rgb(theme.blue))
-            .hover(|style| style.text_color(rgb(theme.fg)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    on_click(this, event, window, cx);
-                }),
-            )
-            .child(value)
-            .into_any_element()
-    }
-
-    fn text_input_row(
-        theme: &Theme,
-        label: &str,
-        input: &Entity<TextInput>,
-        cx: &mut Context<BlockPrototype>,
-    ) -> gpui::AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .py_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(theme.muted))
-                    .child(label.to_string()),
-            )
-            .child(input.clone())
-            .into_any_element()
-    }
-
-    let size_value = format!("{:.0} px", settings.base_font_size);
-
-    div()
-        .id("settings-scroll")
-        .w(px(380.))
-        .max_h(px(480.))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p_3()
-        .rounded_md()
-        .bg(rgb(theme.surface))
-        .border_1()
-        .border_color(rgb(theme.overlay))
-        .shadow_lg()
-        // 标题
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme.muted))
-                .child("外观"),
-        )
-        // 字体设置
-        .child(setting_row(
-            theme,
-            "正文字体",
-            cycle_value(
-                theme,
-                settings.body_font.clone(),
-                |this, event, window, cx| this.cycle_body_font(event, window, cx),
-                cx,
-            ),
-        ))
-        .child(setting_row(
-            theme,
-            "等宽字体",
-            cycle_value(
-                theme,
-                settings.mono_font.clone(),
-                |this, event, window, cx| this.cycle_mono_font(event, window, cx),
-                cx,
-            ),
-        ))
-        // 字号步进
-        .child(setting_row(
-            theme,
-            "字号",
-            div()
-                .flex()
-                .flex_row()
-                .gap_1()
-                .items_center()
-                .child(
-                    div()
-                        .px_2()
-                        .rounded_md()
-                        .bg(rgb(theme.body_bg))
-                        .text_color(rgb(theme.blue))
-                        .text_sm()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                this.font_size_down(event, window, cx);
-                            }),
-                        )
-                        .child("−"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(theme.fg))
-                        .child(size_value),
-                )
-                .child(
-                    div()
-                        .px_2()
-                        .rounded_md()
-                        .bg(rgb(theme.body_bg))
-                        .text_color(rgb(theme.blue))
-                        .text_sm()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                this.font_size_up(event, window, cx);
-                            }),
-                        )
-                        .child("＋"),
-                )
-                .into_any_element(),
-        ))
-        // 主题
-        .child(setting_row(
-            theme,
-            "主题",
-            cycle_value(
-                theme,
-                settings.theme_mode.label().to_string(),
-                |this, event, window, cx| this.cycle_theme(event, window, cx),
-                cx,
-            ),
-        ))
-        // 分隔线
-        .child(
-            div()
-                .h(px(1.))
-                .bg(rgb(theme.overlay))
-                .my_2(),
-        )
-        // AI 设置标题
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme.muted))
-                .child("AI 辅助写作（OpenAI 兼容端点）"),
-        )
-        // AI 参数 TextInput
-        .child(text_input_row(theme, "API 端点", ai_endpoint_input, cx))
-        .child(text_input_row(theme, "模型名", ai_model_input, cx))
-        .child(text_input_row(theme, "API 密钥", ai_key_input, cx))
-        // 保存 AI 设置按钮
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .py_1()
-                .child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(theme.blue))
-                        .text_color(rgb(theme.bg))
-                        .text_sm()
-                        .hover(|style| style.opacity(0.85))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                // 从 TextInput 读值并写入设置
-                                let endpoint = this.ai_endpoint_input.read(cx).content();
-                                let model = this.ai_model_input.read(cx).content();
-                                let key = this.ai_key_input.read(cx).content();
-                                this.settings.ai_endpoint = endpoint;
-                                this.settings.ai_model = model;
-                                this.settings.ai_api_key = key;
-                                cx.emit(EditorEvent::SettingsChanged);
-                                this.set_note(Some("AI 设置已保存".into()), cx);
-                                cx.notify();
-                            }),
-                        )
-                        .child("保存 AI 设置"),
-                ),
-        )
-        .into_any_element()
-}
 
 
 /// 工作区文件夹树：目录标题 + .md 文件列表（相对路径显示），点击打开。

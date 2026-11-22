@@ -23,6 +23,7 @@ use gpui::{
 use ime_sandbox::ImeSandbox;
 use std::path::{Path, PathBuf};
 use nmd_ai::{ai_continue as ai_continue_cmd, ai_polish as ai_polish_cmd};
+use nmd_ui::settings_window;
 use nmd_ui::block_prototype::{
     ExportDocx as BlockExportDocx, ExportHtml as BlockExportHtml,
     ExportPdf as BlockExportPdf,
@@ -206,6 +207,9 @@ fn main() {
                 EditorEvent::ExportDocx => export_docx(&root, cx),
                 EditorEvent::AiContinue(context) => ai_continue_handler(&root, cx, context.clone()),
                 EditorEvent::AiPolish(selected) => ai_polish_handler(&root, cx, selected.clone()),
+                EditorEvent::SettingsWindow => {
+                    settings_window::open_settings_window(&root.clone(), cx);
+                }
                 EditorEvent::SettingsChanged => {
                     // 设置即时生效；持久化到 settings.json
                     let settings = root.update(cx, |view, _| {
