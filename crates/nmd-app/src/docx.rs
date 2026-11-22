@@ -4,7 +4,7 @@
 //! 列表/表格/粗斜体/代码）；图片以 alt 文本占位（嵌入二进制图片
 //! 在 M3 后续版本补充）。中文标题层级映射 Word Heading 样式。
 
-use docx_rs::{Document, Paragraph, Run};
+use docx_rs::{Docx, Paragraph, Run};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 /// Markdown → DOCX 字节流。
@@ -15,10 +15,10 @@ pub fn markdown_to_docx(markdown: &str) -> Result<Vec<u8>, String> {
     Ok(cursor.into_inner())
 }
 
-fn build_document(markdown: &str) -> Result<Document, String> {
+fn build_document(markdown: &str) -> Result<Docx, String> {
     let options =
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
-    let mut doc = Document::new();
+    let mut doc = Docx::new();
     let mut style_stack: Vec<InlineStyle> = vec![InlineStyle::default()];
 
     for event in Parser::new_ext(markdown, options) {
