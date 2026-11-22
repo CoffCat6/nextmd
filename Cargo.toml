@@ -19,6 +19,7 @@ gpui = "0.2"
 
 nmd-core = { path = "crates/nmd-core" }
 nmd-engine = { path = "crates/nmd-engine" }
+nmd-ai = { path = "crates/nmd-ai" }
 nmd-ui = { path = "crates/nmd-ui" }
 
 [patch.crates-io]

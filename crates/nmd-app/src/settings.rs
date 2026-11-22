@@ -19,6 +19,12 @@ pub struct Settings {
     pub base_font_size: f32,
     /// 主题覆盖：system / light / dark。
     pub theme_override: String,
+    /// AI API 端点。
+    pub ai_endpoint: String,
+    /// AI 模型名。
+    pub ai_model: String,
+    /// AI API 密钥。
+    pub ai_api_key: String,
 }
 
 impl Default for Settings {
@@ -28,6 +34,9 @@ impl Default for Settings {
             mono_font: "Maple Mono NF CN".into(),
             base_font_size: 18.0,
             theme_override: "system".into(),
+            ai_endpoint: "https://api.openai.com/v1".into(),
+            ai_model: "gpt-4o-mini".into(),
+            ai_api_key: String::new(),
         }
     }
 }

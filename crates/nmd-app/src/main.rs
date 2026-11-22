@@ -22,6 +22,7 @@ use gpui::{
 };
 use ime_sandbox::ImeSandbox;
 use std::path::{Path, PathBuf};
+use nmd_ai::{ai_continue as ai_continue_cmd, ai_polish as ai_polish_cmd};
 use nmd_ui::block_prototype::{
     ExportDocx as BlockExportDocx, ExportHtml as BlockExportHtml,
     ExportPdf as BlockExportPdf,
@@ -35,6 +36,7 @@ use nmd_ui::block_prototype::{
     SelectDown as BlockSelectDown, SelectEnd as BlockSelectEnd, SelectHome as BlockSelectHome,
     SelectLeft as BlockSelectLeft, SelectRight as BlockSelectRight, SelectUp as BlockSelectUp,
     SelectWordLeft as BlockSelectWordLeft, SelectWordRight as BlockSelectWordRight,
+    AiContinue as BlockAiContinue, AiPolish as BlockAiPolish,
     ToggleBold as BlockToggleBold, ToggleItalic as BlockToggleItalic, Undo as BlockUndo,
     Up as BlockUp, WordLeft as BlockWordLeft, WordRight as BlockWordRight,
 };
@@ -90,6 +92,8 @@ fn main() {
             KeyBinding::new("ctrl-w", BlockCloseTab, Some("BlockEditor")),
             KeyBinding::new("ctrl-shift-d", BlockExportDocx, Some("BlockEditor")),
             KeyBinding::new("ctrl-shift-p", BlockExportPdf, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-a", BlockAiContinue, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-r", BlockAiPolish, Some("BlockEditor")),
             KeyBinding::new("ctrl-f", BlockSearchOpen, Some("BlockEditor")),
             KeyBinding::new("escape", BlockSearchClose, Some("BlockEditor")),
             KeyBinding::new("escape", BlockSearchClose, Some("TextInput")),
@@ -200,6 +204,8 @@ fn main() {
                 EditorEvent::ExportHtml => export_html(&root, cx),
                 EditorEvent::ExportPdf => export_pdf(&root, cx),
                 EditorEvent::ExportDocx => export_docx(&root, cx),
+                EditorEvent::AiContinue(context) => ai_continue_handler(&root, cx, context.clone()),
+                EditorEvent::AiPolish(selected) => ai_polish_handler(&root, cx, selected.clone()),
                 EditorEvent::SettingsChanged => {
                     // 设置即时生效；持久化到 settings.json
                     let settings = root.update(cx, |view, _| {
@@ -213,6 +219,9 @@ fn main() {
                                 nmd_ui::theme::ThemeMode::Dark => "dark".into(),
                                 nmd_ui::theme::ThemeMode::System => "system".into(),
                             },
+                            ai_endpoint: ui.ai_endpoint.clone(),
+                            ai_model: ui.ai_model.clone(),
+                            ai_api_key: ui.ai_api_key.clone(),
                         }
                     });
                     if let Err(err) = settings::save_settings(&settings) {
@@ -232,6 +241,9 @@ fn main() {
                         mono_font: settings.mono_font.clone(),
                         base_font_size: settings.base_font_size,
                         theme_mode: nmd_ui::theme::ThemeMode::from_name(&settings.theme_override),
+                        ai_endpoint: settings.ai_endpoint.clone(),
+                        ai_model: settings.ai_model.clone(),
+                        ai_api_key: settings.ai_api_key.clone(),
                     },
                     cx,
                 );
@@ -530,6 +542,66 @@ fn export_docx(root: &Entity<BlockPrototype>, cx: &mut App) {
             Err(err) => eprintln!("导出 DOCX 失败：{err}"),
         }
     }
+}
+
+/// AI 续写：后台线程调用 API，增量文本追加到光标处。
+fn ai_continue_handler(root: &Entity<BlockPrototype>, cx: &mut App, context: String) {
+    let (config, _) = root.update(cx, |view, _| {
+        (view.ai_config(), view.content())
+    });
+    let root = root.clone();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let mut full = String::new();
+                ai_continue_cmd(&config, &context, &mut |chunk| {
+                    full.push_str(chunk);
+                }).map(|_| full)
+            })
+            .await;
+        match result {
+            Ok(text) => {
+                root.update(cx, |view, cx| view.insert_ai_result(&text, cx)).ok();
+            }
+            Err(err) => {
+                eprintln!("AI 续写失败：{err}");
+                root.update(cx, |view, cx| {
+                    view.set_ai_busy(false, cx);
+                    view.set_note(Some(format!("AI 续写失败：{err}")), cx);
+                }).ok();
+            }
+        }
+    }).detach();
+}
+
+/// AI 润色：后台线程调用 API，替换选区文本。
+fn ai_polish_handler(root: &Entity<BlockPrototype>, cx: &mut App, selected: String) {
+    let config = root.update(cx, |view, _| view.ai_config());
+    let root = root.clone();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let mut full = String::new();
+                ai_polish_cmd(&config, &selected, &mut |chunk| {
+                    full.push_str(chunk);
+                }).map(|_| full)
+            })
+            .await;
+        match result {
+            Ok(text) => {
+                root.update(cx, |view, cx| view.replace_selection_with_ai(&text, cx)).ok();
+            }
+            Err(err) => {
+                eprintln!("AI 润色失败：{err}");
+                root.update(cx, |view, cx| {
+                    view.set_ai_busy(false, cx);
+                    view.set_note(Some(format!("AI 润色失败：{err}")), cx);
+                }).ok();
+            }
+        }
+    }).detach();
 }
 
 /// 新建：替换为空文档并清除恢复快照。

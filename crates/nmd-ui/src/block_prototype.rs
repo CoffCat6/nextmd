@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use crate::text_input::TextInput;
 use crate::theme::{Theme, UiSettings, theme_for_mode};
+use nmd_ai::AiConfig;
 use nmd_engine::{History, Selection, commands, cursor};
 
 actions!(
@@ -40,6 +41,11 @@ actions!(
         TogglePreview, SearchOpen, SearchNext, SearchPrev, SearchClose, ReplaceCurrent,
         ReplaceAll, ExportPdf, ExportDocx, OpenFolder, CloseTab,
     ]
+);
+
+actions!(
+    block_editor,
+    [AiContinue, AiPolish]
 );
 
 /// 编辑器向 app 层上报的事件（文件持久化在 app 层执行，计划书 4.1）。
@@ -64,6 +70,10 @@ pub enum EditorEvent {
     SettingsChanged,
     /// 导出 DOCX（docx-rs 嵌入）。
     ExportDocx,
+    /// AI 续写（携带光标前上下文文本）。
+    AiContinue(String),
+    /// AI 润色（携带选区文本）。
+    AiPolish(String),
 }
 
 impl gpui::EventEmitter<EditorEvent> for BlockPrototype {}
@@ -219,6 +229,8 @@ pub struct BlockPrototype {
     settings: UiSettings,
     /// 工作区/标签相关的 UI 状态（面板开关等）。
     pub workspace: WorkspaceUi,
+    /// AI 续写/润色进行中（阻止重复请求）。
+    ai_busy: bool,
     /// 双栏预览模式：左编辑态全源码，右渲染态全文。
     preview_mode: bool,
     /// 查找替换栏展开中。
@@ -285,6 +297,7 @@ impl BlockPrototype {
             tabs: Vec::new(),
             active_tab: 0,
             workspace: WorkspaceUi::default(),
+            ai_busy: false,
             settings: UiSettings::default(),
             preview_mode: false,
             preview_entries: Vec::new(),
@@ -583,6 +596,71 @@ impl BlockPrototype {
         self.schedule_autosave(cx);
         self.sync_col();
         cx.notify();
+    }
+
+    // ---- AI 辅助写作 ----
+
+    fn ai_continue_action(&mut self, _: &AiContinue, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_busy {
+            return;
+        }
+        self.ai_busy = true;
+        let context = self.doc.text_slice(0..self.sel.head.min(self.doc.len_bytes()));
+        cx.emit(EditorEvent::AiContinue(context));
+        cx.notify();
+    }
+
+    fn ai_polish_action(&mut self, _: &AiPolish, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_busy {
+            return;
+        }
+        let range = self.sel.range();
+        if range.is_empty() {
+            return;
+        }
+        self.ai_busy = true;
+        let selected = self.doc.text_slice(range.clone());
+        cx.emit(EditorEvent::AiPolish(selected));
+        cx.notify();
+    }
+
+    /// AI 结果写回文档（app 层调用）。
+    pub fn insert_ai_result(&mut self, text: &str, cx: &mut Context<Self>) {
+        let now = self.now();
+        commands::insert_text(&mut self.doc, &mut self.sel, &mut self.history, text, now);
+        self.ai_busy = false;
+        self.mark_dirty();
+        self.schedule_autosave(cx);
+        self.sync_col();
+        cx.notify();
+    }
+
+    pub fn replace_selection_with_ai(&mut self, text: &str, cx: &mut Context<Self>) {
+        let range = self.sel.range();
+        if range.is_empty() {
+            self.insert_ai_result(text, cx);
+            return;
+        }
+        let now = self.now();
+        commands::replace_range(&mut self.doc, &mut self.sel, &mut self.history, range, text, now);
+        self.ai_busy = false;
+        self.mark_dirty();
+        self.schedule_autosave(cx);
+        self.sync_col();
+        cx.notify();
+    }
+
+    pub fn set_ai_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        self.ai_busy = busy;
+        cx.notify();
+    }
+
+    pub fn ai_config(&self) -> AiConfig {
+        AiConfig {
+            endpoint: self.settings.ai_endpoint.clone(),
+            api_key: self.settings.ai_api_key.clone(),
+            model: self.settings.ai_model.clone(),
+        }
     }
 
     // ---- 文件（动作上报，持久化在 app 层） ----
@@ -1505,6 +1583,54 @@ impl Render for BlockPrototype {
                                     .py_0p5()
                                     .rounded_md()
                                     .bg(rgb(theme.body_bg))
+                                    .text_color(if self.ai_busy {
+                                        rgb(theme.blue)
+                                    } else {
+                                        rgb(theme.muted)
+                                    })
+                                    .text_sm()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                            this.ai_busy = true;
+                                            let context = this.doc.text_slice(0..this.sel.head.min(this.doc.len_bytes()));
+                                            cx.emit(EditorEvent::AiContinue(context));
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child({
+                                        let label = if self.ai_busy { "AI 思考中…" } else { "AI 续写" };
+                                        label
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(theme.body_bg))
+                                    .text_color(rgb(theme.muted))
+                                    .text_sm()
+                                    .hover(|style| style.text_color(rgb(theme.fg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                            let range = this.sel.range();
+                                            if range.is_empty() { return; }
+                                            this.ai_busy = true;
+                                            let selected = this.doc.text_slice(range);
+                                            cx.emit(EditorEvent::AiPolish(selected));
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("AI 润色"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(theme.body_bg))
                                     .text_color(rgb(theme.muted))
                                     .text_sm()
                                     .hover(|style| style.text_color(rgb(theme.fg)))
@@ -1647,6 +1773,8 @@ impl Render for BlockPrototype {
                     .on_action(cx.listener(Self::replace_all_action))
                     .on_action(cx.listener(Self::toggle_bold))
                     .on_action(cx.listener(Self::toggle_italic))
+                    .on_action(cx.listener(Self::ai_continue_action))
+                    .on_action(cx.listener(Self::ai_polish_action))
                     .on_key_down(cx.listener(Self::on_key_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))

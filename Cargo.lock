@@ -3992,6 +3992,7 @@ version = "0.1.0"
 dependencies = [
  "docx-rs",
  "gpui",
+ "nmd-ai",
  "nmd-core",
  "nmd-ui",
  "pulldown-cmark",
@@ -4030,6 +4031,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "image",
+ "nmd-ai",
  "nmd-core",
  "nmd-engine",
  "smallvec",

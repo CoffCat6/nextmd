@@ -13,3 +13,4 @@ unicode-segmentation = "1"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 nmd-core.workspace = true
 nmd-engine.workspace = true
+nmd-ai.workspace = true

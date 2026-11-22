@@ -151,6 +151,9 @@ pub struct UiSettings {
     pub mono_font: String,
     pub base_font_size: f32,
     pub theme_mode: ThemeMode,
+    pub ai_endpoint: String,
+    pub ai_model: String,
+    pub ai_api_key: String,
 }
 
 impl Default for UiSettings {
@@ -160,6 +163,9 @@ impl Default for UiSettings {
             mono_font: "Maple Mono NF CN".into(),
             base_font_size: 18.0,
             theme_mode: ThemeMode::System,
+            ai_endpoint: "https://api.openai.com/v1".into(),
+            ai_model: "gpt-4o-mini".into(),
+            ai_api_key: String::new(),
         }
     }
 }
