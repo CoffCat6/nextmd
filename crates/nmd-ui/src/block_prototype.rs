@@ -2524,7 +2524,7 @@ fn paint_table_row(row: &TableRowPaint, window: &mut Window, cx: &mut App, theme
     if row.is_header {
         font.weight = gpui::FontWeight(700.);
     }
-    let cell_pad = px(10.);
+    let cell_pad = px(6.);
     for (col, cell) in row.cells.iter().enumerate().take(columns) {
         let x = bounds.left() + col_w * col as f32 + cell_pad;
         let cell_w = col_w - cell_pad * 2.0;
@@ -2536,15 +2536,15 @@ fn paint_table_row(row: &TableRowPaint, window: &mut Window, cx: &mut App, theme
             underline: None,
             strikethrough: None,
         };
-        if cell_w > px(20.) {
+        if cell_w > px(10.) {
             let shaped = window.text_system().shape_line(
                 SharedString::from(cell.clone()),
-                px(15.),
+                px(14.),
                 &[run],
                 Some(cell_w),
             );
             shaped
-                .paint(point(x, bounds.top() + px(4.)), line_h, window, cx)
+                .paint(point(x, bounds.top() + px(5.)), line_h, window, cx)
                 .unwrap();
         }
     }
@@ -2589,7 +2589,7 @@ fn block_indent(kind: Option<&BlockKind>, is_source: bool) -> f32 {
         Some(BlockKind::Quote) => 20.,
         Some(BlockKind::CodeBlock { .. }) => 12.,
         // 渲染态任务行文字要给勾选框让位
-        Some(BlockKind::ListItem(nmd_core::ListMarker::Task { .. })) if !is_source => 26.,
+        Some(BlockKind::ListItem(nmd_core::ListMarker::Task { .. })) if !is_source => 36.,
         Some(BlockKind::ListItem(_)) => 16.,
         _ => 0.,
     }
