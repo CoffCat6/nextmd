@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use crate::text_input::TextInput;
-use crate::theme::{Theme, theme_for};
+use crate::theme::{Theme, UiSettings, theme_for_mode};
 use nmd_engine::{History, Selection, commands, cursor};
 
 actions!(
@@ -58,6 +58,8 @@ pub enum EditorEvent {
     ExportHtml,
     /// 导出 PDF（typst 编译，app 层后台执行）。
     ExportPdf,
+    /// 设置变更（app 层持久化到 settings.json）。
+    SettingsChanged,
 }
 
 impl gpui::EventEmitter<EditorEvent> for BlockPrototype {}
@@ -87,10 +89,11 @@ fn code_line_runs(
     highlighter: &mut syntect::easy::HighlightLines,
     line: &str,
     theme: &Theme,
+    mono_font: &str,
 ) -> Vec<TextRun> {
     let mut runs = Vec::new();
     if let Ok(style_spans) = highlighter.highlight_line(line, syntax_set()) {
-        let mono = gpui::font(MONO_FONT);
+        let mono = gpui::font(mono_font.to_string());
         for (style, text) in style_spans {
             let fg = style.foreground;
             let mut font = mono.clone();
@@ -120,7 +123,7 @@ fn code_line_runs(
     if runs.is_empty() && !line.is_empty() {
         runs.push(TextRun {
             len: line.len(),
-            font: gpui::font(MONO_FONT),
+            font: gpui::font(mono_font.to_string()),
             color: rgb(theme.green).into(),
             background_color: None,
             underline: None,
@@ -147,8 +150,6 @@ fn syntect_theme_name(dark: bool) -> &'static str {
 }
 
 const LINE_GAP: f32 = 10.;
-/// 等宽字体（代码块与行内代码；中英混排，M2 设置面板可配）
-const MONO_FONT: &str = "Maple Mono NF CN";
 
 pub fn ime_backend() -> &'static str {
     if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
@@ -186,6 +187,10 @@ pub struct BlockPrototype {
     show_recents: bool,
     /// 大纲面板展开中。
     show_outline: bool,
+    /// 设置面板展开中。
+    show_settings: bool,
+    /// UI 设置（app 层注入/持久化）。
+    settings: UiSettings,
     /// 双栏预览模式：左编辑态全源码，右渲染态全文。
     preview_mode: bool,
     /// 查找替换栏展开中。
@@ -246,6 +251,8 @@ impl BlockPrototype {
             recents: Vec::new(),
             show_recents: false,
             show_outline: true,
+            show_settings: false,
+            settings: UiSettings::default(),
             preview_mode: false,
             preview_entries: Vec::new(),
             search_open: false,
@@ -583,6 +590,65 @@ impl BlockPrototype {
     fn toggle_outline(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.show_outline = !self.show_outline;
         cx.notify();
+    }
+
+    fn toggle_settings(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings = !self.show_settings;
+        cx.notify();
+    }
+
+    fn cycle_body_font(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let candidates = &crate::theme::BODY_FONT_CANDIDATES;
+        let pos = candidates
+            .iter()
+            .position(|f| *f == self.settings.body_font)
+            .map_or(0, |p| (p + 1) % candidates.len());
+        self.settings.body_font = candidates[pos].into();
+        cx.emit(EditorEvent::SettingsChanged);
+        cx.notify();
+    }
+
+    fn cycle_mono_font(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let candidates = &crate::theme::MONO_FONT_CANDIDATES;
+        let pos = candidates
+            .iter()
+            .position(|f| *f == self.settings.mono_font)
+            .map_or(0, |p| (p + 1) % candidates.len());
+        self.settings.mono_font = candidates[pos].into();
+        cx.emit(EditorEvent::SettingsChanged);
+        cx.notify();
+    }
+
+    fn step_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = (self.settings.base_font_size + delta)
+            .clamp(crate::theme::FONT_SIZE_MIN_UI, crate::theme::FONT_SIZE_MAX_UI);
+        self.settings.base_font_size = next;
+        cx.emit(EditorEvent::SettingsChanged);
+        cx.notify();
+    }
+
+    fn font_size_up(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_font_size(1.0, cx);
+    }
+
+    fn font_size_down(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_font_size(-1.0, cx);
+    }
+
+    fn cycle_theme(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.settings.theme_mode = self.settings.theme_mode.next();
+        cx.emit(EditorEvent::SettingsChanged);
+        cx.notify();
+    }
+
+    /// pub 接口：app 层启动时注入设置。
+    pub fn set_settings(&mut self, settings: UiSettings, cx: &mut Context<Self>) {
+        self.settings = settings;
+        cx.notify();
+    }
+
+    pub fn settings(&self) -> &UiSettings {
+        &self.settings
     }
 
     fn toggle_preview_action(&mut self, _: &TogglePreview, _: &mut Window, cx: &mut Context<Self>) {
@@ -1143,7 +1209,7 @@ impl EntityInputHandler for BlockPrototype {
 
 impl Render for BlockPrototype {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = theme_for(window.appearance());
+        let theme = theme_for_mode(self.settings.theme_mode, window.appearance());
         let line = self.doc.line_of(self.sel.head.min(self.doc.len_bytes()));
         let selection_len = self.sel.range().count();
         let file_label = format!(
@@ -1198,6 +1264,10 @@ impl Render for BlockPrototype {
             .text_color(rgb(theme.fg))
             // gpui Linux 默认字体（.SystemUIFont → IBM Plex Sans）在本机缺失，
             // 显式指定含 Bold 字面的中文字体（计划书"中文一等公民"）
+            // 设置面板
+            .children(self.show_settings.then(|| {
+                settings_panel(&theme, &self.settings, cx)
+            }))
             // 查找匹配逐帧重算（查询/文档变化自动生效）
             .children(self.search_open.then(|| {
                 self.recompute_matches(cx);
@@ -1291,6 +1361,25 @@ impl Render for BlockPrototype {
                                         cx.listener(Self::toggle_outline),
                                     )
                                     .child("大纲"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(theme.body_bg))
+                                    .text_color(if self.show_settings {
+                                        rgb(theme.blue)
+                                    } else {
+                                        rgb(theme.muted)
+                                    })
+                                    .text_sm()
+                                    .hover(|style| style.text_color(rgb(theme.fg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::toggle_settings),
+                                    )
+                                    .child("设置"),
                             )
                             .child(
                                 div()
@@ -1408,7 +1497,7 @@ impl Render for BlockPrototype {
                     .p_4()
                     .rounded_md()
                     .bg(rgb(theme.surface))
-                    .text_size(px(18.))
+                    .text_size(px(self.settings.base_font_size))
                     .child(BlocksElement {
                         view: cx.entity(),
                     }),
@@ -1547,7 +1636,11 @@ impl Element for BlocksElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let theme = theme_for(window.appearance());
+        let (theme, settings) = {
+            let view = self.view.read(cx);
+            let theme = theme_for_mode(view.settings.theme_mode, window.appearance());
+            (theme, view.settings.clone())
+        };
         // 读取视图状态（Document 克隆廉价：rope 为 Arc）
         let (doc, sel, marked_range, mut rendered, rendered_dirty, doc_dir, mut image_cache, preview_mode, matches, match_index) = {
             let view = self.view.read(cx);
@@ -1649,7 +1742,7 @@ impl Element for BlocksElement {
                     }
                     code_highlighter
                         .as_mut()
-                        .map(|hl| code_line_runs(hl, &text, &theme))
+                        .map(|hl| code_line_runs(hl, &text, &theme, &settings.mono_font))
                         .unwrap_or_default()
                 } else {
                     code_highlighter = None;
@@ -1665,9 +1758,14 @@ impl Element for BlocksElement {
                             )
                         })
                         .unwrap_or_default();
-                    let (font, color, _indent) =
-                        line_visual(&theme, kind.as_ref(), is_active, base_font.clone());
-                    let runs = runs_from_spans(&theme, &text, &spans, font, color, 0);
+                    let (font, color, _indent) = line_visual(
+                        &theme,
+                        kind.as_ref(),
+                        is_active,
+                        base_font.clone(),
+                        &settings.mono_font,
+                    );
+                    let runs = runs_from_spans(&theme, &text, &spans, font, color, 0, &settings.mono_font);
                     let mut runs = runs;
                     if let Some(marked) = &marked_range {
                         apply_mark_underline(&theme, &mut runs, &text, marked, line_start);
@@ -1822,8 +1920,13 @@ impl Element for BlocksElement {
                             .get(index)
                             .map(|r| spans_for_line(&r.spans, line_off, line_off + content.len()))
                             .unwrap_or_default();
-                        let (font, color, indent) =
-                            line_visual(&theme, kind.as_ref(), false, base_font.clone());
+                        let (font, color, indent) = line_visual(
+                            &theme,
+                            kind.as_ref(),
+                            false,
+                            base_font.clone(),
+                            &settings.mono_font,
+                        );
                         let origin = point(bounds.origin.x + px(indent), y);
                         let width = bounds.size.width - px(indent);
                         let prefix = item_prefix(&kind, line == first_line);
@@ -1835,6 +1938,7 @@ impl Element for BlocksElement {
                             font,
                             color,
                             prefix.len(),
+                            &settings.mono_font,
                         );
                         shaped = Some(
                             window.text_system().shape_line(
@@ -2082,8 +2186,12 @@ impl Element for BlocksElement {
             window.paint_quad(quad);
         }
         // 表格网格 + 单元格文本
+        let theme = {
+            let view = self.view.read(cx);
+            theme_of_window(window, &view.settings)
+        };
         for row in &prepaint.table_rows {
-            paint_table_row(row, window, cx, &theme_of_window(window));
+            paint_table_row(row, window, cx, &theme);
         }
         for (image, bounds) in &prepaint.images {
             let _ = window.paint_image(*bounds, Corners::default(), image.clone(), 0, false);
@@ -2096,9 +2204,9 @@ impl Element for BlocksElement {
     }
 }
 
-/// paint 阶段取主题（与 prepaint 同源：窗口外观）。
-fn theme_of_window(window: &Window) -> Theme {
-    theme_for(window.appearance())
+/// paint 阶段取主题（与 prepaint 同源：设置覆盖 + 窗口外观）。
+fn theme_of_window(window: &Window, settings: &UiSettings) -> Theme {
+    theme_for_mode(settings.theme_mode, window.appearance())
 }
 
 /// 表格单行绘制：底色、网格线、单元格文本（v1 单行截断，不换行）。
@@ -2194,6 +2302,7 @@ fn line_visual(
     kind: Option<&BlockKind>,
     is_active: bool,
     base_font: gpui::Font,
+    mono_font: &str,
 ) -> (gpui::Font, gpui::Hsla, f32) {
     let color = if is_active {
         rgb(theme.fg).into()
@@ -2213,7 +2322,7 @@ fn line_visual(
         }
         Some(BlockKind::CodeBlock { .. }) => {
             let mut font = base_font;
-            font.family = MONO_FONT.into();
+            font.family = mono_font.to_string().into();
             (font, rgb(theme.green).into(), 12.)
         }
         Some(BlockKind::ListItem(_)) => (base_font, color, 16.),
@@ -2245,6 +2354,7 @@ fn runs_from_spans(
     base_font: gpui::Font,
     color: gpui::Hsla,
     spans_offset: usize,
+    mono_font: &str,
 ) -> Vec<TextRun> {
     let len = text.len();
     if len == 0 {
@@ -2286,7 +2396,7 @@ fn runs_from_spans(
             font.style = gpui::FontStyle::Italic;
         }
         if style.code {
-            font.family = MONO_FONT.into();
+            font.family = mono_font.to_string().into();
         }
         let run_color = if style.link {
             rgb(theme.blue).into()
@@ -2661,7 +2771,11 @@ impl Element for PreviewPane {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let theme = theme_for(window.appearance());
+        let (settings, theme) = {
+            let view = self.view.read(cx);
+            let theme = theme_for_mode(view.settings.theme_mode, window.appearance());
+            (view.settings.clone(), theme)
+        };
         let (doc, mut rendered, rendered_dirty, doc_dir, mut image_cache) = {
             let view = self.view.read(cx);
             (
@@ -2748,7 +2862,7 @@ impl Element for PreviewPane {
                     let text = doc.text_slice(line_start..line_end);
                     let runs = code_highlighter
                         .as_mut()
-                        .map(|hl| code_line_runs(hl, &text, &theme))
+                        .map(|hl| code_line_runs(hl, &text, &theme, &settings.mono_font))
                         .unwrap_or_default();
                     shaped = Some(
                         window.text_system().shape_line(
@@ -2847,8 +2961,13 @@ impl Element for PreviewPane {
                             .get(index)
                             .map(|r| spans_for_line(&r.spans, line_off, line_off + content.len()))
                             .unwrap_or_default();
-                        let (font, color, _indent) =
-                            line_visual(&theme, Some(&kind), false, base_font.clone());
+                        let (font, color, _indent) = line_visual(
+                            &theme,
+                            Some(&kind),
+                            false,
+                            base_font.clone(),
+                            &settings.mono_font,
+                        );
                         let prefix = item_prefix(&Some(kind.clone()), line_in_block == 0);
                         let full_text = format!("{prefix}{content}");
                         let runs = runs_from_spans(
@@ -2858,6 +2977,7 @@ impl Element for PreviewPane {
                             font,
                             color,
                             prefix.len(),
+                            &settings.mono_font,
                         );
                         shaped = Some(
                             window.text_system().shape_line(
@@ -2880,11 +3000,6 @@ impl Element for PreviewPane {
                 kind: Some(kind),
             });
             y += line_h + px(LINE_GAP);
-        }
-
-        // 表格网格
-        for row in &table_rows {
-            paint_table_row(row, window, cx, &theme);
         }
 
         // 缓存写回
@@ -2919,7 +3034,10 @@ impl Element for PreviewPane {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let theme = theme_for(window.appearance());
+        let theme = {
+            let view = self.view.read(cx);
+            theme_of_window(window, &view.settings)
+        };
         for quad in prepaint.underlays.drain(..) {
             window.paint_quad(quad);
         }
@@ -3008,5 +3126,151 @@ fn search_bar(
         .child(small_button(theme, "×", |this, _, window, cx| {
             this.search_close_action(&SearchClose, window, cx)
         }, cx))
+        .into_any_element()
+}
+
+
+/// 设置面板：字体/字号/主题，循环按钮即时生效（变更经 SettingsChanged 持久化）。
+fn settings_panel(
+    theme: &Theme,
+    settings: &UiSettings,
+    cx: &mut Context<BlockPrototype>,
+) -> gpui::AnyElement {
+    fn setting_row(
+        theme: &Theme,
+        label: &str,
+        value: String,
+        on_click: impl Fn(
+            &mut BlockPrototype,
+            &MouseDownEvent,
+            &mut Window,
+            &mut Context<BlockPrototype>,
+        ) + 'static,
+        cx: &mut Context<BlockPrototype>,
+    ) -> gpui::AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .justify_between()
+            .items_center()
+            .py_1()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(theme.fg))
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(rgb(theme.body_bg))
+                    .text_sm()
+                    .text_color(rgb(theme.blue))
+                    .hover(|style| style.text_color(rgb(theme.fg)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            on_click(this, event, window, cx);
+                        }),
+                    )
+                    .child(value),
+            )
+            .into_any_element()
+    }
+
+    let size_value = format!("{:.0} px", settings.base_font_size);
+    div()
+        .w(px(280.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .bg(rgb(theme.surface))
+        .border_1()
+        .border_color(rgb(theme.overlay))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme.muted))
+                .child("设置（点击值切换）"),
+        )
+        .child(setting_row(
+            theme,
+            "正文字体",
+            settings.body_font.clone(),
+            |this, event, window, cx| this.cycle_body_font(event, window, cx),
+            cx,
+        ))
+        .child(setting_row(
+            theme,
+            "等宽字体",
+            settings.mono_font.clone(),
+            |this, event, window, cx| this.cycle_mono_font(event, window, cx),
+            cx,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .py_1()
+                .child(
+                    div().text_sm().text_color(rgb(theme.fg)).child("字号"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .px_2()
+                                .rounded_md()
+                                .bg(rgb(theme.body_bg))
+                                .text_color(rgb(theme.blue))
+                                .text_sm()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        this.font_size_down(event, window, cx);
+                                    }),
+                                )
+                                .child("−"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(theme.fg))
+                                .child(size_value),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .rounded_md()
+                                .bg(rgb(theme.body_bg))
+                                .text_color(rgb(theme.blue))
+                                .text_sm()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        this.font_size_up(event, window, cx);
+                                    }),
+                                )
+                                .child("＋"),
+                        ),
+                ),
+        )
+        .child(setting_row(
+            theme,
+            "主题",
+            settings.theme_mode.label().to_string(),
+            |this, event, window, cx| this.cycle_theme(event, window, cx),
+            cx,
+        ))
         .into_any_element()
 }

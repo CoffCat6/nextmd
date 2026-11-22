@@ -71,11 +71,96 @@ const LATTE: Theme = Theme {
     checkbox_unchecked: 0x9ca0b040,
 };
 
+/// 主题模式（设置面板可覆盖）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ThemeMode::System => "跟随系统",
+            ThemeMode::Light => "亮色",
+            ThemeMode::Dark => "暗色",
+        }
+    }
+
+    /// 从设置存储的字符串解析（system/light/dark）。
+    pub fn from_name(name: &str) -> ThemeMode {
+        match name {
+            "light" => ThemeMode::Light,
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::System,
+        }
+    }
+
+    pub fn next(self) -> ThemeMode {
+        match self {
+            ThemeMode::System => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::System,
+        }
+    }
+}
+
+/// 按主题模式与窗口外观选择主题。
+pub fn theme_for_mode(mode: ThemeMode, appearance: WindowAppearance) -> Theme {
+    match mode {
+        ThemeMode::System => theme_for(appearance),
+        ThemeMode::Light => LATTE,
+        ThemeMode::Dark => MOCHA,
+    }
+}
+
 /// 按窗口外观选择主题。
 pub fn theme_for(appearance: WindowAppearance) -> Theme {
     match appearance {
         WindowAppearance::Dark | WindowAppearance::VibrantDark => MOCHA,
         _ => LATTE,
+    }
+}
+
+/// 正文字体候选（与 app 层 settings.rs 候选一致）。
+pub const BODY_FONT_CANDIDATES: [&str; 4] = [
+    "Noto Sans CJK SC",
+    "LXGW WenKai Screen",
+    "WenQuanYi Zen Hei",
+    "Maple Mono NF CN",
+];
+
+/// 等宽字体候选。
+pub const MONO_FONT_CANDIDATES: [&str; 3] = [
+    "Maple Mono NF CN",
+    "Noto Sans Mono CJK SC",
+    "DejaVu Sans Mono",
+];
+
+/// 设置面板的字号范围（与 app 层 settings.rs 一致）。
+pub const FONT_SIZE_MIN_UI: f32 = 12.0;
+pub const FONT_SIZE_MAX_UI: f32 = 28.0;
+
+/// UI 侧设置快照（app 层注入/持久化）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiSettings {
+    pub body_font: String,
+    pub mono_font: String,
+    pub base_font_size: f32,
+    pub theme_mode: ThemeMode,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            body_font: "Noto Sans CJK SC".into(),
+            mono_font: "Maple Mono NF CN".into(),
+            base_font_size: 18.0,
+            theme_mode: ThemeMode::System,
+        }
     }
 }
 

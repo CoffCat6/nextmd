@@ -10,7 +10,10 @@
 mod export;
 mod ime_sandbox;
 mod pdf;
+mod settings;
 mod storage;
+
+use settings as app_settings;
 
 use gpui::{
     App, Application, Bounds, Entity, Focusable, KeyBinding, PathPromptOptions, TitlebarOptions,
@@ -179,11 +182,42 @@ fn main() {
                 EditorEvent::OpenPath(path) => load_document_path(&root.clone(), cx, path.clone()),
                 EditorEvent::ExportHtml => export_html(&root, cx),
                 EditorEvent::ExportPdf => export_pdf(&root, cx),
+                EditorEvent::SettingsChanged => {
+                    // 设置即时生效；持久化到 settings.json
+                    let settings = root.update(cx, |view, _| {
+                        let ui = view.settings();
+                        app_settings::Settings {
+                            body_font: ui.body_font.clone(),
+                            mono_font: ui.mono_font.clone(),
+                            base_font_size: ui.base_font_size,
+                            theme_override: match ui.theme_mode {
+                                nmd_ui::theme::ThemeMode::Light => "light".into(),
+                                nmd_ui::theme::ThemeMode::Dark => "dark".into(),
+                                nmd_ui::theme::ThemeMode::System => "system".into(),
+                            },
+                        }
+                    });
+                    if let Err(err) = settings::save_settings(&settings) {
+                        eprintln!("保存设置失败：{err}");
+                    }
+                }
             })
             .detach();
 
-            // 注入最近文件列表
+            // 注入最近文件列表与设置
             refresh_recents(&root, cx);
+            let settings = settings::load_settings();
+            root.update(cx, |view, cx| {
+                view.set_settings(
+                    nmd_ui::theme::UiSettings {
+                        body_font: settings.body_font.clone(),
+                        mono_font: settings.mono_font.clone(),
+                        base_font_size: settings.base_font_size,
+                        theme_mode: nmd_ui::theme::ThemeMode::from_name(&settings.theme_override),
+                    },
+                    cx,
+                );
+            });
         }
 
         cx.activate(true);

@@ -3954,6 +3954,8 @@ dependencies = [
  "nmd-core",
  "nmd-ui",
  "pulldown-cmark",
+ "serde",
+ "serde_json",
  "ttf-parser 0.25.1",
  "typst",
  "typst-layout",
