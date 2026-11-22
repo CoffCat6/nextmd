@@ -38,7 +38,7 @@ actions!(
         SelectHome, SelectEnd, SelectWordLeft, SelectWordRight, SelectAll,
         Copy, Cut, Paste, Undo, Redo, Save, Open, New, ToggleBold, ToggleItalic, ExportHtml,
         TogglePreview, SearchOpen, SearchNext, SearchPrev, SearchClose, ReplaceCurrent,
-        ReplaceAll,
+        ReplaceAll, ExportPdf,
     ]
 );
 
@@ -56,6 +56,8 @@ pub enum EditorEvent {
     OpenPath(std::path::PathBuf),
     /// 导出 HTML（app 层决定路径并写盘）。
     ExportHtml,
+    /// 导出 PDF（typst 编译，app 层后台执行）。
+    ExportPdf,
 }
 
 impl gpui::EventEmitter<EditorEvent> for BlockPrototype {}
@@ -559,6 +561,14 @@ impl BlockPrototype {
 
     fn export_html_action(&mut self, _: &ExportHtml, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(EditorEvent::ExportHtml);
+    }
+
+    fn export_pdf_action(&mut self, _: &ExportPdf, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(EditorEvent::ExportPdf);
+    }
+
+    fn export_pdf_button(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(EditorEvent::ExportPdf);
     }
 
     fn export_html_button(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1263,6 +1273,21 @@ impl Render for BlockPrototype {
                                     .hover(|style| style.text_color(rgb(theme.fg)))
                                     .on_mouse_down(
                                         MouseButton::Left,
+                                        cx.listener(Self::export_pdf_button),
+                                    )
+                                    .child("导出 PDF"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(theme.body_bg))
+                                    .text_color(rgb(theme.muted))
+                                    .text_sm()
+                                    .hover(|style| style.text_color(rgb(theme.fg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
                                         cx.listener(Self::toggle_outline),
                                     )
                                     .child("大纲"),
@@ -1365,6 +1390,7 @@ impl Render for BlockPrototype {
                     .on_action(cx.listener(Self::open))
                     .on_action(cx.listener(Self::new_doc))
                     .on_action(cx.listener(Self::export_html_action))
+                    .on_action(cx.listener(Self::export_pdf_action))
                     .on_action(cx.listener(Self::toggle_preview_action))
                     .on_action(cx.listener(Self::search_open_action))
                     .on_action(cx.listener(Self::search_next))

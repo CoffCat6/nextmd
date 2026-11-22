@@ -12,6 +12,10 @@ path = "src/main.rs"
 [dependencies]
 gpui.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false, features = ["simd", "html"] }
+typst = "0.15"
+typst-layout = "0.15"
+typst-pdf = "0.15"
+ttf-parser = "0.25"
 nmd-core.workspace = true
 nmd-ui.workspace = true
 unicode-segmentation = "1"

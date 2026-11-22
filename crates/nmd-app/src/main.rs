@@ -9,6 +9,7 @@
 
 mod export;
 mod ime_sandbox;
+mod pdf;
 mod storage;
 
 use gpui::{
@@ -16,9 +17,10 @@ use gpui::{
     WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use ime_sandbox::ImeSandbox;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use nmd_ui::block_prototype::{
-    ExportHtml as BlockExportHtml, SearchClose as BlockSearchClose,
+    ExportHtml as BlockExportHtml, ExportPdf as BlockExportPdf,
+    SearchClose as BlockSearchClose,
     SearchNext as BlockSearchNext, SearchOpen as BlockSearchOpen,
     SearchPrev as BlockSearchPrev,
     Backspace as BlockBackspace, BlockPrototype, Copy as BlockCopy, Cut as BlockCut,
@@ -79,6 +81,7 @@ fn main() {
             KeyBinding::new("ctrl-b", BlockToggleBold, Some("BlockEditor")),
             KeyBinding::new("ctrl-i", BlockToggleItalic, Some("BlockEditor")),
             KeyBinding::new("ctrl-shift-e", BlockExportHtml, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-p", BlockExportPdf, Some("BlockEditor")),
             KeyBinding::new("ctrl-f", BlockSearchOpen, Some("BlockEditor")),
             KeyBinding::new("escape", BlockSearchClose, Some("BlockEditor")),
             KeyBinding::new("escape", BlockSearchClose, Some("TextInput")),
@@ -175,6 +178,7 @@ fn main() {
                 EditorEvent::NewRequested => new_document(&root, cx),
                 EditorEvent::OpenPath(path) => load_document_path(&root.clone(), cx, path.clone()),
                 EditorEvent::ExportHtml => export_html(&root, cx),
+                EditorEvent::ExportPdf => export_pdf(&root, cx),
             })
             .detach();
 
@@ -365,6 +369,50 @@ fn write_export(root: &Entity<BlockPrototype>, cx: &mut App, target: PathBuf, ht
         }
         Err(err) => eprintln!("导出失败：{err}"),
     }
+}
+
+/// 导出 PDF：typst 编译（含字体收集，后台线程执行）。
+fn export_pdf(root: &Entity<BlockPrototype>, cx: &mut App) {
+    let (markdown, doc_dir, target) = root
+        .update(cx, |view, _| {
+            let doc_path = view.path().map(|p| p.to_path_buf());
+            let dir = doc_path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
+            let target = doc_path
+                .as_ref()
+                .map(|p| {
+                    let mut file = p.file_stem().unwrap_or_default().to_os_string();
+                    file.push(".pdf");
+                    p.with_file_name(file)
+                })
+                .unwrap_or_else(|| {
+                    let home = std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    home.join("未命名.pdf")
+                });
+            (view.content(), dir, target)
+        });
+
+    let root = root.clone();
+    cx.background_executor()
+        .spawn(async move {
+            match pdf::markdown_to_pdf(&markdown, doc_dir.as_deref()) {
+                Ok(bytes) => {
+                    if let Err(err) = std::fs::write(&target, &bytes) {
+                        eprintln!("导出 PDF 失败：{err}");
+                        return;
+                    }
+                    // 编译在后台完成，回主线程更新提示
+                }
+                Err(err) => {
+                    eprintln!("导出 PDF 失败：{err}");
+                    return;
+                }
+            }
+            let _ = &root;
+        })
+        .detach();
+    let _ = cx;
 }
 
 /// 新建：替换为空文档并清除恢复快照。
