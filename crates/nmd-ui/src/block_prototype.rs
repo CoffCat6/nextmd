@@ -35,6 +35,7 @@ actions!(
         WordLeft, WordRight, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectHome, SelectEnd, SelectWordLeft, SelectWordRight, SelectAll,
         Copy, Cut, Paste, Undo, Redo, Save, Open, New, ToggleBold, ToggleItalic, ExportHtml,
+        TogglePreview,
     ]
 );
 
@@ -180,6 +181,10 @@ pub struct BlockPrototype {
     show_recents: bool,
     /// 大纲面板展开中。
     show_outline: bool,
+    /// 双栏预览模式：左编辑态全源码，右渲染态全文。
+    preview_mode: bool,
+    /// 预览面板行几何缓存（点击跳转源行用；PreviewPane paint 时刷新）。
+    preview_entries: Vec<(Point<Pixels>, Pixels)>,
     /// 距上次落盘有修改。
     dirty: bool,
     /// 自动保存防抖代次：每次编辑 +1，只有最新代次的定时器生效。
@@ -226,6 +231,8 @@ impl BlockPrototype {
             recents: Vec::new(),
             show_recents: false,
             show_outline: true,
+            preview_mode: false,
+            preview_entries: Vec::new(),
             dirty: false,
             save_generation: 0,
             note: None,
@@ -547,6 +554,35 @@ impl BlockPrototype {
 
     fn toggle_outline(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.show_outline = !self.show_outline;
+        cx.notify();
+    }
+
+    fn toggle_preview_action(&mut self, _: &TogglePreview, _: &mut Window, cx: &mut Context<Self>) {
+        self.preview_mode = !self.preview_mode;
+        cx.notify();
+    }
+
+    fn toggle_preview_button(
+        &mut self,
+        _: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_mode = !self.preview_mode;
+        cx.notify();
+    }
+
+    /// 预览面板点击：跳转到对应源行（1:1 行映射）。
+    fn jump_from_preview(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(line) = self.preview_entries.iter().position(|(origin, height)| {
+            event.position.y >= origin.y && event.position.y <= origin.y + *height
+        }) else {
+            return;
+        };
+        self.commit_mark();
+        self.sel = Selection::collapsed(self.doc.line_start(line.min(self.doc.line_count() - 1)));
+        self.sync_col();
+        window.focus(&self.focus.clone());
         cx.notify();
     }
 
@@ -1074,6 +1110,25 @@ impl Render for BlockPrototype {
                                         cx.listener(Self::toggle_outline),
                                     )
                                     .child("大纲"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(theme.body_bg))
+                                    .text_color(if self.preview_mode {
+                                        rgb(theme.blue)
+                                    } else {
+                                        rgb(theme.muted)
+                                    })
+                                    .text_sm()
+                                    .hover(|style| style.text_color(rgb(theme.fg)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::toggle_preview_button),
+                                    )
+                                    .child("预览"),
                             ),
                     )
                     .child(
@@ -1154,6 +1209,7 @@ impl Render for BlockPrototype {
                     .on_action(cx.listener(Self::open))
                     .on_action(cx.listener(Self::new_doc))
                     .on_action(cx.listener(Self::export_html_action))
+                    .on_action(cx.listener(Self::toggle_preview_action))
                     .on_action(cx.listener(Self::toggle_bold))
                     .on_action(cx.listener(Self::toggle_italic))
                     .on_key_down(cx.listener(Self::on_key_down))
@@ -1169,6 +1225,21 @@ impl Render for BlockPrototype {
                         view: cx.entity(),
                     }),
                 )
+            .children(self.preview_mode.then(|| {
+                div()
+                    .id("preview-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .rounded_md()
+                    .bg(rgb(theme.surface))
+                    .p_4()
+                    .text_size(px(16.))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::jump_from_preview))
+                    .child(PreviewPane {
+                        view: cx.entity(),
+                    })
+            }))
             .children(self.show_outline.then(|| {
                 outline_panel(&theme, &self.outline_entries(), cx)
             })),
@@ -1290,7 +1361,7 @@ impl Element for BlocksElement {
     ) -> Self::PrepaintState {
         let theme = theme_for(window.appearance());
         // 读取视图状态（Document 克隆廉价：rope 为 Arc）
-        let (doc, sel, marked_range, mut rendered, rendered_dirty, doc_dir, mut image_cache) = {
+        let (doc, sel, marked_range, mut rendered, rendered_dirty, doc_dir, mut image_cache, preview_mode) = {
             let view = self.view.read(cx);
             (
                 view.doc.clone(),
@@ -1300,6 +1371,7 @@ impl Element for BlocksElement {
                 view.rendered_dirty,
                 view.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)),
                 view.image_cache.clone(),
+                view.preview_mode,
             )
         };
         let view_state_doc_dir = doc_dir;
@@ -1346,10 +1418,12 @@ impl Element for BlocksElement {
             let line_start = doc.line_start(line);
             let line_end = doc.line_end(line);
             let block = doc.block_at(line_start);
-            let is_source = block.is_none_or(|index| {
-                Some(index) == active_block
-                    || matches!(doc.block(index).kind, BlockKind::CodeBlock { .. })
-            });
+            // 预览模式：左栏全部源码态（渲染交给右侧预览面板）
+            let is_source = preview_mode
+                || block.is_none_or(|index| {
+                    Some(index) == active_block
+                        || matches!(doc.block(index).kind, BlockKind::CodeBlock { .. })
+                });
 
             let kind = block.map(|index| doc.block(index).kind.clone());
             let is_active = block.is_some() && block == active_block;
@@ -2271,4 +2345,364 @@ fn outline_panel(
         .overflow_y_scroll()
         .children(rows)
         .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// PreviewPane：双栏预览右栏（全文渲染态；源行 1:1 映射，点击跳转）
+// ---------------------------------------------------------------------------
+
+struct PreviewPane {
+    view: Entity<BlockPrototype>,
+}
+
+struct PreviewPrepaintState {
+    entries: Vec<LineEntry>,
+    underlays: Vec<PaintQuad>,
+    overlays: Vec<PaintQuad>,
+    table_rows: Vec<TableRowPaint>,
+    images: Vec<(Arc<gpui::RenderImage>, Bounds<Pixels>)>,
+}
+
+impl IntoElement for PreviewPane {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for PreviewPane {
+    type RequestLayoutState = ();
+    type PrepaintState = PreviewPrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let view = self.view.read(cx);
+        let count = view.doc.line_count();
+        let base_size = window.text_style().font_size.to_pixels(window.rem_size());
+        let total: f32 = (0..count)
+            .map(|line| {
+                let ls = view.doc.line_start(line);
+                match view.doc.block_at(ls) {
+                    Some(index)
+                        if matches!(view.doc.block(index).kind, BlockKind::Image { .. }) =>
+                    {
+                        let url = match &view.doc.block(index).kind {
+                            BlockKind::Image { url, .. } => resolve_image_url(
+                                url,
+                                view.path.as_ref().and_then(|p| p.parent()),
+                            ),
+                            _ => String::new(),
+                        };
+                        view.image_cache.get(&url).and_then(|c| c.as_ref()).map_or(
+                            f32::from(base_size) * 1.45 + LINE_GAP,
+                            |(_, _, h)| *h as f32 + LINE_GAP,
+                        )
+                    }
+                    _ => f32::from(base_size) * 1.45 + LINE_GAP,
+                }
+            })
+            .sum();
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = px(total).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    #[allow(unused_assignments, unused_mut)]
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let theme = theme_for(window.appearance());
+        let (doc, mut rendered, rendered_dirty, doc_dir, mut image_cache) = {
+            let view = self.view.read(cx);
+            (
+                view.doc.clone(),
+                view.rendered.clone(),
+                view.rendered_dirty,
+                view.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)),
+                view.image_cache.clone(),
+            )
+        };
+        let base_font = window.text_style().font();
+        let base_size = window.text_style().font_size.to_pixels(window.rem_size());
+
+        let cache_stale = rendered_dirty || rendered.len() != doc.block_count();
+        if cache_stale {
+            rendered = doc
+                .blocks()
+                .iter()
+                .enumerate()
+                .map(|(index, block)| match &block.kind {
+                    BlockKind::CodeBlock { .. } => RenderedInline::default(),
+                    _ => parse_inline(&doc.block_text(index)).1,
+                })
+                .collect();
+        }
+        let dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let syntect_theme_name = syntect_theme_name(dark);
+        let mut code_highlighter: Option<syntect::easy::HighlightLines> = None;
+        let mut prev_code_block: Option<usize> = None;
+
+        let mut entries = Vec::with_capacity(doc.line_count());
+        let mut underlays = Vec::new();
+        let mut overlays = Vec::new();
+        let mut table_rows: Vec<TableRowPaint> = Vec::new();
+        let mut images: Vec<(Arc<gpui::RenderImage>, Bounds<Pixels>)> = Vec::new();
+        let mut y = bounds.origin.y;
+
+        for line in 0..doc.line_count() {
+            let line_start = doc.line_start(line);
+            let line_end = doc.line_end(line);
+            let block = doc.block_at(line_start);
+            let font_size = block
+                .as_ref()
+                .map_or(base_size, |index| {
+                    block_font_size(&doc.block(*index).kind, base_size)
+                });
+            let base_line_h = line_height_of(font_size);
+            let mut line_h = base_line_h;
+            let mut shaped: Option<ShapedLine> = None;
+
+            let Some(index) = block else {
+                // 分隔空行
+                entries.push(LineEntry {
+                    shaped: None,
+                    origin: point(bounds.origin.x, y),
+                    width: bounds.size.width,
+                    font_size,
+                    height: base_line_h,
+                    kind: None,
+                });
+                y += base_line_h + px(LINE_GAP);
+                if line_end >= doc.len_bytes() {
+                    break;
+                }
+                continue;
+            };
+            let block_info = doc.block(index);
+            let first_line = doc.line_of(block_info.start);
+            let line_in_block = line - first_line;
+            let kind = block_info.kind.clone();
+
+            match &kind {
+                BlockKind::CodeBlock { info } => {
+                    if prev_code_block != Some(index) {
+                        code_highlighter = Some(syntect::easy::HighlightLines::new(
+                            code_syntax(info.as_deref()),
+                            &theme_set().themes[syntect_theme_name],
+                        ));
+                        prev_code_block = Some(index);
+                    }
+                    let text = doc.text_slice(line_start..line_end);
+                    let runs = code_highlighter
+                        .as_mut()
+                        .map(|hl| code_line_runs(hl, &text, &theme))
+                        .unwrap_or_default();
+                    shaped = Some(
+                        window.text_system().shape_line(
+                            SharedString::from(text),
+                            font_size,
+                            &runs,
+                            None,
+                        ),
+                    );
+                }
+                BlockKind::ThematicBreak => {
+                    overlays.push(fill(
+                        Bounds::new(
+                            point(bounds.origin.x + px(4.), y + base_line_h / 2.),
+                            size(bounds.size.width - px(8.), px(1.)),
+                        ),
+                        rgb(theme.overlay),
+                    ));
+                }
+                BlockKind::Table { alignments } => {
+                    let text = doc.text_slice(line_start..line_end);
+                    table_rows.push(TableRowPaint {
+                        row_bounds: Bounds::new(
+                            point(bounds.origin.x, y),
+                            size(bounds.size.width, base_line_h),
+                        ),
+                        cells: split_table_cells(&text),
+                        alignments: alignments.clone(),
+                        is_header: line_in_block == 0,
+                        separator_row: line_in_block == 1,
+                    });
+                }
+                BlockKind::Image { alt, url } => {
+                    if line_in_block == 0 {
+                        let key = resolve_image_url(url, doc_dir.as_deref());
+                        match cached_image(&mut image_cache, &key) {
+                            Some((render_image, src_w, src_h)) => {
+                                let avail = bounds.size.width - px(12.);
+                                let max_h = px(320.);
+                                let scale = (f32::from(avail) / src_w as f32)
+                                    .min(f32::from(max_h) / src_h as f32)
+                                    .min(1.0);
+                                let disp_w = px(src_w as f32 * scale);
+                                let disp_h = px(src_h as f32 * scale);
+                                line_h = disp_h;
+                                images.push((
+                                    render_image.clone(),
+                                    Bounds::new(
+                                        point(bounds.origin.x + px(6.), y),
+                                        size(disp_w, disp_h),
+                                    ),
+                                ));
+                            }
+                            None => {
+                                let placeholder = format!("🖼 无法加载图片：{alt}（{url}）");
+                                let runs = vec![TextRun {
+                                    len: placeholder.len(),
+                                    font: base_font.clone(),
+                                    color: rgb(theme.muted).into(),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                }];
+                                shaped = Some(
+                                    window.text_system().shape_line(
+                                        SharedString::from(placeholder),
+                                        font_size,
+                                        &runs,
+                                        None,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // 段落/标题/列表/引用：渲染态文本
+                    let rendered_lines: Vec<&str> = rendered
+                        .get(index)
+                        .map(|r| r.lines().collect())
+                        .unwrap_or_default();
+                    let source_count =
+                        doc.line_of(block_info.end.saturating_sub(1).max(block_info.start))
+                            - first_line
+                            + 1;
+                    if rendered_lines.len() == source_count
+                        && let Some(content) = rendered_lines.get(line_in_block)
+                    {
+                        let line_off: usize = rendered
+                            .get(index)
+                            .map(|r| {
+                                r.text.split('\n').take(line_in_block).map(|l| l.len() + 1).sum()
+                            })
+                            .unwrap_or(0);
+                        let spans = rendered
+                            .get(index)
+                            .map(|r| spans_for_line(&r.spans, line_off, line_off + content.len()))
+                            .unwrap_or_default();
+                        let (font, color, indent) =
+                            line_visual(&theme, Some(&kind), false, base_font.clone());
+                        let prefix = item_prefix(&Some(kind.clone()), line_in_block == 0);
+                        let full_text = format!("{prefix}{content}");
+                        let runs = runs_from_spans(
+                            &theme,
+                            &full_text,
+                            &spans,
+                            font,
+                            color,
+                            prefix.len(),
+                        );
+                        shaped = Some(
+                            window.text_system().shape_line(
+                                SharedString::from(full_text),
+                                font_size,
+                                &runs,
+                                None,
+                            ),
+                        );
+                    }
+                }
+            }
+
+            entries.push(LineEntry {
+                shaped,
+                origin: point(bounds.origin.x, y),
+                width: bounds.size.width,
+                font_size,
+                height: line_h,
+                kind: Some(kind),
+            });
+            y += line_h + px(LINE_GAP);
+        }
+
+        // 表格网格
+        for row in &table_rows {
+            paint_table_row(row, window, cx, &theme);
+        }
+
+        // 缓存写回
+        self.view.update(cx, |view, _| {
+            view.preview_entries = entries
+                .iter()
+                .map(|entry| (entry.origin, entry.height))
+                .collect();
+            if cache_stale {
+                view.rendered = rendered;
+                view.rendered_dirty = false;
+            }
+            view.image_cache = image_cache;
+        });
+
+        PreviewPrepaintState {
+            entries,
+            underlays,
+            overlays,
+            table_rows,
+            images,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for quad in prepaint.underlays.drain(..) {
+            window.paint_quad(quad);
+        }
+        for entry in &prepaint.entries {
+            if let Some(shaped) = &entry.shaped {
+                shaped.paint(entry.origin, entry.height, window, cx).unwrap();
+            }
+        }
+        for (image, bounds) in &prepaint.images {
+            let _ = window.paint_image(*bounds, Corners::default(), image.clone(), 0, false);
+        }
+        for quad in prepaint.overlays.drain(..) {
+            window.paint_quad(quad);
+        }
+    }
 }
