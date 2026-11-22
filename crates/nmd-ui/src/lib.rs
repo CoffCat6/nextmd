@@ -11,4 +11,5 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod block_prototype;
+pub mod text_input;
 pub mod theme;

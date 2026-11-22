@@ -66,7 +66,8 @@ pub struct Transaction {
 /// 撤销栈。
 #[derive(Debug, Default)]
 pub struct History {
-    undo: Vec<Transaction>,
+    /// 撤销栈（同 crate 的 search 模块也需操作事务）。
+    pub(crate) undo: Vec<Transaction>,
     redo: Vec<Transaction>,
     last_group: Option<(CommandKind, Instant)>,
 }

@@ -13,6 +13,7 @@
 use std::ops::Range;
 
 use gpui::{
+    rgba,
     point, px, relative, size, App, Bounds, ClipboardItem, Context, Corners, CursorStyle, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
@@ -25,6 +26,7 @@ use nmd_core::{
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use crate::text_input::TextInput;
 use crate::theme::{Theme, theme_for};
 use nmd_engine::{History, Selection, commands, cursor};
 
@@ -35,7 +37,8 @@ actions!(
         WordLeft, WordRight, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectHome, SelectEnd, SelectWordLeft, SelectWordRight, SelectAll,
         Copy, Cut, Paste, Undo, Redo, Save, Open, New, ToggleBold, ToggleItalic, ExportHtml,
-        TogglePreview,
+        TogglePreview, SearchOpen, SearchNext, SearchPrev, SearchClose, ReplaceCurrent,
+        ReplaceAll,
     ]
 );
 
@@ -183,6 +186,16 @@ pub struct BlockPrototype {
     show_outline: bool,
     /// 双栏预览模式：左编辑态全源码，右渲染态全文。
     preview_mode: bool,
+    /// 查找替换栏展开中。
+    search_open: bool,
+    /// 搜索词输入框。
+    query_input: Entity<TextInput>,
+    /// 替换词输入框。
+    replace_input: Entity<TextInput>,
+    /// 全文匹配区间（渲染帧内随查询/文档重算）。
+    matches: Vec<Range<usize>>,
+    /// 当前匹配序号。
+    match_index: usize,
     /// 预览面板行几何缓存（点击跳转源行用；PreviewPane paint 时刷新）。
     preview_entries: Vec<(Point<Pixels>, Pixels)>,
     /// 距上次落盘有修改。
@@ -233,6 +246,11 @@ impl BlockPrototype {
             show_outline: true,
             preview_mode: false,
             preview_entries: Vec::new(),
+            search_open: false,
+            query_input: cx.new(|cx| TextInput::new("查找…", cx)),
+            replace_input: cx.new(|cx| TextInput::new("替换为…", cx)),
+            matches: Vec::new(),
+            match_index: 0,
             dirty: false,
             save_generation: 0,
             note: None,
@@ -572,7 +590,129 @@ impl BlockPrototype {
         cx.notify();
     }
 
-    /// 预览面板点击：跳转到对应源行（1:1 行映射）。
+    // ---- 查找替换 ----
+    fn recompute_matches(&mut self, cx: &mut Context<Self>) {
+        let query = self.query_input.read(cx).content();
+        self.matches = if self.search_open && !query.is_empty() {
+            nmd_engine::find_all(&self.doc, &query)
+        } else {
+            Vec::new()
+        };
+        if self.match_index >= self.matches.len() {
+            self.match_index = 0;
+        }
+    }
+
+    fn select_match(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.sel = Selection {
+            anchor: range.start,
+            head: range.end,
+        };
+        if let Some(index) = self.matches.iter().position(|r| *r == range) {
+            self.match_index = index;
+        }
+        self.sync_col();
+        cx.notify();
+    }
+
+    fn search_open_action(&mut self, _: &SearchOpen, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = true;
+        self.recompute_matches(cx);
+        let handle = self.query_input.focus_handle(cx);
+        window.focus(&handle);
+        cx.notify();
+    }
+
+    fn search_close_action(
+        &mut self,
+        _: &SearchClose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_open = false;
+        self.matches.clear();
+        let handle = self.focus_handle(cx);
+        window.focus(&handle);
+        cx.notify();
+    }
+
+    fn search_next(&mut self, _: &SearchNext, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_open {
+            self.search_open_action(&SearchOpen, window, cx);
+            return;
+        }
+        self.recompute_matches(cx);
+        let query = self.query_input.read(cx).content();
+        if let Some(range) = nmd_engine::find_next(&self.doc, self.sel.head, &query) {
+            self.select_match(range, cx);
+        }
+    }
+
+    fn search_prev(&mut self, _: &SearchPrev, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_open {
+            self.search_open_action(&SearchOpen, window, cx);
+            return;
+        }
+        self.recompute_matches(cx);
+        let query = self.query_input.read(cx).content();
+        if let Some(range) = nmd_engine::find_prev(&self.doc, self.sel.head, &query) {
+            self.select_match(range, cx);
+        }
+    }
+
+    fn replace_current_action(
+        &mut self,
+        _: &ReplaceCurrent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.query_input.read(cx).content();
+        let replacement = self.replace_input.read(cx).content();
+        let now = self.now();
+        nmd_engine::replace_current(
+            &mut self.doc,
+            &mut self.sel,
+            &mut self.history,
+            &query,
+            &replacement,
+            now,
+        );
+        self.mark_dirty();
+        self.schedule_autosave(cx);
+        self.recompute_matches(cx);
+        let query = self.query_input.read(cx).content();
+        if let Some(range) = nmd_engine::find_next(&self.doc, self.sel.head, &query) {
+            self.select_match(range, cx);
+        }
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    fn replace_all_action(
+        &mut self,
+        _: &ReplaceAll,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.query_input.read(cx).content();
+        let replacement = self.replace_input.read(cx).content();
+        let now = self.now();
+        nmd_engine::replace_all(
+            &mut self.doc,
+            &mut self.sel,
+            &mut self.history,
+            &query,
+            &replacement,
+            now,
+        );
+        self.mark_dirty();
+        self.schedule_autosave(cx);
+        self.matches.clear();
+        self.match_index = 0;
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
     fn jump_from_preview(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(line) = self.preview_entries.iter().position(|(origin, height)| {
             event.position.y >= origin.y && event.position.y <= origin.y + *height
@@ -1006,6 +1146,12 @@ impl Render for BlockPrototype {
             if self.dirty { " ●" } else { "" },
         );
         let note = self.note.clone();
+        let match_count = self.matches.len();
+        let match_label = if match_count == 0 {
+            "无匹配".to_string()
+        } else {
+            format!("{}/{}", self.match_index + 1, match_count)
+        };
         let block_label = self
             .doc
             .block_at(self.sel.head.min(self.doc.len_bytes()))
@@ -1042,7 +1188,17 @@ impl Render for BlockPrototype {
             .text_color(rgb(theme.fg))
             // gpui Linux 默认字体（.SystemUIFont → IBM Plex Sans）在本机缺失，
             // 显式指定含 Bold 字面的中文字体（计划书"中文一等公民"）
-            .font_family("Noto Sans CJK SC")
+            // 查找匹配逐帧重算（查询/文档变化自动生效）
+            .children(self.search_open.then(|| {
+                self.recompute_matches(cx);
+                search_bar(
+                    &theme,
+                    &self.query_input,
+                    &self.replace_input,
+                    &match_label,
+                    cx,
+                )
+            }))
             .child(
                 div()
                     .flex()
@@ -1210,6 +1366,12 @@ impl Render for BlockPrototype {
                     .on_action(cx.listener(Self::new_doc))
                     .on_action(cx.listener(Self::export_html_action))
                     .on_action(cx.listener(Self::toggle_preview_action))
+                    .on_action(cx.listener(Self::search_open_action))
+                    .on_action(cx.listener(Self::search_next))
+                    .on_action(cx.listener(Self::search_prev))
+                    .on_action(cx.listener(Self::search_close_action))
+                    .on_action(cx.listener(Self::replace_current_action))
+                    .on_action(cx.listener(Self::replace_all_action))
                     .on_action(cx.listener(Self::toggle_bold))
                     .on_action(cx.listener(Self::toggle_italic))
                     .on_key_down(cx.listener(Self::on_key_down))
@@ -1361,7 +1523,7 @@ impl Element for BlocksElement {
     ) -> Self::PrepaintState {
         let theme = theme_for(window.appearance());
         // 读取视图状态（Document 克隆廉价：rope 为 Arc）
-        let (doc, sel, marked_range, mut rendered, rendered_dirty, doc_dir, mut image_cache, preview_mode) = {
+        let (doc, sel, marked_range, mut rendered, rendered_dirty, doc_dir, mut image_cache, preview_mode, matches, match_index) = {
             let view = self.view.read(cx);
             (
                 view.doc.clone(),
@@ -1372,6 +1534,8 @@ impl Element for BlocksElement {
                 view.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)),
                 view.image_cache.clone(),
                 view.preview_mode,
+                view.matches.clone(),
+                view.match_index,
             )
         };
         let view_state_doc_dir = doc_dir;
@@ -1779,6 +1943,45 @@ impl Element for BlocksElement {
                     ),
                     rgb(theme.selection),
                 ));
+            }
+        }
+
+        // 查找匹配高亮（当前匹配蓝、其余黄）
+        if !matches.is_empty() {
+            for (index, match_range) in matches.iter().enumerate() {
+                for (line, entry) in entries.iter().enumerate() {
+                    let ls = doc.line_start(line);
+                    let le = ls + entry.shaped.as_ref().map_or(0, |shaped| shaped.len());
+                    let start = match_range.start.max(ls);
+                    let end = match_range.end.min(le);
+                    if start >= end {
+                        continue;
+                    }
+                    let Some(shaped) = &entry.shaped else {
+                        continue;
+                    };
+                    let x0 = if start == ls { px(0.) } else { shaped.x_for_index(start - ls) };
+                    let x1 = if end == le {
+                        f32::from(entry.width)
+                    } else {
+                        f32::from(shaped.x_for_index(end - ls))
+                    };
+                    if x1 <= f32::from(x0) {
+                        continue;
+                    }
+                    let color = if index == match_index {
+                        rgba(0x89b4fa70)
+                    } else {
+                        rgba(0xe5c07b40)
+                    };
+                    underlays.push(fill(
+                        Bounds::new(
+                            point(entry.origin.x + x0, entry.origin.y),
+                            size(px(x1 - f32::from(x0)), entry.height),
+                        ),
+                        color,
+                    ));
+                }
             }
         }
 
@@ -2618,7 +2821,7 @@ impl Element for PreviewPane {
                             .get(index)
                             .map(|r| spans_for_line(&r.spans, line_off, line_off + content.len()))
                             .unwrap_or_default();
-                        let (font, color, indent) =
+                        let (font, color, _indent) =
                             line_visual(&theme, Some(&kind), false, base_font.clone());
                         let prefix = item_prefix(&Some(kind.clone()), line_in_block == 0);
                         let full_text = format!("{prefix}{content}");
@@ -2690,8 +2893,12 @@ impl Element for PreviewPane {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let theme = theme_for(window.appearance());
         for quad in prepaint.underlays.drain(..) {
             window.paint_quad(quad);
+        }
+        for row in &prepaint.table_rows {
+            paint_table_row(row, window, cx, &theme);
         }
         for entry in &prepaint.entries {
             if let Some(shaped) = &entry.shaped {
@@ -2705,4 +2912,75 @@ impl Element for PreviewPane {
             window.paint_quad(quad);
         }
     }
+}
+
+/// 查找替换栏：查询/替换输入框 + 匹配计数 + 导航/替换按钮。
+#[allow(clippy::too_many_arguments)]
+fn search_bar(
+    theme: &Theme,
+    query_input: &Entity<TextInput>,
+    replace_input: &Entity<TextInput>,
+    match_label: &str,
+    cx: &mut Context<BlockPrototype>,
+) -> gpui::AnyElement {
+    fn small_button(
+        theme: &Theme,
+        label: &str,
+        handler: impl Fn(
+            &mut BlockPrototype,
+            &MouseDownEvent,
+            &mut Window,
+            &mut Context<BlockPrototype>,
+        ) + 'static,
+        cx: &mut Context<BlockPrototype>,
+    ) -> gpui::AnyElement {
+        div()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .bg(rgb(theme.body_bg))
+            .text_color(rgb(theme.muted))
+            .text_sm()
+            .hover(|style| style.text_color(rgb(theme.fg)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    handler(this, event, window, cx);
+                }),
+            )
+            .child(label.to_string())
+            .into_any_element()
+    }
+
+    div()
+        .flex()
+        .flex_row()
+        .gap_2()
+        .items_center()
+        .child(query_input.clone())
+        .child(
+            div()
+                .px_2()
+                .text_sm()
+                .text_color(rgb(theme.muted))
+                .min_w(px(64.))
+                .child(match_label.to_string()),
+        )
+        .child(small_button(theme, "↑", |this, _, window, cx| {
+            this.search_prev(&SearchPrev, window, cx)
+        }, cx))
+        .child(small_button(theme, "↓", |this, _, window, cx| {
+            this.search_next(&SearchNext, window, cx)
+        }, cx))
+        .child(replace_input.clone())
+        .child(small_button(theme, "替换", |this, _, window, cx| {
+            this.replace_current_action(&ReplaceCurrent, window, cx)
+        }, cx))
+        .child(small_button(theme, "全部替换", |this, _, window, cx| {
+            this.replace_all_action(&ReplaceAll, window, cx)
+        }, cx))
+        .child(small_button(theme, "×", |this, _, window, cx| {
+            this.search_close_action(&SearchClose, window, cx)
+        }, cx))
+        .into_any_element()
 }

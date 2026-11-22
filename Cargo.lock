@@ -3364,6 +3364,7 @@ dependencies = [
  "nmd-engine",
  "smallvec",
  "syntect",
+ "unicode-segmentation",
 ]
 
 [[package]]

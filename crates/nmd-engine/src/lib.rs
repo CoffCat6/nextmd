@@ -19,7 +19,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod commands;
 pub mod cursor;
 pub mod history;
+pub mod search;
 pub mod selection;
 
 pub use history::{CommandKind, History, RopeEdit};
+pub use search::{find_all, find_next, find_prev, replace_all, replace_current};
 pub use selection::Selection;
