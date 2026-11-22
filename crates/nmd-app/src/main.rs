@@ -7,6 +7,7 @@
 //! 键位绑定按 key_context 区分（"TextInput" = 沙盒输入框，
 //! "BlockEditor" = 块原型编辑区），同一按键在不同视图派发到各自 action。
 
+mod docx;
 mod export;
 mod ime_sandbox;
 mod pdf;
@@ -22,7 +23,8 @@ use gpui::{
 use ime_sandbox::ImeSandbox;
 use std::path::{Path, PathBuf};
 use nmd_ui::block_prototype::{
-    ExportHtml as BlockExportHtml, ExportPdf as BlockExportPdf,
+    ExportDocx as BlockExportDocx, ExportHtml as BlockExportHtml,
+    ExportPdf as BlockExportPdf,
     SearchClose as BlockSearchClose,
     SearchNext as BlockSearchNext, SearchOpen as BlockSearchOpen,
     CloseTab as BlockCloseTab, OpenFolder as BlockOpenFolder, SearchPrev as BlockSearchPrev,
@@ -86,6 +88,7 @@ fn main() {
             KeyBinding::new("ctrl-shift-e", BlockExportHtml, Some("BlockEditor")),
             KeyBinding::new("ctrl-shift-o", BlockOpenFolder, Some("BlockEditor")),
             KeyBinding::new("ctrl-w", BlockCloseTab, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-d", BlockExportDocx, Some("BlockEditor")),
             KeyBinding::new("ctrl-shift-p", BlockExportPdf, Some("BlockEditor")),
             KeyBinding::new("ctrl-f", BlockSearchOpen, Some("BlockEditor")),
             KeyBinding::new("escape", BlockSearchClose, Some("BlockEditor")),
@@ -196,6 +199,7 @@ fn main() {
                 EditorEvent::OpenFolder => open_folder(&root, cx),
                 EditorEvent::ExportHtml => export_html(&root, cx),
                 EditorEvent::ExportPdf => export_pdf(&root, cx),
+                EditorEvent::ExportDocx => export_docx(&root, cx),
                 EditorEvent::SettingsChanged => {
                     // 设置即时生效；持久化到 settings.json
                     let settings = root.update(cx, |view, _| {
@@ -502,6 +506,30 @@ fn export_pdf(root: &Entity<BlockPrototype>, cx: &mut App) {
         })
         .detach();
     let _ = cx;
+}
+
+/// 导出 DOCX：与文档同目录同名 .docx（未命名走另存为）。
+fn export_docx(root: &Entity<BlockPrototype>, cx: &mut App) {
+    let (markdown, doc_path) = root.update(cx, |view, _| {
+        (view.content(), view.path().map(|p| p.to_path_buf()))
+    });
+
+    if let Some(doc) = doc_path {
+        let mut target = doc.clone();
+        target.set_extension("docx");
+        match docx::markdown_to_docx(&markdown) {
+            Ok(data) => {
+                if let Err(err) = std::fs::write(&target, &data) {
+                    eprintln!("导出 DOCX 失败：{err}");
+                    return;
+                }
+                root.update(cx, |view, cx| {
+                    view.set_note(Some(format!("已导出 {}", target.display())), cx);
+                });
+            }
+            Err(err) => eprintln!("导出 DOCX 失败：{err}"),
+        }
+    }
 }
 
 /// 新建：替换为空文档并清除恢复快照。
