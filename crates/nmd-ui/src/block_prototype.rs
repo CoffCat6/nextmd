@@ -837,13 +837,17 @@ impl Render for BlockPrototype {
             if self.dirty { " ●" } else { "" },
         );
         let note = self.note.clone();
+        let block_label = self
+            .doc
+            .block_at(self.sel.head.min(self.doc.len_bytes()))
+            .map_or_else(|| "—".to_string(), |b| (b + 1).to_string());
         let status = if self.sel.is_empty() {
             format!(
                 "行 {}/{} · 列 {} · 块 {}/{}",
                 line + 1,
                 self.doc.line_count(),
                 self.desired_col,
-                self.doc.block_at(self.sel.head).map_or(0, |b| b + 1),
+                block_label,
                 self.doc.block_count(),
             )
         } else {
@@ -851,7 +855,7 @@ impl Render for BlockPrototype {
                 "行 {}/{} · 已选 {selection_len} 字符 · 块 {}/{}",
                 line + 1,
                 self.doc.line_count(),
-                self.doc.block_at(self.sel.head).map_or(0, |b| b + 1),
+                block_label,
                 self.doc.block_count(),
             )
         };
