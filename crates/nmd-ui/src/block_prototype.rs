@@ -30,9 +30,26 @@ actions!(
         Backspace, DeleteForward, Enter, Left, Right, Up, Down, Home, End,
         WordLeft, WordRight, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectHome, SelectEnd, SelectWordLeft, SelectWordRight, SelectAll,
-        Copy, Cut, Paste, Undo, Redo,
+        Copy, Cut, Paste, Undo, Redo, Save, Open, New,
     ]
 );
+
+/// 编辑器向 app 层上报的事件（文件持久化在 app 层执行，计划书 4.1）。
+pub enum EditorEvent {
+    /// 防抖期满且不再有编辑：执行自动保存 + 恢复快照。
+    AutosaveDue,
+    /// Ctrl+S：有路径则保存，无路径弹出另存为。
+    SaveRequested,
+    /// Ctrl+O：打开文件。
+    OpenRequested,
+    /// Ctrl+N：新建文档。
+    NewRequested,
+}
+
+impl gpui::EventEmitter<EditorEvent> for BlockPrototype {}
+
+/// 自动保存防抖窗口（计划书 4.3 / 非功能指标：非正常退出不丢超过 800ms 的输入）。
+const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(800);
 
 // Catppuccin Mocha 子集（M1 后半由主题系统统一收口）
 const BG: u32 = 0x181825;
@@ -74,6 +91,15 @@ pub struct BlockPrototype {
     rendered_dirty: bool,
     /// 每行布局缓存（prepaint/paint 阶段刷新，按全文行号索引）。
     entries: Vec<LineEntry>,
+    // ---- 文件状态（持久化动作由 app 层经 EditorEvent 执行） ----
+    /// 当前文档路径（未命名文档为 None）。
+    path: Option<std::path::PathBuf>,
+    /// 距上次落盘有修改。
+    dirty: bool,
+    /// 自动保存防抖代次：每次编辑 +1，只有最新代次的定时器生效。
+    save_generation: u64,
+    /// 顶栏提示（如"已从崩溃快照恢复"）。
+    note: Option<String>,
 }
 
 /// 一行的布局与绘制信息。
@@ -101,6 +127,10 @@ impl BlockPrototype {
             rendered: Vec::new(),
             rendered_dirty: true,
             entries: Vec::new(),
+            path: None,
+            dirty: false,
+            save_generation: 0,
+            note: None,
         }
     }
 
@@ -127,6 +157,72 @@ impl BlockPrototype {
 
     fn now(&self) -> std::time::Instant {
         std::time::Instant::now()
+    }
+
+    // ---- 文件状态（供 app 层持久化调用） ----
+
+    pub fn content(&self) -> String {
+        self.doc.to_markdown()
+    }
+
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// 打开/新建/恢复：整体替换文档。
+    pub fn set_document(&mut self, path: Option<&std::path::Path>, content: &str, cx: &mut Context<Self>) {
+        self.doc = Document::from_markdown(content);
+        self.path = path.map(std::path::PathBuf::from);
+        self.history = History::new();
+        self.sel = Selection::collapsed(0);
+        self.desired_col = 0;
+        self.marked_range = None;
+        self.rendered_dirty = true;
+        self.dirty = false;
+        self.save_generation += 1; // 取消在途自动保存
+        self.sync_col();
+        cx.notify();
+    }
+
+    /// 保存成功后回写路径并清除脏标记。
+    pub fn set_path(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.path = Some(path);
+        self.dirty = false;
+        cx.notify();
+    }
+
+    pub fn set_saved(&mut self, cx: &mut Context<Self>) {
+        self.dirty = false;
+        cx.notify();
+    }
+
+    pub fn set_note(&mut self, note: Option<String>, cx: &mut Context<Self>) {
+        self.note = note;
+        cx.notify();
+    }
+
+    /// 每次编辑后调用：标记脏 + 重置 800ms 防抖定时器。
+    fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        self.dirty = true;
+        self.save_generation += 1;
+        let generation = self.save_generation;
+        cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(AUTOSAVE_DELAY).await;
+            view.update(cx, |view, cx| {
+                // 期间又有编辑 → 本代次作废，由最新代次的定时器接管
+                if view.save_generation == generation {
+                    view.dirty = true;
+                    view.save_generation += 1; // 防止重复触发
+                    cx.emit(EditorEvent::AutosaveDue);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // ---- 移动 ----
@@ -243,6 +339,7 @@ impl BlockPrototype {
         let now = self.now();
         commands::backspace(&mut self.doc, &mut self.sel, &mut self.history, now);
         self.mark_dirty();
+        self.schedule_autosave(cx);
         self.sync_col();
         window.invalidate_character_coordinates();
         cx.notify();
@@ -253,6 +350,7 @@ impl BlockPrototype {
         let now = self.now();
         commands::delete_forward(&mut self.doc, &mut self.sel, &mut self.history, now);
         self.mark_dirty();
+        self.schedule_autosave(cx);
         self.sync_col();
         window.invalidate_character_coordinates();
         cx.notify();
@@ -263,6 +361,7 @@ impl BlockPrototype {
         let now = self.now();
         commands::enter(&mut self.doc, &mut self.sel, &mut self.history, now);
         self.mark_dirty();
+        self.schedule_autosave(cx);
         self.sync_col();
         window.invalidate_character_coordinates();
         cx.notify();
@@ -274,6 +373,7 @@ impl BlockPrototype {
             self.sel = Selection::collapsed(anchor);
             self.clamp_sel();
             self.mark_dirty();
+            self.schedule_autosave(cx);
             self.sync_col();
             window.invalidate_character_coordinates();
             cx.notify();
@@ -286,10 +386,25 @@ impl BlockPrototype {
             self.sel = Selection::collapsed(anchor);
             self.clamp_sel();
             self.mark_dirty();
+            self.schedule_autosave(cx);
             self.sync_col();
             window.invalidate_character_coordinates();
             cx.notify();
         }
+    }
+
+    // ---- 文件（动作上报，持久化在 app 层） ----
+
+    fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(EditorEvent::SaveRequested);
+    }
+
+    fn open(&mut self, _: &Open, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(EditorEvent::OpenRequested);
+    }
+
+    fn new_doc(&mut self, _: &New, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(EditorEvent::NewRequested);
     }
 
     // ---- 剪贴板 ----
@@ -312,6 +427,7 @@ impl BlockPrototype {
         let now = self.now();
         commands::delete_range(&mut self.doc, &mut self.sel, &mut self.history, range, now);
         self.mark_dirty();
+        self.schedule_autosave(cx);
         self.sync_col();
         cx.notify();
     }
@@ -324,6 +440,7 @@ impl BlockPrototype {
         let now = self.now();
         commands::paste(&mut self.doc, &mut self.sel, &mut self.history, &text, now);
         self.mark_dirty();
+        self.schedule_autosave(cx);
         self.clamp_sel();
         self.sync_col();
         window.invalidate_character_coordinates();
@@ -346,6 +463,7 @@ impl BlockPrototype {
         let now = self.now();
         commands::insert_text(&mut self.doc, &mut self.sel, &mut self.history, &text, now);
         self.mark_dirty();
+        self.schedule_autosave(cx);
         self.sync_col();
         window.invalidate_character_coordinates();
         cx.stop_propagation();
@@ -572,6 +690,7 @@ impl EntityInputHandler for BlockPrototype {
             now,
         );
         self.mark_dirty();
+        self.schedule_autosave(cx);
         self.clamp_sel();
         self.sync_col();
         window.invalidate_character_coordinates();
@@ -602,6 +721,7 @@ impl EntityInputHandler for BlockPrototype {
             now,
         );
         self.mark_dirty();
+        self.schedule_autosave(cx);
         self.marked_range = if new_text.is_empty() {
             None
         } else {
@@ -671,6 +791,16 @@ impl Render for BlockPrototype {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let line = self.doc.line_of(self.sel.head.min(self.doc.len_bytes()));
         let selection_len = self.sel.range().count();
+        let file_label = format!(
+            "{}{}",
+            self.path
+                .as_ref()
+                .map_or("未命名".into(), |p| p
+                    .file_name()
+                    .map_or("未命名".into(), |n| n.to_string_lossy().into_owned())),
+            if self.dirty { " ●" } else { "" },
+        );
+        let note = self.note.clone();
         let status = if self.sel.is_empty() {
             format!(
                 "行 {}/{} · 列 {} · 块 {}/{}",
@@ -725,7 +855,34 @@ impl Render for BlockPrototype {
                                     .child(ime_backend()),
                             ),
                     )
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(status)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_3()
+                            .items_center()
+                            .children(note.map(|text| {
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(BODY_BG))
+                                    .text_color(rgb(BLUE))
+                                    .text_sm()
+                                    .child(text)
+                            }))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(BODY_BG))
+                                    .text_color(rgb(MUTED))
+                                    .text_sm()
+                                    .child(file_label),
+                            )
+                            .child(div().text_sm().text_color(rgb(MUTED)).child(status)),
+                    ),
             )
             .child(
                 div()
@@ -757,6 +914,9 @@ impl Render for BlockPrototype {
                     .on_action(cx.listener(Self::paste))
                     .on_action(cx.listener(Self::undo))
                     .on_action(cx.listener(Self::redo))
+                    .on_action(cx.listener(Self::save))
+                    .on_action(cx.listener(Self::open))
+                    .on_action(cx.listener(Self::new_doc))
                     .on_key_down(cx.listener(Self::on_key_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1242,11 +1402,7 @@ fn runs_from_spans(
     let mut styles = vec![InlineStyle::default(); len];
     for span in spans {
         let end = span.range.end.min(len);
-        for (byte, s) in styles[..end]
-            .iter_mut()
-            .enumerate()
-            .skip(span.range.start)
-        {
+        for s in styles[..end].iter_mut().skip(span.range.start) {
             s.bold |= span.style.bold;
             s.italic |= span.style.italic;
             s.strike |= span.style.strike;

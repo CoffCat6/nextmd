@@ -8,21 +8,23 @@
 //! "BlockEditor" = 块原型编辑区），同一按键在不同视图派发到各自 action。
 
 mod ime_sandbox;
+mod storage;
 
 use gpui::{
-    App, Application, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
-    prelude::*, px, size,
+    App, Application, Bounds, Entity, Focusable, KeyBinding, PathPromptOptions, TitlebarOptions,
+    WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use ime_sandbox::ImeSandbox;
+use std::path::PathBuf;
 use nmd_ui::block_prototype::{
     Backspace as BlockBackspace, BlockPrototype, Copy as BlockCopy, Cut as BlockCut,
-    DeleteForward as BlockDelete, Down as BlockDown, End as BlockEnd, Enter, Home as BlockHome,
-    Left as BlockLeft, Paste as BlockPaste, Redo as BlockRedo, Right as BlockRight,
-    SelectAll as BlockSelectAll, SelectDown as BlockSelectDown, SelectEnd as BlockSelectEnd,
-    SelectHome as BlockSelectHome, SelectLeft as BlockSelectLeft, SelectRight as BlockSelectRight,
-    SelectUp as BlockSelectUp, SelectWordLeft as BlockSelectWordLeft,
-    SelectWordRight as BlockSelectWordRight, Undo as BlockUndo, Up as BlockUp,
-    WordLeft as BlockWordLeft, WordRight as BlockWordRight,
+    DeleteForward as BlockDelete, Down as BlockDown, EditorEvent, End as BlockEnd, Enter,
+    Home as BlockHome, Left as BlockLeft, New as BlockNew, Open as BlockOpen, Paste as BlockPaste,
+    Redo as BlockRedo, Right as BlockRight, Save as BlockSave, SelectAll as BlockSelectAll,
+    SelectDown as BlockSelectDown, SelectEnd as BlockSelectEnd, SelectHome as BlockSelectHome,
+    SelectLeft as BlockSelectLeft, SelectRight as BlockSelectRight, SelectUp as BlockSelectUp,
+    SelectWordLeft as BlockSelectWordLeft, SelectWordRight as BlockSelectWordRight,
+    Undo as BlockUndo, Up as BlockUp, WordLeft as BlockWordLeft, WordRight as BlockWordRight,
 };
 
 fn main() {
@@ -69,6 +71,9 @@ fn main() {
             KeyBinding::new("ctrl-c", BlockCopy, Some("BlockEditor")),
             KeyBinding::new("ctrl-x", BlockCut, Some("BlockEditor")),
             KeyBinding::new("ctrl-v", BlockPaste, Some("BlockEditor")),
+            KeyBinding::new("ctrl-s", BlockSave, Some("BlockEditor")),
+            KeyBinding::new("ctrl-o", BlockOpen, Some("BlockEditor")),
+            KeyBinding::new("ctrl-n", BlockNew, Some("BlockEditor")),
             // 通用
             KeyBinding::new("ctrl-q", ime_sandbox::Quit, None),
         ]);
@@ -118,18 +123,148 @@ fn main() {
         } else {
             let bounds = Bounds::centered(None, size(px(920.), px(480.)), cx);
             let window = cx
-                .open_window(window_options("NextMD · 块数组原型", bounds), |_, cx| {
+                .open_window(window_options("NextMD", bounds), |_, cx| {
                     cx.new(BlockPrototype::new)
                 })
                 .unwrap();
             window
                 .update(cx, |root, window, cx| window.focus(&root.focus_handle(cx)))
                 .unwrap();
+
+            let root = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+
+            // 启动恢复：存在崩溃快照则载入（对应计划书"每 30s 快照/自动保存"）
+            if let Some(recovery) = storage::load_recovery() {
+                root.update(cx, |view, cx| {
+                    view.set_document(recovery.doc_path.as_deref(), &recovery.content, cx);
+                    view.set_note(Some("已从崩溃快照恢复".into()), cx);
+                });
+            }
+
+            // 编辑器事件 → app 层持久化
+            cx.subscribe(&root, |root, event: &EditorEvent, cx| match event {
+                EditorEvent::AutosaveDue => autosave_now(&root, cx),
+                EditorEvent::SaveRequested => save_document(&root, cx),
+                EditorEvent::OpenRequested => open_document(&root, cx),
+                EditorEvent::NewRequested => new_document(&root, cx),
+            })
+            .detach();
         }
 
         cx.activate(true);
         cx.on_action(|_: &ime_sandbox::Quit, cx| cx.quit());
     });
+}
+
+// ---------------------------------------------------------------------------
+// 文件持久化（计划书 4.3：临时文件 + rename 原子写盘；自动保存防抖 800ms）
+// ---------------------------------------------------------------------------
+
+/// 自动保存：恢复快照总是写；有路径时同步原子写盘（后台线程）。
+fn autosave_now(root: &Entity<BlockPrototype>, cx: &mut App) {
+    root.update(cx, |view, cx| {
+        let content = view.content();
+        let path = view.path().map(|p| p.to_path_buf());
+        cx.background_executor()
+            .spawn(async move {
+                let _ = storage::write_recovery(path.as_deref(), &content);
+                if let Some(path) = &path {
+                    let _ = storage::save_atomic(path, &content);
+                }
+            })
+            .detach();
+        view.set_saved(cx);
+    });
+}
+
+/// 显式保存（Ctrl+S）：有路径直接写，无路径走另存为对话框。
+fn save_document(root: &Entity<BlockPrototype>, cx: &mut App) {
+    let saved = root.update(cx, |view, _| {
+        let content = view.content();
+        let path = view.path().map(|p| p.to_path_buf());
+        path.map(|path| (path, content))
+    });
+    match saved {
+        Some((path, content)) => finish_save(root, cx, path, content),
+        None => prompt_save_as(root, cx),
+    }
+}
+
+fn finish_save(root: &Entity<BlockPrototype>, cx: &mut App, path: PathBuf, content: String) {
+    let result = storage::save_atomic(&path, &content);
+    match result {
+        Ok(()) => {
+            let _ = storage::push_recent(&path);
+            storage::clear_recovery(); // 已落盘，快照不再需要
+            root.update(cx, |view, cx| view.set_path(path, cx));
+        }
+        Err(err) => eprintln!("保存失败：{err}"),
+    }
+}
+
+/// 另存为：对话框选路径 → 原子写盘 → 记入最近文件。
+fn prompt_save_as(root: &Entity<BlockPrototype>, cx: &mut App) {
+    let root = root.clone();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let receiver = cx.prompt_for_new_path(&home, Some("未命名.md"));
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(path))) = receiver.await {
+            let Ok(content) = root.update(cx, |view, _| view.content()) else {
+                return;
+            };
+            if let Err(err) = storage::save_atomic(&path, &content) {
+                eprintln!("保存失败：{err}");
+                return;
+            }
+            let _ = storage::push_recent(&path);
+            storage::clear_recovery();
+            if let Err(err) = root.update(cx, |view, cx| view.set_path(path, cx)) {
+                eprintln!("保存后更新视图失败：{err}");
+            }
+        }
+    })
+    .detach();
+}
+
+/// 打开：对话框选文件 → 读入 → 替换文档 → 记入最近文件。
+fn open_document(root: &Entity<BlockPrototype>, cx: &mut App) {
+    let root = root.clone();
+    let receiver = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("打开 Markdown 文档".into()),
+    });
+    cx.spawn(async move |cx| {
+        let picked = receiver.await.ok().and_then(|r| r.ok()).and_then(|ps| ps);
+        let Some(path) = picked.and_then(|paths| paths.into_iter().next()) else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                let restored = root.update(cx, |view, cx| {
+                    view.set_document(Some(&path), &content, cx);
+                    view.set_note(None, cx);
+                });
+                if restored.is_ok() {
+                    let _ = storage::push_recent(&path);
+                }
+            }
+            Err(err) => eprintln!("打开失败：{err}"),
+        }
+    })
+    .detach();
+}
+
+/// 新建：替换为空文档并清除恢复快照。
+fn new_document(root: &Entity<BlockPrototype>, cx: &mut App) {
+    root.update(cx, |view, cx| {
+        view.set_document(None, "", cx);
+        view.set_note(None, cx);
+    });
+    storage::clear_recovery();
 }
 
 fn window_options(title: &'static str, bounds: Bounds<gpui::Pixels>) -> WindowOptions {

@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn selection_movement_extend_and_collapse() {
-        let mut doc = Document::from_markdown("甲乙\n丙丁");
+        let doc = Document::from_markdown("甲乙\n丙丁");
         let mut sel = Selection::collapsed(0);
         move_right(&doc, &mut sel, true);
         move_right(&doc, &mut sel, true);
