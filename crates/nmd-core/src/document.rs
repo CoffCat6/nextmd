@@ -29,6 +29,15 @@ pub struct BlockInfo {
 pub struct Document {
     text: Rope,
     blocks: Vec<BlockInfo>,
+    /// 每块的内容版本：blocks[i] 最后一次内容变更时的编辑代次。
+    /// 块随窗口平移时 revision 不变（内容未变）；重解析窗口内的新块
+    /// 取当前代次。渲染层据此做按块缓存失效（Phase 1，见路线文档）。
+    block_revisions: Vec<u64>,
+    /// 全局编辑代次：每次 insert/delete +1。渲染层据此重建
+    /// 行高表/大纲等派生缓存（O(1) 脏检测）。
+    edit_epoch: u64,
+    /// 字数缓存（不含空白；insert/delete 增量维护）。
+    char_count: usize,
 }
 
 impl Default for Document {
@@ -42,7 +51,15 @@ impl Document {
     pub fn from_markdown(text: &str) -> Self {
         let text = Rope::from_str(text);
         let blocks = Self::build_blocks(&text);
-        Self { text, blocks }
+        let block_revisions = vec![0; blocks.len()];
+        let char_count = text.chars().filter(|c| !c.is_whitespace()).count();
+        Self {
+            text,
+            blocks,
+            block_revisions,
+            edit_epoch: 0,
+            char_count,
+        }
     }
 
     fn build_blocks(text: &Rope) -> Vec<BlockInfo> {
@@ -62,9 +79,23 @@ impl Document {
         self.text.to_string()
     }
 
-    /// 字数（不含空白字符；状态栏统计用）。
+    /// 字数（不含空白字符；状态栏统计用。缓存值，insert/delete 增量维护，
+    /// 渲染层每帧读取不再触发全文扫描）。
     pub fn char_count(&self) -> usize {
-        self.text.chars().filter(|c| !c.is_whitespace()).count()
+        self.char_count
+    }
+
+    /// 全局编辑代次（每次 insert/delete +1；渲染层脏检测用）。
+    pub fn edit_epoch(&self) -> u64 {
+        self.edit_epoch
+    }
+
+    /// 块 i 的内容版本（与 edit_epoch 同源；按块缓存失效用）。
+    pub fn block_revision(&self, index: usize) -> u64 {
+        self.block_revisions
+            .get(index)
+            .copied()
+            .unwrap_or(self.edit_epoch)
     }
 
     pub fn len_bytes(&self) -> usize {
@@ -185,6 +216,8 @@ impl Document {
 
     /// 在 offset 处插入文本，返回插入的结束偏移。
     pub fn insert(&mut self, offset: usize, text: &str) -> usize {
+        self.edit_epoch += 1;
+        self.char_count += text.chars().filter(|c| !c.is_whitespace()).count();
         let char_offset = self.text.byte_to_char(offset);
         self.text.insert(char_offset, text);
         self.reparse_around(offset, text.len() as isize);
@@ -193,7 +226,11 @@ impl Document {
 
     /// 删除字节区间，返回被删除的文本（供事务记录逆操作）。
     pub fn delete(&mut self, range: Range<usize>) -> String {
+        self.edit_epoch += 1;
         let removed = self.text_slice(range.clone());
+        self.char_count = self
+            .char_count
+            .saturating_sub(removed.chars().filter(|c| !c.is_whitespace()).count());
         let start = self.text.byte_to_char(range.start);
         let end = self.text.byte_to_char(range.end);
         self.text.remove(start..end);
@@ -212,6 +249,7 @@ impl Document {
     fn reparse_around(&mut self, offset: usize, delta: isize) {
         if self.text.len_bytes() == 0 {
             self.blocks.clear();
+            self.block_revisions.clear();
             return;
         }
         let len = self.text.len_bytes();
@@ -252,31 +290,82 @@ impl Document {
     ) {
         if self.blocks.is_empty() {
             self.blocks = Self::build_blocks(&self.text);
+            self.block_revisions = vec![self.edit_epoch; self.blocks.len()];
             return;
         }
         let len = self.text.len_bytes();
         let lo = lo.min(self.blocks.len() - 1);
-        let hi = hi.min(self.blocks.len() - 1);
+        let mut hi = hi.min(self.blocks.len() - 1);
         let start = window_start.min(self.blocks[lo].start);
         // 旧块边界随编辑平移后再取并集（插入把块尾推远、删除把它拉近）
         let shifted_end = (self.blocks[hi].end as isize + delta).clamp(0, len as isize) as usize;
-        let end = shifted_end.max(window_end).min(len);
+        let mut end = shifted_end.max(window_end).min(len);
+
+        let to_blocks = |start: usize, window: &str| {
+            parser::parse_blocks(window)
+                .into_iter()
+                .map(|(range, kind)| BlockInfo {
+                    start: start + range.start,
+                    end: start + range.end,
+                    kind,
+                })
+                .collect::<Vec<BlockInfo>>()
+        };
         let window = self.text_slice(start..end);
-        let mut parsed: Vec<BlockInfo> = parser::parse_blocks(&window)
-            .into_iter()
-            .map(|(range, kind)| BlockInfo {
-                start: start + range.start,
-                end: start + range.end,
-                kind,
-            })
-            .collect();
+        let mut parsed = to_blocks(start, &window);
+
+        // 未闭合围栏向下吞并：窗口末块若是未闭合的 CodeBlock，其后全部
+        // 文本都属于该代码块（围栏只会向下传播）——把 hi 扩到末块并延伸
+        // 窗口到文末重新解析，否则窗口外的旧块会成为吞并残留。
+        if let Some(last) = parsed.last()
+            && matches!(last.kind, BlockKind::CodeBlock { .. })
+        {
+            let block_text = &window[last.start - start..last.end - start];
+            let closed = block_text
+                .rsplit('\n')
+                .next()
+                .is_some_and(parser::is_closing_fence);
+            if !closed {
+                hi = self.blocks.len() - 1;
+                if end < len {
+                    end = len;
+                    let window = self.text_slice(start..end);
+                    parsed = to_blocks(start, &window);
+                }
+            }
+        }
+
         let parsed_len = parsed.len();
         splice_replace(&mut self.blocks, lo, hi, &mut parsed);
+        // 新块取当前代次；窗口外旧块 revision 随 splice 平移保持不变
+        self.block_revisions
+            .splice(lo..=hi, vec![self.edit_epoch; parsed_len]);
         // 窗口外的旧块结构未变，仅随文本整体平移；
         // splice 后它们从 lo + parsed_len 处开始
         for block in &mut self.blocks[lo + parsed_len..] {
             block.start = (block.start as isize + delta).clamp(0, len as isize) as usize;
             block.end = (block.end as isize + delta).clamp(0, len as isize) as usize;
+        }
+        // 防御性修复：窗口解析可能吞并了窗口外旧块（如围栏吸收），
+        // 平移后的残留块须收回前一块之后，区间重叠属于映射损坏。
+        let tail_start = lo + parsed_len;
+        if tail_start > 0 {
+            let mut write = tail_start;
+            let mut prev_end = self.blocks[tail_start - 1].end;
+            for read in tail_start..self.blocks.len() {
+                if self.blocks[read].end <= prev_end {
+                    continue; // 整块被吞并：丢弃
+                }
+                if self.blocks[read].start < prev_end {
+                    self.blocks[read].start = prev_end;
+                }
+                prev_end = self.blocks[read].end;
+                self.blocks.swap(write, read);
+                self.block_revisions.swap(write, read);
+                write += 1;
+            }
+            self.blocks.truncate(write);
+            self.block_revisions.truncate(write);
         }
     }
 
@@ -446,6 +535,109 @@ mod tests {
         doc.delete(0..3); // 删掉 "## "
         doc.insert(doc.len_bytes(), "尾巴");
         doc.delete(0..1); // 删掉 "#"，标题降级为段落
+        doc.check_invariants();
+    }
+
+    // ---- 围栏的向下传播（增量窗口 bug 回归，见 docs/现状分析与重构路线.md F1/F2）----
+
+    #[test]
+    fn delete_closing_fence_absorbs_following_blocks() {
+        let mut doc = Document::from_markdown("A\n\n```\nB\n```\nC\n\nD");
+        // 删除关闭围栏行 → 其后文本全部并入未闭合代码块
+        doc.delete(9..13);
+        doc.check_invariants();
+        assert_eq!(
+            kinds(&doc),
+            vec![
+                BlockKind::Paragraph,
+                BlockKind::CodeBlock { info: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn insert_unclosed_fence_absorbs_following_blocks() {
+        let mut doc = Document::from_markdown("甲段\n\n乙段\n\n丙段");
+        // 空行行首插入未闭合围栏 → 乙丙两段全部并入代码块
+        doc.insert(7, "```");
+        doc.check_invariants();
+        assert_eq!(
+            kinds(&doc),
+            vec![
+                BlockKind::Paragraph,
+                BlockKind::CodeBlock { info: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn edit_before_closed_code_block_keeps_map_exact() {
+        // 闭合代码块前的编辑不得误触发吞并扩展（映射须与全文解析一致）
+        let mut doc = Document::from_markdown("甲\n\n```\ncode\n```\n\n乙");
+        doc.insert(0, "前缀");
+        doc.check_invariants();
+        assert_eq!(
+            kinds(&doc),
+            vec![
+                BlockKind::Paragraph,
+                BlockKind::CodeBlock { info: None },
+                BlockKind::Paragraph,
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_opening_fence_degrades_block_to_paragraph() {
+        let mut doc = Document::from_markdown("甲\n\n```\ncode");
+        // 删除开启围栏行（未闭合块）→ 内容行降级为独立段落
+        doc.delete(5..9);
+        doc.check_invariants();
+        assert_eq!(
+            kinds(&doc),
+            vec![BlockKind::Paragraph, BlockKind::Paragraph]
+        );
+    }
+
+    // ---- 渲染层增量缓存支撑（Phase 1，见 docs/现状分析与重构路线.md）----
+
+    #[test]
+    fn edit_epoch_and_char_count_are_incremental() {
+        let mut doc = Document::from_markdown("甲乙丙");
+        let epoch0 = doc.edit_epoch();
+        assert_eq!(doc.char_count(), 3);
+        doc.insert(9, "丁戊"); // +2 字
+        assert_eq!(doc.edit_epoch(), epoch0 + 1);
+        assert_eq!(doc.char_count(), 5);
+        doc.delete(0..3); // 删 "甲"
+        assert_eq!(doc.char_count(), 4);
+        doc.insert(0, "  \n"); // 仅空白：字数不变
+        assert_eq!(doc.char_count(), 4);
+        // 缓存值与全文重扫一致
+        let expected = doc
+            .to_markdown()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .count();
+        assert_eq!(doc.char_count(), expected);
+    }
+
+    #[test]
+    fn block_revisions_track_window_edits() {
+        let mut doc = Document::from_markdown("第一段\n\n第二段\n\n第三段\n\n第四段\n\n第五段");
+        assert!((0..doc.block_count()).all(|i| doc.block_revision(i) == 0));
+        // 编辑第三段：窗口 ±1 内的块 revision 前进，窗外块保持不变
+        let mid = doc.len_bytes() / 2;
+        doc.insert(mid, "插入");
+        let changed: Vec<usize> = (0..doc.block_count())
+            .filter(|&i| doc.block_revision(i) > 0)
+            .collect();
+        assert!(!changed.is_empty());
+        assert_eq!(doc.block_revision(0), 0, "首块在窗口外，revision 不变");
+        let last = doc.block_count() - 1;
+        assert_eq!(doc.block_revision(last), 0, "尾块在窗口外，revision 不变");
+        for &i in &changed {
+            assert!(i > 0 && i < last, "变更块应集中在窗口内：{changed:?}");
+        }
         doc.check_invariants();
     }
 }

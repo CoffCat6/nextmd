@@ -4,13 +4,11 @@
 //! （endpoint/model/key）两组设置。变更即时生效并经
 //! `EditorEvent::SettingsChanged` 持久化到 app 层。
 
-use std::path::PathBuf;
-
 use gpui::{
-    div, font, px, rgb, App, Context, CursorStyle, Entity, FocusHandle, Focusable, MouseButton,
-    MouseDownEvent, Render, Window, WindowBounds, WindowOptions, prelude::*, size,
+    div, px, rgb, App, Context, Entity, FocusHandle, Focusable, MouseButton, MouseDownEvent,
+    Render, Window, WindowBounds, WindowOptions, prelude::*, size,
 };
-use crate::theme::{Theme, ThemeMode, UiSettings, theme_for_mode};
+use crate::theme::{UiSettings, theme_for_mode};
 
 use crate::text_input::TextInput;
 
@@ -125,7 +123,6 @@ impl Render for SettingsWindow {
         let size_value = format!("{:.0} px", self.settings.base_font_size);
 
         let bg = rgb(theme.bg);
-        let surface = rgb(theme.surface);
         let body_bg = rgb(theme.body_bg);
         let fg = rgb(theme.fg);
         let muted = rgb(theme.muted);
@@ -214,9 +211,9 @@ impl Render for SettingsWindow {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(Self::font_size_down),
-                            ),
+                            )
+                            .child("−"),
                     )
-                    .child("−")
                     .child(
                         div()
                             .text_sm()
@@ -233,9 +230,9 @@ impl Render for SettingsWindow {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(Self::font_size_up),
-                            ),
-                    )
-                    .child("＋"),
+                            )
+                            .child("＋"),
+                    ),
             ))
             .child(setting_row(
                 "主题",
@@ -292,9 +289,9 @@ impl Render for SettingsWindow {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(Self::save_ai_settings),
-                            ),
-                    )
-                    .child("保存 AI 设置"),
+                            )
+                            .child("保存 AI 设置"),
+                    ),
             )
     }
 }

@@ -30,9 +30,21 @@ pub fn markdown_to_typst(markdown: &str, image_base: Option<&Path>) -> String {
 
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
     let mut list_depth = 0usize;
-    let mut is_task_item = false;
+    // Start(Item) 已发生但 bullet 未发射（等 TaskListMarker 区分任务项）
+    let mut pending_item = false;
 
     for event in Parser::new_ext(markdown, options) {
+        // 行首 bullet 延迟到任务标记之后发射（pulldown 顺序：Start(Item)
+        // → TaskListMarker → 内容）；任务项用勾选框替代普通 bullet。
+        // flush 落在下一个 Start(Item) 上说明上一项是空项：bullet 独占一行。
+        if pending_item && !matches!(event, Event::TaskListMarker(_)) {
+            pending_item = false;
+            if matches!(event, Event::Start(Tag::Item)) {
+                out.push_str(&format!("{}- \n", list_indent(list_depth)));
+            } else {
+                out.push_str(&item_bullet(list_depth));
+            }
+        }
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
                 let hashes = "=".repeat(level as usize);
@@ -58,22 +70,16 @@ pub fn markdown_to_typst(markdown: &str, image_base: Option<&Path>) -> String {
                 out.push('\n');
             }
             Event::Start(Tag::Item) => {
-                let bullet: String = if is_task_item {
-                    match std::mem::take(&mut is_task_item) {
-                        true => "#box(stroke: 1pt + black, inset: 3pt)[x] ".to_string(),
-                        false => "#box(stroke: 1pt + black, inset: 3pt)[ ] ".to_string(),
-                    }
-                } else if list_depth > 1 {
-                    "  ".repeat(list_depth.saturating_sub(1)) + "- "
-                } else {
-                    "- ".to_string()
-                };
-                out.push_str(&bullet);
+                pending_item = true;
             }
             Event::End(TagEnd::Item) => {}
             Event::TaskListMarker(checked) => {
-                is_task_item = true;
-                let _ = checked; // 每个条目 Start(Item) 时按状态输出框
+                pending_item = false;
+                let mark = if checked { "x" } else { " " };
+                out.push_str(&format!(
+                    "{}#box(stroke: 1pt + black, inset: 3pt)[{mark}] ",
+                    list_indent(list_depth)
+                ));
             }
             Event::Start(Tag::BlockQuote(_)) => out.push_str("#quote["),
             Event::End(TagEnd::BlockQuote(_)) => out.push_str("]\n"),
@@ -113,6 +119,16 @@ pub fn markdown_to_typst(markdown: &str, image_base: Option<&Path>) -> String {
         }
     }
     out
+}
+
+/// 列表项缩进（嵌套层级 → 前导空格）。
+fn list_indent(list_depth: usize) -> String {
+    "  ".repeat(list_depth.saturating_sub(1))
+}
+
+/// 非任务列表项的 bullet（延迟发射；任务项走 TaskListMarker 勾选框分支）。
+fn item_bullet(list_depth: usize) -> String {
+    format!("{}- ", list_indent(list_depth))
 }
 
 /// 转义 typst 标记字符。
@@ -320,5 +336,14 @@ mod tests {
         let pdf = markdown_to_pdf(markdown, None).expect("编译失败");
         assert!(pdf.starts_with(b"%PDF"), "非 PDF 输出");
         assert!(pdf.len() > 1000);
+    }
+
+    #[test]
+    fn task_list_checkboxes_preserve_checked_state() {
+        let src = markdown_to_typst("- [x] 已完成\n- [ ] 待办", None);
+        let first = src.find("#box").expect("缺勾选框");
+        let second = src[first + 4..].find("#box").expect("缺第二个勾选框") + first + 4;
+        assert!(src[first..second].contains("[x]"), "第一项应为已勾选：{src}");
+        assert!(src[second..].contains("[ ]"), "第二项应为未勾选：{src}");
     }
 }

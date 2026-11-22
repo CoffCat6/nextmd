@@ -40,6 +40,7 @@ use nmd_ui::block_prototype::{
     AiContinue as BlockAiContinue, AiPolish as BlockAiPolish,
     ToggleBold as BlockToggleBold, ToggleItalic as BlockToggleItalic, Undo as BlockUndo,
     Up as BlockUp, WordLeft as BlockWordLeft, WordRight as BlockWordRight,
+    TogglePerf as BlockTogglePerf,
 };
 
 fn main() {
@@ -100,6 +101,8 @@ fn main() {
             KeyBinding::new("escape", BlockSearchClose, Some("TextInput")),
             KeyBinding::new("enter", BlockSearchNext, Some("TextInput")),
             KeyBinding::new("shift-enter", BlockSearchPrev, Some("TextInput")),
+            // 帧耗时 overlay（Phase 1 度量）
+            KeyBinding::new("f12", BlockTogglePerf, Some("BlockEditor")),
             // 通用输入组件（搜索/替换框，key context: TextInput）
             KeyBinding::new("backspace", nmd_ui::text_input::Backspace, Some("TextInput")),
             KeyBinding::new("delete", nmd_ui::text_input::Delete, Some("TextInput")),
@@ -121,6 +124,15 @@ fn main() {
         ]);
 
         let ime_mode = std::env::var_os("NMD_VIEW").is_some_and(|v| v == "ime");
+
+        // syntect 语法集后台预热：首个代码块渲染不再一次性加载 100+ 语法
+        // （原懒加载在编辑器内首次出现代码块时产生可感知卡顿）
+        cx.background_executor()
+            .spawn(async {
+                let _ = nmd_ui::block_prototype::syntax_set();
+                let _ = nmd_ui::block_prototype::theme_set();
+            })
+            .detach();
 
         if ime_mode {
             let bounds = Bounds::centered(None, size(px(880.), px(560.)), cx);
@@ -186,6 +198,19 @@ fn main() {
             // 编辑器事件 → app 层持久化
             cx.subscribe(&root, |root, event: &EditorEvent, cx| match event {
                 EditorEvent::AutosaveDue => autosave_now(&root, cx),
+                EditorEvent::SaveSnapshot { path, content } => {
+                    // 关闭脏标签前的抢救写盘：恢复快照总是写，有路径则保存
+                    let path = path.clone();
+                    let content = content.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = storage::write_recovery(path.as_deref(), &content);
+                            if let Some(path) = &path {
+                                let _ = storage::save_atomic(path, &content);
+                            }
+                        })
+                        .detach();
+                }
                 EditorEvent::SaveRequested => save_document(&root, cx),
                 EditorEvent::OpenRequested => open_document(&root, cx),
                 EditorEvent::NewRequested => new_document(&root, cx),

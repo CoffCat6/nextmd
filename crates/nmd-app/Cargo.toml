@@ -24,6 +24,10 @@ nmd-core.workspace = true
 nmd-ui.workspace = true
 unicode-segmentation = "1"
 
+[dev-dependencies]
+# DOCX 导出测试：解包 zip 校验 document.xml 内容
+zip = { version = "8", default-features = false, features = ["deflate"] }
+
 [package.metadata.deb]
 maintainer = "CoffCat <82816266+CoffCat6@users.noreply.github.com>"
 copyright = "2026, CoffCat"

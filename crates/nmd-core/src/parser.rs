@@ -289,7 +289,8 @@ fn opening_fence(trimmed: &str, indent: usize) -> Option<&str> {
     (fence_char == '~' || !info.contains('`')).then_some(info.trim())
 }
 
-fn is_closing_fence(line: &str) -> bool {
+/// 行是否为围栏关闭行（document 增量重解析判断未闭合代码块用）。
+pub fn is_closing_fence(line: &str) -> bool {
     let trimmed = line.trim_matches([' ', '\t']);
     let fence_char = match trimmed.chars().next() {
         Some(c @ ('`' | '~')) => c,
@@ -504,7 +505,6 @@ mod tests {
     #[test]
     fn table_with_following_paragraph() {
         let text = "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n正文段落";
-        let blocks = parse_blocks(text);
         assert_eq!(
             kinds(text),
             vec![
