@@ -25,7 +25,7 @@ use nmd_ui::block_prototype::{
     ExportHtml as BlockExportHtml, ExportPdf as BlockExportPdf,
     SearchClose as BlockSearchClose,
     SearchNext as BlockSearchNext, SearchOpen as BlockSearchOpen,
-    SearchPrev as BlockSearchPrev,
+    CloseTab as BlockCloseTab, OpenFolder as BlockOpenFolder, SearchPrev as BlockSearchPrev,
     Backspace as BlockBackspace, BlockPrototype, Copy as BlockCopy, Cut as BlockCut,
     DeleteForward as BlockDelete, Down as BlockDown, EditorEvent, End as BlockEnd, Enter,
     Home as BlockHome, Left as BlockLeft, New as BlockNew, Open as BlockOpen, Paste as BlockPaste,
@@ -84,6 +84,8 @@ fn main() {
             KeyBinding::new("ctrl-b", BlockToggleBold, Some("BlockEditor")),
             KeyBinding::new("ctrl-i", BlockToggleItalic, Some("BlockEditor")),
             KeyBinding::new("ctrl-shift-e", BlockExportHtml, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-o", BlockOpenFolder, Some("BlockEditor")),
+            KeyBinding::new("ctrl-w", BlockCloseTab, Some("BlockEditor")),
             KeyBinding::new("ctrl-shift-p", BlockExportPdf, Some("BlockEditor")),
             KeyBinding::new("ctrl-f", BlockSearchOpen, Some("BlockEditor")),
             KeyBinding::new("escape", BlockSearchClose, Some("BlockEditor")),
@@ -179,7 +181,19 @@ fn main() {
                 EditorEvent::SaveRequested => save_document(&root, cx),
                 EditorEvent::OpenRequested => open_document(&root, cx),
                 EditorEvent::NewRequested => new_document(&root, cx),
-                EditorEvent::OpenPath(path) => load_document_path(&root.clone(), cx, path.clone()),
+                EditorEvent::OpenPath(path) => {
+                    // 已打开的文档进新标签（保留当前标签状态）
+                    let content = std::fs::read_to_string(path.as_path()).ok();
+                    if let Some(content) = content {
+                        root.update(cx, |view, cx| {
+                            view.new_tab_with(Some(path.as_path()), &content, cx);
+                            view.set_note(None, cx);
+                        });
+                        let _ = storage::push_recent(path.as_path());
+                        refresh_recents(&root, cx);
+                    }
+                }
+                EditorEvent::OpenFolder => open_folder(&root, cx),
                 EditorEvent::ExportHtml => export_html(&root, cx),
                 EditorEvent::ExportPdf => export_pdf(&root, cx),
                 EditorEvent::SettingsChanged => {
@@ -298,18 +312,59 @@ fn prompt_save_as(root: &Entity<BlockPrototype>, cx: &mut App) {
     .detach();
 }
 
-/// 读取文档并替换视图内容，记入最近文件并刷新面板（同步上下文）。
-fn load_document_path(root: &Entity<BlockPrototype>, cx: &mut App, path: PathBuf) {
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            root.update(cx, |view, cx| {
-                view.set_document(Some(&path), &content, cx);
-                view.set_note(None, cx);
-            });
-            let _ = storage::push_recent(&path);
-            refresh_recents(root, cx);
+/// 打开工作区文件夹：收集递归 .md 文件（上限 200，深度 4）。
+fn open_folder(root: &Entity<BlockPrototype>, cx: &mut App) {
+    let root = root.clone();
+    let receiver = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("选择工作区文件夹".into()),
+    });
+    cx.spawn(async move |cx| {
+        let Some(dir) = receiver
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .and_then(|paths| paths.into_iter().next())
+        else {
+            return;
+        };
+        let mut files = Vec::new();
+        collect_markdown_files(&dir, 0, &mut files);
+        if files.len() > 200 {
+            files.truncate(200);
         }
-        Err(err) => eprintln!("打开失败：{err}"),
+        root.update(cx, |view, cx| view.set_workspace(dir, files, cx))
+            .ok();
+    })
+    .detach();
+}
+
+fn collect_markdown_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 || out.len() >= 200 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            if name.as_deref() == Some(".git") || name.as_deref() == Some("target") {
+                continue;
+            }
+            collect_markdown_files(&path, depth + 1, out);
+        } else if path.extension().map(|e| e == "md").unwrap_or(false) {
+            out.push(path);
+            if out.len() >= 200 {
+                return;
+            }
+        }
     }
 }
 

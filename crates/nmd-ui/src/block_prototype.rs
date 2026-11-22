@@ -11,6 +11,7 @@
 //! 行内解析经 nmd-core::inline（pulldown-cmark），按块缓存、编辑时失效。
 
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     rgba,
@@ -24,7 +25,6 @@ use nmd_core::{
     BlockKind, Document, InlineSpan, InlineStyle, RenderedInline, inline::parse_inline, parser,
 };
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use crate::text_input::TextInput;
 use crate::theme::{Theme, UiSettings, theme_for_mode};
@@ -38,7 +38,7 @@ actions!(
         SelectHome, SelectEnd, SelectWordLeft, SelectWordRight, SelectAll,
         Copy, Cut, Paste, Undo, Redo, Save, Open, New, ToggleBold, ToggleItalic, ExportHtml,
         TogglePreview, SearchOpen, SearchNext, SearchPrev, SearchClose, ReplaceCurrent,
-        ReplaceAll, ExportPdf,
+        ReplaceAll, ExportPdf, OpenFolder, CloseTab,
     ]
 );
 
@@ -54,6 +54,8 @@ pub enum EditorEvent {
     NewRequested,
     /// 点击最近文件条目：打开指定路径。
     OpenPath(std::path::PathBuf),
+    /// 打开文件夹（工作区）。
+    OpenFolder,
     /// 导出 HTML（app 层决定路径并写盘）。
     ExportHtml,
     /// 导出 PDF（typst 编译，app 层后台执行）。
@@ -66,6 +68,20 @@ impl gpui::EventEmitter<EditorEvent> for BlockPrototype {}
 
 /// 自动保存防抖窗口（计划书 4.3 / 非功能指标：非正常退出不丢超过 800ms 的输入）。
 const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// 标签快照：切换标签时暂存当前文档状态。
+#[derive(Debug, Clone)]
+pub struct TabSnapshot {
+    pub path: Option<PathBuf>,
+    pub content: String,
+    pub cursor: usize,
+}
+
+/// 工作区 UI 状态（文件夹树/标签面板开关）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceUi {
+    pub show_tree: bool,
+}
 
 // ---------------------------------------------------------------------------
 // 代码块语法高亮（syntect，纯 Rust fancy-regex 后端）
@@ -189,8 +205,18 @@ pub struct BlockPrototype {
     show_outline: bool,
     /// 设置面板展开中。
     show_settings: bool,
+    /// 工作区文件夹（None = 未打开）。
+    workspace_dir: Option<PathBuf>,
+    /// 工作区内的 .md 文件（app 层注入）。
+    workspace_files: Vec<PathBuf>,
+    /// 多标签快照（路径 + 内容 + 光标；快照式切换，撤销栈不跨标签保留）。
+    tabs: Vec<TabSnapshot>,
+    /// 当前标签索引。
+    active_tab: usize,
     /// UI 设置（app 层注入/持久化）。
     settings: UiSettings,
+    /// 工作区/标签相关的 UI 状态（面板开关等）。
+    pub workspace: WorkspaceUi,
     /// 双栏预览模式：左编辑态全源码，右渲染态全文。
     preview_mode: bool,
     /// 查找替换栏展开中。
@@ -252,6 +278,11 @@ impl BlockPrototype {
             show_recents: false,
             show_outline: true,
             show_settings: false,
+            workspace_dir: None,
+            workspace_files: Vec::new(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            workspace: WorkspaceUi::default(),
             settings: UiSettings::default(),
             preview_mode: false,
             preview_entries: Vec::new(),
@@ -574,6 +605,14 @@ impl BlockPrototype {
         cx.emit(EditorEvent::ExportPdf);
     }
 
+    fn open_folder_action(&mut self, _: &OpenFolder, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(EditorEvent::OpenFolder);
+    }
+
+    fn close_tab_action(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.close_tab(self.active_tab, cx);
+    }
+
     fn export_pdf_button(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(EditorEvent::ExportPdf);
     }
@@ -642,6 +681,94 @@ impl BlockPrototype {
     }
 
     /// pub 接口：app 层启动时注入设置。
+    /// 打开工作区：注入目录与文件列表。
+    pub fn set_workspace(&mut self, dir: PathBuf, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.workspace_dir = Some(dir);
+        self.workspace_files = files;
+        self.workspace.show_tree = true;
+        cx.notify();
+    }
+
+    pub fn workspace_dir(&self) -> Option<&Path> {
+        self.workspace_dir.as_deref()
+    }
+
+    /// 新建标签：把当前文档快照入栈并切换到新内容。
+    pub fn new_tab_with(&mut self, path: Option<&Path>, content: &str, cx: &mut Context<Self>) {
+        // 快照当前标签
+        let snapshot = TabSnapshot {
+            path: self.path.clone(),
+            content: self.doc.to_markdown(),
+            cursor: self.sel.head.min(self.doc.len_bytes()),
+        };
+        let len = self.tabs.len();
+        if len > 0 {
+            let slot = self.active_tab.min(len - 1);
+            self.tabs[slot] = snapshot;
+        } else {
+            self.tabs.push(snapshot);
+        }
+        self.set_document(path, content, cx);
+        self.tabs.push(TabSnapshot {
+            path: path.map(PathBuf::from),
+            content: content.to_string(),
+            cursor: 0,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        cx.notify();
+    }
+
+    /// 切换标签：快照当前 → 恢复目标。
+    pub fn switch_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        // 快照当前
+        self.tabs[self.active_tab] = TabSnapshot {
+            path: self.path.clone(),
+            content: self.doc.to_markdown(),
+            cursor: self.sel.head.min(self.doc.len_bytes()),
+        };
+        // 恢复目标
+        let target = self.tabs[index].clone();
+        self.set_document(target.path.as_deref(), &target.content, cx);
+        self.sel = Selection::collapsed(target.cursor.min(self.doc.len_bytes()));
+        self.active_tab = index;
+        self.sync_col();
+        cx.notify();
+    }
+
+    /// 关闭标签：移除快照；若只剩一个标签则清空为未命名。
+    pub fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.set_document(None, "", cx);
+            self.active_tab = 0;
+        } else {
+            let next = index.min(self.tabs.len() - 1);
+            self.switch_tab(next, cx);
+        }
+    }
+
+    pub fn tabs(&self) -> &[TabSnapshot] {
+        &self.tabs
+    }
+
+    pub fn active_tab(&self) -> usize {
+        self.active_tab
+    }
+
+    pub fn workspace_files(&self) -> &[PathBuf] {
+        &self.workspace_files
+    }
+
+    pub fn workspace_dir_path(&self) -> Option<&Path> {
+        self.workspace_dir.as_deref()
+    }
+
     pub fn set_settings(&mut self, settings: UiSettings, cx: &mut Context<Self>) {
         self.settings = settings;
         cx.notify();
@@ -1433,7 +1560,7 @@ impl Render for BlockPrototype {
             .children(self.show_recents.then(|| {
                 recents_panel(&theme, &self.recents, cx)
             }))
-            // 编辑区 + 大纲面板（横排；编辑区 flex_1 占剩余宽度）
+            // 编辑区 + 文件夹树 + 大纲面板（横排；编辑区 flex_1 占剩余宽度）
             .child(
                 div()
                     .flex()
@@ -1441,6 +1568,9 @@ impl Render for BlockPrototype {
                     .gap_3()
                     .flex_1()
                     .min_h_0()
+                    .children(self.workspace_dir.as_ref().map(|dir| {
+                        workspace_tree(&theme, dir, &self.workspace_files, cx)
+                    }))
                     .child(
                 div()
                     .flex_1()
@@ -1480,6 +1610,8 @@ impl Render for BlockPrototype {
                     .on_action(cx.listener(Self::new_doc))
                     .on_action(cx.listener(Self::export_html_action))
                     .on_action(cx.listener(Self::export_pdf_action))
+                    .on_action(cx.listener(Self::open_folder_action))
+                    .on_action(cx.listener(Self::close_tab_action))
                     .on_action(cx.listener(Self::toggle_preview_action))
                     .on_action(cx.listener(Self::search_open_action))
                     .on_action(cx.listener(Self::search_next))
@@ -3272,5 +3404,72 @@ fn settings_panel(
             |this, event, window, cx| this.cycle_theme(event, window, cx),
             cx,
         ))
+        .into_any_element()
+}
+
+/// 工作区文件夹树：目录标题 + .md 文件列表（相对路径显示），点击打开。
+fn workspace_tree(
+    theme: &Theme,
+    dir: &Path,
+    files: &[PathBuf],
+    cx: &mut Context<BlockPrototype>,
+) -> gpui::AnyElement {
+    let dir_label = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+
+    let rows: Vec<gpui::AnyElement> = files
+        .iter()
+        .map(|path| {
+            let rel = path
+                .strip_prefix(dir)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+            let depth = rel.matches('/').count() as f32;
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let entry = path.clone();
+            div()
+                .id(SharedString::from(format!("ws-{}", entry.display())))
+                .pl(px(8. + depth * 14.))
+                .pr_2()
+                .py_0p5()
+                .rounded_md()
+                .text_sm()
+                .text_color(rgb(theme.fg))
+                .hover(|style| style.bg(rgb(theme.body_bg)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.open_recent(entry.clone(), cx);
+                    }),
+                )
+                .child(name)
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .w(px(200.))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .p_2()
+        .rounded_md()
+        .bg(rgb(theme.surface))
+        .id("workspace-scroll")
+        .overflow_y_scroll()
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme.muted))
+                .pb_1()
+                .child(format!("📁 {dir_label}")),
+        )
+        .children(rows)
         .into_any_element()
 }
