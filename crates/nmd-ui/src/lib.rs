@@ -11,6 +11,11 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod block_prototype;
-pub mod text_input;
 pub mod settings_window;
+pub mod table_layout;
+pub mod text_input;
 pub mod theme;
+
+pub use block_prototype::{
+    BlockPrototype, ContextMenuKind, EditorEvent, MenuCategory, SubMenuCategory,
+};

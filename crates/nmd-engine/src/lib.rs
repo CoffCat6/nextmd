@@ -23,5 +23,11 @@ pub mod search;
 pub mod selection;
 
 pub use history::{CommandKind, History, RopeEdit};
-pub use search::{find_all, find_next, find_prev, replace_all, replace_current};
+pub use search::{
+    SearchOptions, find_all, find_all_with_options, find_all_with_search, find_next,
+    find_next_with_options, find_next_with_search, find_prev, find_prev_with_options,
+    find_prev_with_search, is_valid_regex, replace_all, replace_all_with_options,
+    replace_all_with_search, replace_current, replace_current_with_options,
+    replace_current_with_search,
+};
 pub use selection::Selection;

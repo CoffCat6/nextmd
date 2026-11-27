@@ -10,12 +10,14 @@ pub enum BlockKind {
     Paragraph,
     /// ATX 标题 `#`–`######`。
     Heading { level: u8 },
-    /// 列表项（每行一项；连续项行在渲染时归组）。
-    ListItem(ListMarker),
+    /// 列表项（每行一项；连续项行在渲染时归组，depth 为缩进层级：0 为顶层）。
+    ListItem { marker: ListMarker, depth: u8 },
     /// 引用块（连续 `>` 行；源文本含 `>` 前缀）。
     Quote,
     /// 围栏代码块（源文本含首尾围栏行）。
     CodeBlock { info: Option<String> },
+    /// 数学公式块（`$$ ... $$`）。
+    MathBlock,
     /// 分割线。
     ThematicBreak,
     /// GFM 表格（源文本含全部行；单元格在渲染时按列切分）。
@@ -45,12 +47,20 @@ pub enum ListMarker {
 }
 
 impl BlockKind {
+    /// 构造顶层列表项（depth = 0）。
+    pub fn list_item(marker: ListMarker) -> Self {
+        BlockKind::ListItem { marker, depth: 0 }
+    }
+
     /// 是否为"行级延续"块：在其末尾按 Enter 时只插入单个换行
     /// （代码块续行、列表新项、引用续行），其余块插入空行分隔。
     pub fn continues_with_newline(&self) -> bool {
         matches!(
             self,
-            BlockKind::ListItem(_) | BlockKind::Quote | BlockKind::CodeBlock { .. }
+            BlockKind::ListItem { .. }
+                | BlockKind::Quote
+                | BlockKind::CodeBlock { .. }
+                | BlockKind::MathBlock
         )
     }
 
@@ -69,7 +79,7 @@ mod tests {
     fn newline_continuation_semantics() {
         assert!(!BlockKind::Paragraph.continues_with_newline());
         assert!(!BlockKind::Heading { level: 1 }.continues_with_newline());
-        assert!(BlockKind::ListItem(ListMarker::Bullet('-')).continues_with_newline());
+        assert!(BlockKind::list_item(ListMarker::Bullet('-')).continues_with_newline());
         assert!(BlockKind::Quote.continues_with_newline());
         assert!(BlockKind::CodeBlock { info: None }.continues_with_newline());
         assert!(!BlockKind::ThematicBreak.continues_with_newline());

@@ -14,6 +14,10 @@ use nmd_core::Document;
 
 /// 同类型命令的成组时间窗。
 const GROUP_WINDOW: Duration = Duration::from_millis(800);
+/// 撤销栈事务数量上限，避免长时间会话内存无界增长。
+const MAX_UNDO_TXS: usize = 1000;
+/// 撤销栈文本字节上限（64 MB）。
+const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
 
 /// 命令类型（成组依据）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,8 +31,14 @@ pub enum CommandKind {
 /// 单条文本编辑（前向）。删除记录被删文本，逆操作因此自包含。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RopeEdit {
-    Insert { at: usize, text: String },
-    Delete { range: std::ops::Range<usize>, text: String },
+    Insert {
+        at: usize,
+        text: String,
+    },
+    Delete {
+        range: std::ops::Range<usize>,
+        text: String,
+    },
 }
 
 impl RopeEdit {
@@ -63,8 +73,19 @@ pub struct Transaction {
     edits: Vec<RopeEdit>,
 }
 
+impl Transaction {
+    fn byte_size(&self) -> usize {
+        self.edits
+            .iter()
+            .map(|e| match e {
+                RopeEdit::Insert { text, .. } | RopeEdit::Delete { text, .. } => text.len(),
+            })
+            .sum()
+    }
+}
+
 /// 撤销栈。
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct History {
     /// 撤销栈（同 crate 的 search 模块也需操作事务）。
     pub(crate) undo: Vec<Transaction>,
@@ -94,7 +115,21 @@ impl History {
             (true, Some(tx)) => tx.edits.extend(edits),
             _ => self.undo.push(Transaction { edits }),
         }
+        self.enforce_budget();
         self.last_group = Some((kind, now));
+    }
+
+    /// 超出事务数或字节预算时从栈底淘汰最旧事务（至少保留最新 1 条）。
+    fn enforce_budget(&mut self) {
+        if self.undo.len() > MAX_UNDO_TXS {
+            let excess = self.undo.len() - MAX_UNDO_TXS;
+            self.undo.drain(..excess);
+        }
+        let mut total: usize = self.undo.iter().map(Transaction::byte_size).sum();
+        while total > MAX_UNDO_BYTES && self.undo.len() > 1 {
+            let removed = self.undo.remove(0);
+            total = total.saturating_sub(removed.byte_size());
+        }
     }
 
     /// 撤销一个事务，返回新的光标锚点。
@@ -232,5 +267,19 @@ mod tests {
         assert_eq!(doc.to_markdown(), "一段");
         assert_eq!(doc.block_count(), 1);
         doc.check_invariants();
+    }
+
+    #[test]
+    fn undo_stack_respects_max_transaction_cap() {
+        let mut doc = Document::from_markdown("");
+        let mut hist = History::new();
+        let mut sel = Selection::collapsed(0);
+        let base = Instant::now();
+        for i in 0..(MAX_UNDO_TXS + 50) {
+            // 相邻编辑间隔超过 GROUP_WINDOW，产生独立事务
+            let ts = base + Duration::from_millis((i as u64 + 1) * 1000);
+            crate::commands::insert_text(&mut doc, &mut sel, &mut hist, "a", ts);
+        }
+        assert_eq!(hist.undo.len(), MAX_UNDO_TXS);
     }
 }

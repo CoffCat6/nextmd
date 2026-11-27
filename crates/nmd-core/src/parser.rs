@@ -37,6 +37,18 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
             continue;
         }
 
+        // 数学公式块内：等待独立 `$$` 关闭行
+        if let Some((_, BlockKind::MathBlock)) = &open {
+            if is_closing_math(line) {
+                close_open(&mut blocks, &mut open, line_end);
+            }
+            if line_end == text.len() {
+                break;
+            }
+            line_start = line_end + 1;
+            continue;
+        }
+
         // 只裁行首：行尾空白不能参与分类（"- " 是空列表项，不是 "-"）
         let trimmed = line.trim_start_matches([' ', '\t']);
         let indent = line.len() - trimmed.len();
@@ -44,12 +56,24 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
         if trimmed.is_empty() {
             // 空行：结束段落等开着的块，自身不产生块
             close_before(&mut blocks, &mut open, line_start);
+        } else if let Some(level) = setext_heading_level(trimmed)
+            && matches!(&open, Some((_, BlockKind::Paragraph)))
+        {
+            // Setext 标题：紧接在段落后的 === / --- 行将整段升级为 H1 / H2
+            let (start, _) = open.take().unwrap();
+            blocks.push((start..line_end, BlockKind::Heading { level }));
         } else if let Some(level) = heading_level(trimmed) {
             close_before(&mut blocks, &mut open, line_start);
             blocks.push((line_start..line_end, BlockKind::Heading { level }));
         } else if is_thematic_break(trimmed) {
             close_before(&mut blocks, &mut open, line_start);
             blocks.push((line_start..line_end, BlockKind::ThematicBreak));
+        } else if is_single_line_math(trimmed) {
+            close_before(&mut blocks, &mut open, line_start);
+            blocks.push((line_start..line_end, BlockKind::MathBlock));
+        } else if is_opening_math(trimmed, indent) {
+            close_before(&mut blocks, &mut open, line_start);
+            open = Some((line_start, BlockKind::MathBlock));
         } else if let Some(info) = opening_fence(trimmed, indent) {
             close_before(&mut blocks, &mut open, line_start);
             open = Some((
@@ -65,9 +89,10 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
                 // 开着的块若只覆盖表头行（表头曾被当段落开启）→ 吸收进表格；
                 // 否则在表头之前关闭
                 if let Some((start, kind)) = open.take()
-                    && start < header_start {
-                        blocks.push((start..header_start.saturating_sub(1), kind));
-                    }
+                    && start < header_start
+                {
+                    blocks.push((start..header_start.saturating_sub(1), kind));
+                }
                 open = None;
                 let table_start = header_start;
                 let mut table_end = line_end;
@@ -99,9 +124,9 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
                     open = Some((line_start, BlockKind::Quote));
                 }
             }
-        } else if let Some((marker, _)) = list_marker(trimmed) {
+        } else if let Some((marker, depth, _)) = list_item_prefix(line) {
             close_before(&mut blocks, &mut open, line_start);
-            blocks.push((line_start..line_end, BlockKind::ListItem(marker)));
+            blocks.push((line_start..line_end, BlockKind::ListItem { marker, depth }));
         } else if let Some((alt, url)) = standalone_image(trimmed) {
             close_before(&mut blocks, &mut open, line_start);
             blocks.push((line_start..line_end, BlockKind::Image { alt, url }));
@@ -168,16 +193,14 @@ fn is_table_delimiter(trimmed: &str) -> bool {
         .filter(|seg| !seg.is_empty())
         .collect();
     !segments.is_empty()
-        && segments
-            .iter()
-            .all(|seg| {
-                let body = seg
-                    .strip_prefix(':')
-                    .unwrap_or(seg)
-                    .strip_suffix(':')
-                    .unwrap_or(seg);
-                !body.is_empty() && body.bytes().all(|b| b == b'-')
-            })
+        && segments.iter().all(|seg| {
+            let body = seg
+                .strip_prefix(':')
+                .unwrap_or(seg)
+                .strip_suffix(':')
+                .unwrap_or(seg);
+            !body.is_empty() && body.bytes().all(|b| b == b'-')
+        })
 }
 
 /// 分隔行 → 各列对齐。
@@ -200,9 +223,7 @@ fn prev_line_start(text: &str, line_start: usize) -> usize {
     if line_start == 0 {
         return 0;
     }
-    text[..line_start - 1]
-        .rfind('\n')
-        .map_or(0, |pos| pos + 1)
+    text[..line_start - 1].rfind('\n').map_or(0, |pos| pos + 1)
 }
 
 /// 表头行判定：含 '|' 且不是分隔行本身。
@@ -212,16 +233,14 @@ fn header_line_is_table(line: &str) -> bool {
 }
 
 /// 从分隔行尾推进，收编所有以 '|' 开头的表体行，返回新行首并更新表尾。
-fn advance_after_delimiter(
-    text: &str,
-    mut cursor: usize,
-    table_end: &mut usize,
-) -> usize {
+fn advance_after_delimiter(text: &str, mut cursor: usize, table_end: &mut usize) -> usize {
     loop {
         if cursor >= text.len() {
             return cursor;
         }
-        let line_end = text[cursor..].find('\n').map_or(text.len(), |pos| cursor + pos);
+        let line_end = text[cursor..]
+            .find('\n')
+            .map_or(text.len(), |pos| cursor + pos);
         let line = &text[cursor..line_end];
         if !line.trim_start_matches([' ', '\t']).starts_with('|') {
             return cursor;
@@ -300,12 +319,82 @@ pub fn is_closing_fence(line: &str) -> bool {
     run >= 3 && trimmed[run..].trim().is_empty()
 }
 
-/// 识别行首列表项标记，返回（标记, 前缀字节数）。
-/// 前缀含标记与其后的单个空格，如 "- "、"1. "、"- [x] "。
-pub fn list_item_prefix(line: &str) -> Option<(ListMarker, usize)> {
-    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-    let (marker, consumed) = list_marker(&line[indent..])?;
-    Some((marker, indent + consumed))
+/// Setext 标题下划线行：`===+` → H1，`---+` → H2（至少 1 个 `=` 或 `---` 仅在前接段落时生效）。
+fn setext_heading_level(trimmed: &str) -> Option<u8> {
+    let trimmed = trimmed.trim_end_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b == b'=') {
+        Some(1)
+    } else if trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'-') {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn is_single_line_math(trimmed: &str) -> bool {
+    let trimmed = trimmed.trim_end_matches([' ', '\t']);
+    trimmed.len() > 4 && trimmed.starts_with("$$") && trimmed.ends_with("$$")
+}
+
+fn is_opening_math(trimmed: &str, indent: usize) -> bool {
+    indent <= 3 && trimmed.trim_end_matches([' ', '\t']) == "$$"
+}
+
+/// 行是否为 `$$` 数学公式块关闭行。
+pub fn is_closing_math(line: &str) -> bool {
+    line.trim_matches([' ', '\t']) == "$$"
+}
+
+/// 识别行首列表项标记，返回（标记, 嵌套深度, 前缀字节数）。
+/// 前缀含缩进、标记与其后的单个空格，如 "- "、"  * "、"    1. "、"- [x] "。
+pub fn list_item_prefix(line: &str) -> Option<(ListMarker, u8, usize)> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let indent = line.len() - trimmed.len();
+    let (marker, consumed) = list_marker(trimmed)?;
+    let mut spaces = 0;
+    for c in line[..indent].chars() {
+        if c == '\t' {
+            spaces += 2;
+        } else if c == ' ' {
+            spaces += 1;
+        }
+    }
+    let depth = ((spaces / 2).min(8)) as u8;
+    Some((marker, depth, indent + consumed))
+}
+
+/// 将表格行切分为单元格字符串列表，支持转义管道符 `\|`。
+pub fn split_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = inner.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(&next) = chars.peek()
+                && next == '|'
+            {
+                current.push('|');
+                chars.next();
+                continue;
+            }
+            current.push('\\');
+        } else if ch == '|' {
+            cells.push(current.trim().to_string());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    cells.push(current.trim().to_string());
+    cells
 }
 
 /// 识别列表项标记（不含缩进），返回（标记, 消费的前缀字节数）。
@@ -343,8 +432,7 @@ fn task_marker(rest: &str) -> Option<(bool, usize)> {
         _ => return None,
     };
     let rest = chars.as_str().strip_prefix(']')?; // +1
-    rest.starts_with(' ')
-        .then_some((checked, 5)) // 空格+[+状态+]+空格
+    rest.starts_with(' ').then_some((checked, 5)) // 空格+[+状态+]+空格
 }
 
 fn ordered_marker(trimmed: &str) -> Option<(ListMarker, usize)> {
@@ -405,27 +493,54 @@ mod tests {
         assert_eq!(
             kinds(text),
             vec![
-                BlockKind::ListItem(ListMarker::Bullet('-')),
-                BlockKind::ListItem(ListMarker::Bullet('*')),
-                BlockKind::ListItem(ListMarker::Bullet('+')),
-                BlockKind::ListItem(ListMarker::Ordered {
+                BlockKind::list_item(ListMarker::Bullet('-')),
+                BlockKind::list_item(ListMarker::Bullet('*')),
+                BlockKind::list_item(ListMarker::Bullet('+')),
+                BlockKind::list_item(ListMarker::Ordered {
                     number: 1,
                     delimiter: '.'
                 }),
-                BlockKind::ListItem(ListMarker::Ordered {
+                BlockKind::list_item(ListMarker::Ordered {
                     number: 2,
                     delimiter: ')'
                 }),
-                BlockKind::ListItem(ListMarker::Task {
+                BlockKind::list_item(ListMarker::Task {
                     marker: '-',
                     checked: false
                 }),
-                BlockKind::ListItem(ListMarker::Task {
+                BlockKind::list_item(ListMarker::Task {
                     marker: '-',
                     checked: true
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn nested_lists_have_depth() {
+        let text = "- 根项 1\n  - 子项 1.1\n    - 孙项 1.1.1\n- 根项 2";
+        assert_eq!(
+            kinds(text),
+            vec![
+                BlockKind::ListItem {
+                    marker: ListMarker::Bullet('-'),
+                    depth: 0,
+                },
+                BlockKind::ListItem {
+                    marker: ListMarker::Bullet('-'),
+                    depth: 1,
+                },
+                BlockKind::ListItem {
+                    marker: ListMarker::Bullet('-'),
+                    depth: 2,
+                },
+                BlockKind::ListItem {
+                    marker: ListMarker::Bullet('-'),
+                    depth: 0,
+                },
+            ]
+        );
+        doc_check(text);
     }
 
     #[test]
@@ -461,10 +576,7 @@ mod tests {
     #[test]
     fn fence_content_may_contain_hashes_and_blanks() {
         let text = "```\n# 不是标题\n\n空行也是内容\n```";
-        assert_eq!(
-            kinds(text),
-            vec![BlockKind::CodeBlock { info: None }]
-        );
+        assert_eq!(kinds(text), vec![BlockKind::CodeBlock { info: None }]);
     }
 
     #[test]
@@ -474,7 +586,10 @@ mod tests {
         assert_eq!(kinds("____"), vec![BlockKind::ThematicBreak]);
         // 两个 '-' 不是分割线，是空段落行？两个 '-' 无空格 → 非列表（无空格）
         assert_eq!(kinds("--"), vec![BlockKind::Paragraph]);
-        assert_eq!(kinds("- item"), vec![BlockKind::ListItem(ListMarker::Bullet('-'))]);
+        assert_eq!(
+            kinds("- item"),
+            vec![BlockKind::list_item(ListMarker::Bullet('-'))]
+        );
     }
 
     #[test]
@@ -544,14 +659,49 @@ mod tests {
 
     #[test]
     fn list_item_prefix_lengths() {
-        assert_eq!(list_item_prefix("- 买菜"), Some((ListMarker::Bullet('-'), 2)));
-        assert_eq!(list_item_prefix("1. 第一"), Some((ListMarker::Ordered { number: 1, delimiter: '.' }, 3)));
+        assert_eq!(
+            list_item_prefix("- 买菜"),
+            Some((ListMarker::Bullet('-'), 0, 2))
+        );
+        assert_eq!(
+            list_item_prefix("  - 缩进1"),
+            Some((ListMarker::Bullet('-'), 1, 4))
+        );
+        assert_eq!(
+            list_item_prefix("    - 缩进2"),
+            Some((ListMarker::Bullet('-'), 2, 6))
+        );
+        assert_eq!(
+            list_item_prefix("1. 第一"),
+            Some((
+                ListMarker::Ordered {
+                    number: 1,
+                    delimiter: '.'
+                },
+                0,
+                3
+            ))
+        );
         assert_eq!(
             list_item_prefix("- [x] 完成"),
-            Some((ListMarker::Task { marker: '-', checked: true }, 6))
+            Some((
+                ListMarker::Task {
+                    marker: '-',
+                    checked: true
+                },
+                0,
+                6
+            ))
         );
         assert_eq!(list_item_prefix("--"), None);
         assert_eq!(list_item_prefix("正文"), None);
+    }
+
+    #[test]
+    fn table_cell_splitting_with_escaped_pipe() {
+        let line = "| 列一 | 列\\|二含竖线 | 列三 |";
+        let cells = split_table_cells(line);
+        assert_eq!(cells, vec!["列一", "列|二含竖线", "列三"]);
     }
 
     #[test]
@@ -562,5 +712,21 @@ mod tests {
         for (range, kind) in &blocks {
             assert_eq!(&block_kind_of(&text[range.clone()]), kind);
         }
+    }
+
+    #[test]
+    fn setext_headings_and_math_blocks() {
+        let text = "一级标题\n===\n\n二级标题\n---\n\n$$\nE = mc^2\n$$\n\n$$a^2+b^2=c^2$$\n\n---";
+        assert_eq!(
+            kinds(text),
+            vec![
+                BlockKind::Heading { level: 1 },
+                BlockKind::Heading { level: 2 },
+                BlockKind::MathBlock,
+                BlockKind::MathBlock,
+                BlockKind::ThematicBreak,
+            ]
+        );
+        doc_check(text);
     }
 }

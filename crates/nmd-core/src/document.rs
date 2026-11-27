@@ -201,7 +201,9 @@ impl Document {
     /// 行内列（字符数）。
     pub fn col_of(&self, offset: usize) -> usize {
         let line = self.line_of(offset);
-        self.text_slice(self.line_start(line)..offset).chars().count()
+        self.text_slice(self.line_start(line)..offset)
+            .chars()
+            .count()
     }
 
     /// 行首 + 列（字符数）→ 全局偏移；列超出行宽时钳到行尾。
@@ -375,18 +377,35 @@ impl Document {
         let window = self.text_slice(start..end);
         let mut parsed = to_blocks(start, &window);
 
-        // 未闭合围栏向下吞并：窗口末块若是未闭合的 CodeBlock，其后全部
-        // 文本都属于该代码块（围栏只会向下传播）——把 hi 扩到末块并延伸
+        // 未闭合围栏向下吞并：窗口末块若是未闭合的 CodeBlock 或 MathBlock，
+        // 其后全部文本都属于该块（围栏只会向下传播）——把 hi 扩到末块并延伸
         // 窗口到文末重新解析，否则窗口外的旧块会成为吞并残留。
-        if let Some(last) = parsed.last()
-            && matches!(last.kind, BlockKind::CodeBlock { .. })
-        {
-            let block_text = &window[last.start - start..last.end - start];
-            let closed = block_text
-                .rsplit('\n')
-                .next()
-                .is_some_and(parser::is_closing_fence);
-            if !closed {
+        if let Some(last) = parsed.last() {
+            let unclosed = match &last.kind {
+                BlockKind::CodeBlock { .. } => {
+                    let block_text = &window[last.start - start..last.end - start];
+                    !block_text
+                        .rsplit('\n')
+                        .next()
+                        .is_some_and(parser::is_closing_fence)
+                }
+                BlockKind::MathBlock => {
+                    let block_text = &window[last.start - start..last.end - start];
+                    let trimmed = block_text.trim();
+                    let single_line = !block_text.contains('\n')
+                        && trimmed.starts_with("$$")
+                        && trimmed.ends_with("$$")
+                        && trimmed.len() > 4;
+                    let multi_closed = block_text.contains('\n')
+                        && block_text
+                            .rsplit('\n')
+                            .next()
+                            .is_some_and(parser::is_closing_math);
+                    !(single_line || multi_closed)
+                }
+                _ => false,
+            };
+            if unclosed {
                 hi = self.blocks.len() - 1;
                 if end < len {
                     end = len;
@@ -466,7 +485,8 @@ mod tests {
 
     #[test]
     fn from_markdown_and_roundtrip() {
-        let source = "# 标题\n\n段落一\n段落二\n\n- 项 A\n- 项 B\n\n```\ncode\n```\n\n> 引用\n\n---\n";
+        let source =
+            "# 标题\n\n段落一\n段落二\n\n- 项 A\n- 项 B\n\n```\ncode\n```\n\n> 引用\n\n---\n";
         let doc = Document::from_markdown(source);
         assert_eq!(doc.to_markdown(), source);
         assert_eq!(
@@ -474,8 +494,8 @@ mod tests {
             vec![
                 BlockKind::Heading { level: 1 },
                 BlockKind::Paragraph,
-                BlockKind::ListItem(ListMarker::Bullet('-')),
-                BlockKind::ListItem(ListMarker::Bullet('-')),
+                BlockKind::list_item(ListMarker::Bullet('-')),
+                BlockKind::list_item(ListMarker::Bullet('-')),
                 BlockKind::CodeBlock { info: None },
                 BlockKind::Quote,
                 BlockKind::ThematicBreak,
@@ -527,10 +547,7 @@ mod tests {
         let mut doc = Document::from_markdown("```\n第一行\n```");
         // 在代码块内部第一行行尾插入文本（"第一行" = 4..13）
         doc.insert(13, "插入");
-        assert_eq!(
-            kinds(&doc),
-            vec![BlockKind::CodeBlock { info: None }]
-        );
+        assert_eq!(kinds(&doc), vec![BlockKind::CodeBlock { info: None }]);
         assert_eq!(doc.to_markdown(), "```\n第一行插入\n```");
         doc.check_invariants();
     }
@@ -609,10 +626,7 @@ mod tests {
         doc.check_invariants();
         assert_eq!(
             kinds(&doc),
-            vec![
-                BlockKind::Paragraph,
-                BlockKind::CodeBlock { info: None },
-            ]
+            vec![BlockKind::Paragraph, BlockKind::CodeBlock { info: None },]
         );
     }
 
@@ -624,10 +638,7 @@ mod tests {
         doc.check_invariants();
         assert_eq!(
             kinds(&doc),
-            vec![
-                BlockKind::Paragraph,
-                BlockKind::CodeBlock { info: None },
-            ]
+            vec![BlockKind::Paragraph, BlockKind::CodeBlock { info: None },]
         );
     }
 
@@ -700,5 +711,17 @@ mod tests {
             assert!(i > 0 && i < last, "变更块应集中在窗口内：{changed:?}");
         }
         doc.check_invariants();
+    }
+
+    #[test]
+    fn unclosed_math_and_setext_keep_invariants() {
+        let mut doc = Document::from_markdown("甲段\n\n$$\na+b\n$$\n\n乙段");
+        // 删掉关闭 $$ 行 → 末块吞并乙段，不变量必须成立
+        doc.delete(10..13);
+        doc.check_invariants();
+        // Setext 升级与回退
+        let mut doc2 = Document::from_markdown("标题正文\n\n后段");
+        doc2.insert(12, "\n===");
+        doc2.check_invariants();
     }
 }

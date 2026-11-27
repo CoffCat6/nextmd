@@ -11,15 +11,27 @@ use gpui::{
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId,
     InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PaintQuad, Pixels, Point, Render, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, size,
+    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     text_input,
     [
-        Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste,
-        Cut, Copy, Submit,
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        SelectLeft,
+        SelectRight,
+        SelectAll,
+        Home,
+        End,
+        Paste,
+        Cut,
+        Copy,
+        Submit,
+        TabNext,
     ]
 );
 
@@ -28,6 +40,9 @@ pub struct TextInputChanged(pub String);
 
 /// 按下 Enter（搜索确认等场景）。
 pub struct TextInputSubmitted;
+
+/// 按下 Tab（切换输入框焦点）。
+pub struct TextInputTab;
 
 /// 单行输入实体。
 pub struct TextInput {
@@ -40,6 +55,8 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    masked: bool,
+    theme_mode: crate::theme::ThemeMode,
 }
 
 impl TextInput {
@@ -54,7 +71,27 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            masked: false,
+            theme_mode: crate::theme::ThemeMode::System,
         }
+    }
+
+    pub fn set_theme_mode(&mut self, mode: crate::theme::ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        if self.masked != masked {
+            self.masked = masked;
+            cx.notify();
+        }
+    }
+
+    pub fn is_masked(&self) -> bool {
+        self.masked
     }
 
     pub fn content(&self) -> String {
@@ -206,7 +243,16 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        let raw_idx = line.closest_index_for_x(position.x - bounds.left());
+        if self.masked && self.marked_range.is_none() {
+            let char_idx = raw_idx / '•'.len_utf8();
+            return self
+                .content
+                .char_indices()
+                .nth(char_idx)
+                .map_or(self.content.len(), |(b, _)| b);
+        }
+        raw_idx
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -324,7 +370,8 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
         self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
+            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
+                .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
         self.emit_changed(cx);
@@ -345,7 +392,8 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
         self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
+            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
+                .into();
         self.marked_range = if new_text.is_empty() {
             None
         } else {
@@ -402,18 +450,17 @@ impl Focusable for TextInput {
 
 impl EventEmitter<TextInputChanged> for TextInput {}
 impl EventEmitter<TextInputSubmitted> for TextInput {}
+impl EventEmitter<TextInputTab> for TextInput {}
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = matches!(
-            window.appearance(),
-            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        );
-        let (bg, fg, muted, accent) = if dark {
-            (rgb(0x313244), rgb(0xcdd6f4), rgb(0x9399b2), rgb(0x89b4fa))
-        } else {
-            (rgb(0xccd0da), rgb(0x4c4f69), rgb(0x6c6f85), rgb(0x1e66f5))
-        };
+        let theme = crate::theme::theme_for_mode(self.theme_mode, window.appearance());
+        let bg = rgb(theme.body_bg);
+        let border = rgb(theme.overlay);
+        let fg = rgb(theme.fg);
+        let muted = rgb(theme.muted);
+        let accent = rgb(theme.blue);
+        let selection = rgba(theme.selection);
 
         div()
             .flex()
@@ -439,6 +486,8 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .bg(bg)
+            .border_1()
+            .border_color(border)
             .rounded_md()
             .line_height(px(24.))
             .text_size(px(15.))
@@ -452,13 +501,14 @@ impl Render for TextInput {
                         fg,
                         muted,
                         accent,
+                        selection,
                     }),
             )
     }
 }
 
 // ---------------------------------------------------------------------------
-// TextElement：输入内容 + 组词下划线 + 光标
+// TextElement：输入内容 + 选区阴影 + 组词下划线 + 光标
 // ---------------------------------------------------------------------------
 
 struct TextElement {
@@ -466,10 +516,12 @@ struct TextElement {
     fg: gpui::Rgba,
     muted: gpui::Rgba,
     accent: gpui::Rgba,
+    selection: gpui::Rgba,
 }
 
 struct PrepaintState {
     line: Option<ShapedLine>,
+    selection: Option<PaintQuad>,
     cursor: Option<PaintQuad>,
 }
 
@@ -517,13 +569,21 @@ impl Element for TextElement {
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
         let content = input.content.clone();
-        let cursor = input.cursor_offset();
+        let raw_cursor = input.cursor_offset();
         let style = window.text_style();
 
-        let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), self.muted.into())
+        let (display_text, text_color, cursor) = if content.is_empty() {
+            (input.placeholder.clone(), self.muted.into(), 0)
+        } else if input.masked && input.marked_range.is_none() {
+            let char_count = content.chars().count();
+            let before = content[..raw_cursor.min(content.len())].chars().count();
+            (
+                SharedString::from("•".repeat(char_count)),
+                self.fg.into(),
+                before * '•'.len_utf8(),
+            )
         } else {
-            (content, self.fg.into())
+            (content.clone(), self.fg.into(), raw_cursor)
         };
 
         let run = TextRun {
@@ -567,7 +627,35 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
-        let cursor_quad = (input.focus_handle.is_focused(window)).then(|| {
+        let focused = input.focus_handle.is_focused(window);
+        let sel_quad = (!content.is_empty() && !input.selected_range.is_empty()).then(|| {
+            let (s_idx, e_idx) = if input.masked && input.marked_range.is_none() {
+                let s_chars = content[..input.selected_range.start.min(content.len())]
+                    .chars()
+                    .count();
+                let e_chars = content[..input.selected_range.end.min(content.len())]
+                    .chars()
+                    .count();
+                (s_chars * '•'.len_utf8(), e_chars * '•'.len_utf8())
+            } else {
+                (
+                    input.selected_range.start.min(content.len()),
+                    input.selected_range.end.min(content.len()),
+                )
+            };
+            let x0 = line.x_for_index(s_idx);
+            let x1 = line.x_for_index(e_idx);
+            let mut quad = fill(
+                Bounds::new(
+                    point(bounds.left() + x0, bounds.top()),
+                    size((x1 - x0).max(px(0.)), bounds.bottom() - bounds.top()),
+                ),
+                self.selection,
+            );
+            quad.corner_radii = (2.5).into();
+            quad
+        });
+        let cursor_quad = (focused && input.selected_range.is_empty()).then(|| {
             fill(
                 Bounds::new(
                     point(bounds.left() + cursor_pos, bounds.top()),
@@ -578,6 +666,7 @@ impl Element for TextElement {
         });
         PrepaintState {
             line: Some(line),
+            selection: sel_quad,
             cursor: cursor_quad,
         }
     }
@@ -598,8 +687,12 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
+        if let Some(sel) = prepaint.selection.take() {
+            window.paint_quad(sel);
+        }
         let line = prepaint.line.take().unwrap();
-        line.paint(bounds.origin, window.line_height(), window, cx).unwrap();
+        line.paint(bounds.origin, window.line_height(), window, cx)
+            .unwrap();
         if let Some(cursor) = prepaint.cursor.take() {
             window.paint_quad(cursor);
         }

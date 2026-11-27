@@ -6,3 +6,18 @@ license.workspace = true
 description = "NextMD 导出：HTML / PDF(typst) / DOCX"
 
 [dependencies]
+pulldown-cmark = { version = "0.13", default-features = false, features = ["simd", "html"] }
+typst = "0.15"
+typst-layout = "0.15"
+typst-pdf = "0.15"
+typst-svg = "0.15"
+resvg = { version = "0.45", default-features = false }
+ttf-parser = "0.25"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+base64 = "0.22"
+docx-rs = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+[dev-dependencies]
+# DOCX 导出测试：解包 zip 校验 document.xml 内容
+zip = { version = "8", default-features = false, features = ["deflate"] }

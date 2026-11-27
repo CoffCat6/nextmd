@@ -7,5 +7,9 @@
 pub mod commands;
 pub mod provider;
 
-pub use commands::{ai_continue, ai_polish, continue_prompt, polish_prompt};
-pub use provider::{AiConfig, AiError, ChatMessage};
+pub use commands::{
+    ai_continue, ai_continue_cancellable, ai_continue_cancellable_with, ai_custom_cancellable,
+    ai_custom_cancellable_with, ai_polish, ai_polish_cancellable, ai_polish_cancellable_with,
+    continue_prompt, custom_prompt, polish_prompt,
+};
+pub use provider::{AiConfig, AiError, ChatMessage, chat, stream_chat_cancellable};

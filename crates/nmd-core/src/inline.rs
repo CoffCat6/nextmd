@@ -22,6 +22,7 @@ pub struct InlineStyle {
     pub strike: bool,
     pub code: bool,
     pub link: bool,
+    pub highlight: bool,
 }
 
 impl InlineStyle {
@@ -32,6 +33,7 @@ impl InlineStyle {
             strike: self.strike || extra.strike,
             code: self.code || extra.code,
             link: self.link || extra.link,
+            highlight: self.highlight || extra.highlight,
         }
     }
 }
@@ -42,6 +44,7 @@ const BOLD: InlineStyle = InlineStyle {
     strike: false,
     code: false,
     link: false,
+    highlight: false,
 };
 const ITALIC: InlineStyle = InlineStyle {
     bold: false,
@@ -49,6 +52,7 @@ const ITALIC: InlineStyle = InlineStyle {
     strike: false,
     code: false,
     link: false,
+    highlight: false,
 };
 const STRIKE: InlineStyle = InlineStyle {
     bold: false,
@@ -56,6 +60,7 @@ const STRIKE: InlineStyle = InlineStyle {
     strike: true,
     code: false,
     link: false,
+    highlight: false,
 };
 const LINK: InlineStyle = InlineStyle {
     bold: false,
@@ -63,6 +68,7 @@ const LINK: InlineStyle = InlineStyle {
     strike: false,
     code: false,
     link: true,
+    highlight: false,
 };
 const CODE: InlineStyle = InlineStyle {
     bold: false,
@@ -70,6 +76,15 @@ const CODE: InlineStyle = InlineStyle {
     strike: false,
     code: true,
     link: false,
+    highlight: false,
+};
+const HIGHLIGHT: InlineStyle = InlineStyle {
+    bold: false,
+    italic: false,
+    strike: false,
+    code: false,
+    link: false,
+    highlight: true,
 };
 
 /// 源文本字节区间 + 行内样式。
@@ -105,7 +120,11 @@ pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
     let mut rendered = RenderedInline::default();
     let mut stack: Vec<InlineStyle> = vec![InlineStyle::default()];
 
-    for (event, range) in Parser::new_ext(text, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS).into_offset_iter() {
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH
+        | Options::ENABLE_FOOTNOTES;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Strong => {
@@ -150,14 +169,33 @@ pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
                 }
             }
             Event::Text(t) => {
-                let style = *stack.last().unwrap();
+                let base_style = *stack.last().unwrap();
+                if base_style.link || base_style.code {
+                    source_spans.push(InlineSpan {
+                        range: range.clone(),
+                        style: base_style,
+                    });
+                    push_rendered(&mut rendered, &t, range.start, base_style);
+                } else {
+                    emit_text_with_highlights_and_urls(
+                        &mut source_spans,
+                        &mut rendered,
+                        &t,
+                        range.start,
+                        base_style,
+                    );
+                }
+            }
+            Event::FootnoteReference(label) => {
+                let style = stack.last().unwrap().push_style(LINK);
                 source_spans.push(InlineSpan {
                     range: range.clone(),
                     style,
                 });
-                push_rendered(&mut rendered, &t, range.start, style);
+                let display = format!("[^{label}]");
+                push_rendered(&mut rendered, &display, range.start, style);
             }
-            Event::Code(t) => {
+            Event::Code(t) | Event::InlineMath(t) | Event::DisplayMath(t) => {
                 let style = stack.last().unwrap().push_style(CODE);
                 source_spans.push(InlineSpan {
                     range: range.clone(),
@@ -180,6 +218,30 @@ pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
         }
     }
 
+    // 全块级别叠加 Wiki 双链 `[[目标]]`（跨越 pulldown-cmark 对 `[` 的分段事件），避开已有代码/链接
+    for (wiki_range, _) in scan_wiki_links(text) {
+        let overlaps_protected = source_spans.iter().any(|s| {
+            (s.style.code || s.style.link)
+                && s.range.start < wiki_range.end
+                && s.range.end > wiki_range.start
+        });
+        if overlaps_protected {
+            continue;
+        }
+        source_spans.push(InlineSpan {
+            range: wiki_range.clone(),
+            style: LINK,
+        });
+        let r_start = rendered.rendered_offset(wiki_range.start);
+        let r_end = rendered.rendered_offset(wiki_range.end);
+        if r_start < r_end {
+            rendered.spans.push(InlineSpan {
+                range: r_start..r_end,
+                style: LINK,
+            });
+        }
+    }
+
     merge_spans(&mut source_spans);
     merge_spans(&mut rendered.spans);
     (source_spans, rendered)
@@ -191,9 +253,7 @@ fn merge_spans(spans: &mut Vec<InlineSpan>) {
     let mut merged: Vec<InlineSpan> = Vec::with_capacity(spans.len());
     for span in spans.drain(..) {
         match merged.last_mut() {
-            Some(last)
-                if last.range.end >= span.range.start && last.style == span.style =>
-            {
+            Some(last) if last.range.end >= span.range.start && last.style == span.style => {
                 last.range.end = last.range.end.max(span.range.end);
             }
             _ => merged.push(span),
@@ -207,10 +267,11 @@ impl RenderedInline {
     pub fn source_offset(&self, rendered_index: usize) -> usize {
         match self.source_map.get(rendered_index) {
             Some(&offset) => offset as usize,
-            None if rendered_index >= self.source_map.len() => self
-                .source_map
-                .last()
-                .map_or(0, |&last| last as usize + (rendered_index - self.source_map.len() + 1)),
+            None if rendered_index >= self.source_map.len() => {
+                self.source_map.last().map_or(0, |&last| {
+                    last as usize + (rendered_index - self.source_map.len() + 1)
+                })
+            }
             None => 0,
         }
     }
@@ -221,6 +282,278 @@ impl RenderedInline {
         self.source_map
             .partition_point(|&src| (src as usize) < source_index)
     }
+}
+
+/// 拆分普通文本中的裸链接 `http(s)://...` 并写入源码与渲染跨度。
+fn emit_plain_with_bare_urls(
+    source_spans: &mut Vec<InlineSpan>,
+    rendered: &mut RenderedInline,
+    segment: &str,
+    source_offset: usize,
+    base_style: InlineStyle,
+) {
+    if segment.is_empty() {
+        return;
+    }
+    let urls = scan_bare_urls(segment);
+    if urls.is_empty() {
+        source_spans.push(InlineSpan {
+            range: source_offset..source_offset + segment.len(),
+            style: base_style,
+        });
+        push_rendered(rendered, segment, source_offset, base_style);
+        return;
+    }
+    let mut pos = 0usize;
+    for url_range in urls {
+        if url_range.start > pos {
+            source_spans.push(InlineSpan {
+                range: source_offset + pos..source_offset + url_range.start,
+                style: base_style,
+            });
+            push_rendered(
+                rendered,
+                &segment[pos..url_range.start],
+                source_offset + pos,
+                base_style,
+            );
+        }
+        let link_style = base_style.push_style(LINK);
+        source_spans.push(InlineSpan {
+            range: source_offset + url_range.start..source_offset + url_range.end,
+            style: link_style,
+        });
+        push_rendered(
+            rendered,
+            &segment[url_range.clone()],
+            source_offset + url_range.start,
+            link_style,
+        );
+        pos = url_range.end;
+    }
+    if pos < segment.len() {
+        source_spans.push(InlineSpan {
+            range: source_offset + pos..source_offset + segment.len(),
+            style: base_style,
+        });
+        push_rendered(rendered, &segment[pos..], source_offset + pos, base_style);
+    }
+}
+
+/// 拆分普通文本中的 `==高亮==` 与裸链接，源码态保留标记着色，渲染态剥离 `==` 并精准映射源偏移。
+fn emit_text_with_highlights_and_urls(
+    source_spans: &mut Vec<InlineSpan>,
+    rendered: &mut RenderedInline,
+    text: &str,
+    source_offset: usize,
+    base_style: InlineStyle,
+) {
+    let highlights = scan_highlights(text);
+    if highlights.is_empty() {
+        emit_plain_with_bare_urls(source_spans, rendered, text, source_offset, base_style);
+        return;
+    }
+    let mut pos = 0usize;
+    for (full, inner) in highlights {
+        if full.start > pos {
+            emit_plain_with_bare_urls(
+                source_spans,
+                rendered,
+                &text[pos..full.start],
+                source_offset + pos,
+                base_style,
+            );
+        }
+        let hl_style = base_style.push_style(HIGHLIGHT);
+        source_spans.push(InlineSpan {
+            range: source_offset + full.start..source_offset + full.end,
+            style: hl_style,
+        });
+        push_rendered(
+            rendered,
+            &text[inner.clone()],
+            source_offset + inner.start,
+            hl_style,
+        );
+        pos = full.end;
+    }
+    if pos < text.len() {
+        emit_plain_with_bare_urls(
+            source_spans,
+            rendered,
+            &text[pos..],
+            source_offset + pos,
+            base_style,
+        );
+    }
+}
+
+/// 扫描成对的 `==高亮文本==` 标记（排除空内容、换行与连续三个及以上 `=`），返回 `(含标记总区间, 内部文本区间)`。
+fn scan_highlights(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i] == b'=' && bytes[i + 1] == b'=' {
+            if (i > 0 && bytes[i - 1] == b'=') || bytes.get(i + 2) == Some(&b'=') {
+                while i < bytes.len() && bytes[i] == b'=' {
+                    i += 1;
+                }
+                continue;
+            }
+            let inner_start = i + 2;
+            let mut j = inner_start;
+            let mut found = None;
+            while j + 1 < bytes.len() {
+                if bytes[j] == b'\n' || bytes[j] == b'\r' {
+                    break;
+                }
+                if bytes[j] == b'=' && bytes[j + 1] == b'=' {
+                    if bytes.get(j + 2) != Some(&b'=') && j > inner_start {
+                        found = Some((inner_start..j, j + 2));
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if let Some((inner, end)) = found {
+                out.push((i..end, inner));
+                i = end;
+                continue;
+            }
+            i = inner_start;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 扫描普通文本中的裸露 `http://` / `https://` URL 区间。
+fn scan_bare_urls(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel) = text[i..]
+        .find("http://")
+        .or_else(|| text[i..].find("https://"))
+    {
+        let mut start = i + rel;
+        // 两种协议同段出现时取更靠前者
+        if let (Some(a), Some(b)) = (text[i..].find("http://"), text[i..].find("https://")) {
+            start = i + a.min(b);
+        }
+        let scheme_len = if text[start..].starts_with("https://") {
+            8
+        } else {
+            7
+        };
+        let mut end = start + scheme_len;
+        while end < text.len() {
+            let ch = text[end..].chars().next().unwrap();
+            if !ch.is_ascii_graphic() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        // 剥离尾部常见 ASCII 标点（如句末括号/逗号/句号）
+        while end > start + scheme_len {
+            let last = text[..end].chars().next_back().unwrap();
+            let trim_char = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' | ']' => true,
+                ')' => {
+                    let opens = text[start..end].matches('(').count();
+                    let closes = text[start..end].matches(')').count();
+                    closes > opens
+                }
+                _ => false,
+            };
+            if trim_char {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if end > start + scheme_len {
+            out.push(start..end);
+        }
+        i = end.max(start + 1);
+    }
+    out
+}
+
+/// 扫描普通文本中的 Wiki 双链 `[[目标]]` / `[[目标|显示文本]]` 区间与目标名。
+fn scan_wiki_links(text: &str) -> Vec<(Range<usize>, String)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel) = text[i..].find("[[") {
+        let start = i + rel;
+        let inner_start = start + 2;
+        if let Some(close_rel) = text[inner_start..].find("]]") {
+            let inner = &text[inner_start..inner_start + close_rel];
+            if !inner.is_empty()
+                && !inner.contains('[')
+                && !inner.contains('\n')
+                && !inner.contains('\r')
+            {
+                let target = inner.split('|').next().unwrap_or(inner).trim();
+                if !target.is_empty() {
+                    let end = inner_start + close_rel + 2;
+                    out.push((start..end, target.to_string()));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i = inner_start;
+    }
+    out
+}
+
+/// 查找块文本中覆盖给定源字节偏移 `byte_offset` 的超链接 URL（支持 Markdown 链接、裸 URL 与 `wiki:` 双链）。
+pub fn link_url_at(text: &str, byte_offset: usize) -> Option<String> {
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH
+        | Options::ENABLE_FOOTNOTES;
+    let mut in_link = false;
+    let mut protected: Vec<Range<usize>> = Vec::new();
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                in_link = true;
+                protected.push(range.clone());
+                if byte_offset >= range.start && byte_offset <= range.end {
+                    return Some(dest_url.to_string());
+                }
+            }
+            Event::End(TagEnd::Link) => in_link = false,
+            Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {
+                protected.push(range);
+            }
+            Event::Text(t) if !in_link => {
+                for url_range in scan_bare_urls(&t) {
+                    let abs_start = range.start + url_range.start;
+                    let abs_end = range.start + url_range.end;
+                    if byte_offset >= abs_start && byte_offset <= abs_end {
+                        return Some(t[url_range].to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (wiki_range, target) in scan_wiki_links(text) {
+        if protected
+            .iter()
+            .any(|p| p.start < wiki_range.end && p.end > wiki_range.start)
+        {
+            continue;
+        }
+        if byte_offset >= wiki_range.start && byte_offset <= wiki_range.end {
+            return Some(format!("wiki:{target}"));
+        }
+    }
+    None
 }
 
 fn push_rendered(
@@ -356,5 +689,77 @@ mod tests {
         let (_, rendered) = parse_inline("[文档](https://example.com)");
         assert_eq!(rendered.text, "文档");
         assert!(rendered.spans.iter().any(|s| s.style.link));
+        assert_eq!(
+            link_url_at("访问 [文档](https://example.com) 获取详情", 8),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(
+            link_url_at("访问 [文档](https://example.com) 获取详情", 0),
+            None
+        );
+    }
+
+    #[test]
+    fn inline_math_renders_cleanly() {
+        let (_, rendered) = parse_inline("公式 $x^2 + y^2$ 成立");
+        assert!(rendered.text.contains("x^2 + y^2"));
+        assert!(!rendered.text.contains('$'));
+    }
+
+    #[test]
+    fn bare_urls_and_footnotes_are_detected() {
+        let line = "参考 https://rust-lang.org/，以及注脚[^note1]。";
+        let (src_spans, rendered) = parse_inline(line);
+        assert!(
+            src_spans
+                .iter()
+                .any(|s| s.style.link && &line[s.range.clone()] == "https://rust-lang.org/")
+        );
+        assert!(
+            rendered.spans.iter().any(
+                |s| s.style.link && &rendered.text[s.range.clone()] == "https://rust-lang.org/"
+            )
+        );
+        assert_eq!(
+            link_url_at(line, "参考 https://".len()),
+            Some("https://rust-lang.org/".to_string())
+        );
+        assert!(rendered.text.contains("[^note1]"));
+    }
+
+    #[test]
+    fn wiki_links_are_styled_and_clickable() {
+        let (_, rendered) =
+            parse_inline("见[这里](https://a.com)或[[设计笔记]]和[[路径/备忘|别名]]。");
+        assert!(rendered.spans.iter().any(|s| s.style.link));
+        assert_eq!(
+            link_url_at(
+                "参考 [[设计笔记]] 和 [[路径/备忘|别名]]",
+                "参考 [[".len() + 2
+            ),
+            Some("wiki:设计笔记".to_string())
+        );
+        let alias_off = "参考 [[设计笔记]] 和 [[路径/".len();
+        assert_eq!(
+            link_url_at("参考 [[设计笔记]] 和 [[路径/备忘|别名]]", alias_off),
+            Some("wiki:路径/备忘".to_string())
+        );
+    }
+
+    #[test]
+    fn highlight_markup_strips_markers_and_maps_offsets() {
+        let src = "普通 ==关键词== 与 `==非高亮代码==`";
+        let (src_spans, rendered) = parse_inline(src);
+        assert_eq!(rendered.text, "普通 关键词 与 ==非高亮代码==");
+        let hl_src = src_spans.iter().find(|s| s.style.highlight).unwrap();
+        assert_eq!(&src[hl_src.range.clone()], "==关键词==");
+        let hl_ren = rendered.spans.iter().find(|s| s.style.highlight).unwrap();
+        assert_eq!(&rendered.text[hl_ren.range.clone()], "关键词");
+        assert!(
+            !rendered
+                .spans
+                .iter()
+                .any(|s| s.style.code && s.style.highlight)
+        );
     }
 }

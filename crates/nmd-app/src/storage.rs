@@ -13,10 +13,14 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 /// 自动保存的恢复快照文件名。
 const RECOVERY_FILE: &str = "recovery.md";
 /// 最近文件列表文件名。
 const RECENTS_FILE: &str = "recent.md";
+/// 工作区与窗口会话持久化文件名。
+const SESSION_FILE: &str = "session.json";
 /// 最近文件条目上限。
 const RECENTS_CAP: usize = 10;
 
@@ -117,10 +121,126 @@ pub fn push_recent(path: &Path) -> std::io::Result<()> {
     push_recent_in(&cache_dir(), path)
 }
 
-/// 读取最近文件列表（新在前）。W12 接入最近文件 UI 后消费。
-#[allow(dead_code)]
+/// 读取最近文件列表（新在前）。
 pub fn load_recents() -> Vec<PathBuf> {
     load_recents_in(&cache_dir())
+}
+
+/// 清空最近文件持久化记录。
+pub fn clear_recents() {
+    clear_recents_in(&cache_dir());
+}
+
+fn clear_recents_in(dir: &Path) {
+    let _ = fs::remove_file(dir.join(RECENTS_FILE));
+}
+
+// ---------------------------------------------------------------------------
+// 会话恢复与状态记忆（多标签 + 工作区 + 面板 + 窗口几何）
+// ---------------------------------------------------------------------------
+
+/// 会话中单个已打开标签的持久化信息。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SessionTab {
+    pub path: Option<PathBuf>,
+    pub cursor: usize,
+    pub scroll_y: f32,
+    /// 仅当存在未落盘修改或未命名非空内容时保存草稿正文。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+}
+
+/// 工作区、标签与窗口界面会话快照（原子写入 `$XDG_CACHE_HOME/nextmd/session.json`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionState {
+    pub tabs: Vec<SessionTab>,
+    pub active_tab: usize,
+    pub workspace_dir: Option<PathBuf>,
+    pub sidebar_open: bool,
+    pub sidebar_tab: String,
+    pub preview_mode: bool,
+    pub expanded_folders: Vec<PathBuf>,
+    pub window_width: f32,
+    pub window_height: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_x: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_y: Option<f32>,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active_tab: 0,
+            workspace_dir: None,
+            sidebar_open: false,
+            sidebar_tab: "files".to_string(),
+            preview_mode: false,
+            expanded_folders: Vec::new(),
+            window_width: 960.0,
+            window_height: 600.0,
+            window_x: None,
+            window_y: None,
+        }
+    }
+}
+
+impl SessionState {
+    /// 校并返回合法的窗口宽高与可选左上角坐标（防异常分辨率导致窗外不可见）。
+    pub fn sanitized_window_geometry(&self) -> (f32, f32, Option<(f32, f32)>) {
+        let w = if self.window_width.is_finite() {
+            self.window_width.clamp(600.0, 3840.0)
+        } else {
+            960.0
+        };
+        let h = if self.window_height.is_finite() {
+            self.window_height.clamp(400.0, 2400.0)
+        } else {
+            600.0
+        };
+        let origin = match (self.window_x, self.window_y) {
+            (Some(x), Some(y))
+                if x.is_finite()
+                    && y.is_finite()
+                    && (-100.0..=7680.0).contains(&x)
+                    && (-100.0..=4320.0).contains(&y) =>
+            {
+                Some((x, y))
+            }
+            _ => None,
+        };
+        (w, h, origin)
+    }
+}
+
+/// 原子保存当前会话到缓存目录。
+pub fn save_session(session: &SessionState) -> std::io::Result<()> {
+    save_session_in(&cache_dir(), session)
+}
+
+/// 读取上次会话快照；缺失或损坏返回 None。
+pub fn load_session() -> Option<SessionState> {
+    load_session_in(&cache_dir())
+}
+
+fn save_session_in(dir: &Path, session: &SessionState) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let json = serde_json::to_string_pretty(session)?;
+    let tmp = dir.join(format!("{SESSION_FILE}.tmp"));
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, dir.join(SESSION_FILE))
+}
+
+fn load_session_in(dir: &Path) -> Option<SessionState> {
+    let text = fs::read_to_string(dir.join(SESSION_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 fn push_recent_in(dir: &Path, path: &Path) -> std::io::Result<()> {
@@ -155,15 +275,114 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+// ---------------------------------------------------------------------------
+// 临时粘贴图片迁移（首次保存未命名文档时搬迁至 <doc_dir>/assets/）
+// ---------------------------------------------------------------------------
+
+/// 将正文里引用自临时目录（`temp_dir()/nextmd-assets/...`）的图片文件迁移到
+/// 目标文档同级的 `assets/` 目录，并把正文中的引用重写为相对路径 `assets/<filename>`。
+pub fn migrate_temp_assets(doc_path: &Path, content: &str) -> String {
+    migrate_temp_assets_with_temp_root(&std::env::temp_dir(), doc_path, content)
+}
+
+fn migrate_temp_assets_with_temp_root(temp_root: &Path, doc_path: &Path, content: &str) -> String {
+    let temp_assets_dir = temp_root.join("nextmd-assets");
+    let Some(doc_dir) = doc_path.parent() else {
+        return content.to_string();
+    };
+    let prefix = format!(
+        "{}/",
+        temp_assets_dir.to_string_lossy().trim_end_matches('/')
+    );
+    if !content.contains(&prefix) {
+        return content.to_string();
+    }
+
+    let target_assets_dir = doc_dir.join("assets");
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel) = content[cursor..].find(&prefix) {
+        let match_start = cursor + rel;
+        out.push_str(&content[cursor..match_start]);
+        let after_prefix = match_start + prefix.len();
+        let name_end_rel = content[after_prefix..]
+            .find(|c: char| {
+                matches!(c, ')' | '"' | '\'' | '<' | '>' | '\n' | '\r') || c.is_whitespace()
+            })
+            .unwrap_or(content.len() - after_prefix);
+        let filename = &content[after_prefix..after_prefix + name_end_rel];
+        let full_match = &content[match_start..after_prefix + name_end_rel];
+
+        if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+            out.push_str(full_match);
+            cursor = after_prefix + name_end_rel;
+            continue;
+        }
+
+        let src = temp_assets_dir.join(filename);
+        if !src.is_file() {
+            out.push_str(full_match);
+            cursor = after_prefix + name_end_rel;
+            continue;
+        }
+
+        if fs::create_dir_all(&target_assets_dir).is_err() {
+            out.push_str(full_match);
+            cursor = after_prefix + name_end_rel;
+            continue;
+        }
+
+        let dest_name = pick_unique_asset_name(&target_assets_dir, filename);
+        let dest = target_assets_dir.join(&dest_name);
+        let moved = fs::rename(&src, &dest).is_ok()
+            || (fs::copy(&src, &dest).is_ok() && {
+                let _ = fs::remove_file(&src);
+                true
+            });
+        if moved {
+            out.push_str("assets/");
+            out.push_str(&dest_name);
+        } else {
+            out.push_str(full_match);
+        }
+        cursor = after_prefix + name_end_rel;
+    }
+
+    out.push_str(&content[cursor..]);
+    out
+}
+
+fn pick_unique_asset_name(dir: &Path, filename: &str) -> String {
+    if !dir.join(filename).exists() {
+        return filename.to_string();
+    }
+    let path = Path::new(filename);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "asset".to_string());
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{stem}-{n}{ext}");
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nextmd-storage-test-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nextmd-storage-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -216,11 +435,83 @@ mod tests {
         for i in 0..12 {
             push_recent_in(&dir, &PathBuf::from(format!("/tmp/文档{i}.md"))).unwrap();
         }
-        push_recent_in(&dir, &Path::new("/tmp/文档3.md")).unwrap(); // 去重置顶
+        push_recent_in(&dir, Path::new("/tmp/文档3.md")).unwrap(); // 去重置顶
         let recents = load_recents_in(&dir);
         assert_eq!(recents.len(), 10);
         assert_eq!(recents[0], PathBuf::from("/tmp/文档3.md"));
         assert_eq!(recents[1], PathBuf::from("/tmp/文档11.md"));
         assert_eq!(recents.last().unwrap(), &PathBuf::from("/tmp/文档2.md"));
+        clear_recents_in(&dir);
+        assert!(load_recents_in(&dir).is_empty());
+    }
+
+    #[test]
+    fn migrate_temp_assets_moves_files_and_rewrites_links() {
+        let root = temp_dir("migrate");
+        let temp_assets = root.join("nextmd-assets");
+        fs::create_dir_all(&temp_assets).unwrap();
+        let src_img = temp_assets.join("paste-123.png");
+        fs::write(&src_img, b"fake-png-bytes").unwrap();
+
+        let doc_dir = root.join("notes");
+        fs::create_dir_all(&doc_dir).unwrap();
+        let doc_path = doc_dir.join("note.md");
+        let input = format!("# 标题\n\n![]({})\n", src_img.display());
+
+        let migrated = migrate_temp_assets_with_temp_root(&root, &doc_path, &input);
+        assert_eq!(migrated, "# 标题\n\n![](assets/paste-123.png)\n");
+        assert!(!src_img.exists(), "临时图片应当已移走");
+        assert_eq!(
+            fs::read(doc_dir.join("assets").join("paste-123.png")).unwrap(),
+            b"fake-png-bytes"
+        );
+    }
+
+    #[test]
+    fn session_roundtrip_and_sanitized_geometry() {
+        let dir = temp_dir("session");
+        let state = SessionState {
+            tabs: vec![
+                SessionTab {
+                    path: Some(PathBuf::from("/tmp/a.md")),
+                    cursor: 42,
+                    scroll_y: -120.5,
+                    draft: None,
+                },
+                SessionTab {
+                    path: None,
+                    cursor: 5,
+                    scroll_y: 0.0,
+                    draft: Some("未保存笔记".into()),
+                },
+            ],
+            active_tab: 1,
+            workspace_dir: Some(PathBuf::from("/tmp/notes")),
+            sidebar_open: true,
+            sidebar_tab: "outline".into(),
+            preview_mode: true,
+            expanded_folders: vec![PathBuf::from("/tmp/notes/sub")],
+            window_width: 1280.0,
+            window_height: 800.0,
+            window_x: Some(100.0),
+            window_y: Some(60.0),
+        };
+        save_session_in(&dir, &state).unwrap();
+        let loaded = load_session_in(&dir).unwrap();
+        assert_eq!(loaded, state);
+        assert_eq!(
+            loaded.sanitized_window_geometry(),
+            (1280.0, 800.0, Some((100.0, 60.0)))
+        );
+
+        // 异常数值自动钳位与丢弃越界坐标
+        let weird = SessionState {
+            window_width: 50.0,
+            window_height: f32::NAN,
+            window_x: Some(-5000.0),
+            window_y: Some(50.0),
+            ..Default::default()
+        };
+        assert_eq!(weird.sanitized_window_geometry(), (600.0, 600.0, None));
     }
 }

@@ -24,8 +24,19 @@ use unicode_segmentation::UnicodeSegmentation;
 actions!(
     ime_sandbox,
     [
-        Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut,
-        Copy, Quit,
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        SelectLeft,
+        SelectRight,
+        SelectAll,
+        Home,
+        End,
+        Paste,
+        Cut,
+        Copy,
+        Quit,
     ]
 );
 
@@ -789,9 +800,11 @@ impl Render for ImeSandbox {
                         .child("（暂无事件 —— 切换到 fcitx5 后输入中文）"),
                 )
             })
-            .children(log_rows.into_iter().map(|row| {
-                div().text_sm().text_color(rgb(MUTED)).child(row)
-            }));
+            .children(
+                log_rows
+                    .into_iter()
+                    .map(|row| div().text_sm().text_color(rgb(MUTED)).child(row)),
+            );
 
         div()
             .size_full()

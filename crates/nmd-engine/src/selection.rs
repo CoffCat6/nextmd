@@ -33,6 +33,18 @@ impl Selection {
         self.anchor == self.head
     }
 
+    pub fn is_collapsed(&self) -> bool {
+        self.is_empty()
+    }
+
+    pub fn start(&self) -> usize {
+        self.range().start
+    }
+
+    pub fn end(&self) -> usize {
+        self.range().end
+    }
+
     /// 选区是否为反向选择（head 在 anchor 之前）。
     pub fn is_reversed(&self) -> bool {
         self.head < self.anchor

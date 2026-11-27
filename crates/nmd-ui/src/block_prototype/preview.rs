@@ -1,0 +1,699 @@
+//! 实时分栏只读预览面板（PreviewPane）与预览区表/图/公式辅助。
+
+use super::*;
+
+/// 表格行切分单元格：支持转义管道符 `\|`。
+pub(super) fn split_table_cells(line: &str) -> Vec<String> {
+    nmd_core::parser::split_table_cells(line)
+}
+
+/// 从块类型取表格对齐（非表格返回 None）。
+pub(super) fn table_alignments(kind: &Option<BlockKind>) -> Option<&Vec<nmd_core::TableAlignment>> {
+    match kind.as_ref()? {
+        BlockKind::Table { alignments } => Some(alignments),
+        _ => None,
+    }
+}
+
+/// 解析图片 url 到加载键：绝对路径 / file:// / 相对文档目录 / 工作目录。
+pub(super) fn resolve_image_url(url: &str, doc_dir: Option<&Path>) -> String {
+    if let Some(rest) = url.strip_prefix("file://") {
+        return rest.to_string();
+    }
+    if Path::new(url).is_absolute() {
+        return url.to_string();
+    }
+    if let Some(dir) = doc_dir {
+        return dir.join(url).to_string_lossy().into_owned();
+    }
+    url.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// PreviewPane：双栏预览右栏（全文渲染态；源行 1:1 映射，点击跳转）
+// ---------------------------------------------------------------------------
+
+pub(super) struct PreviewPane {
+    pub(super) view: Entity<BlockPrototype>,
+}
+
+pub(super) struct PreviewPrepaintState {
+    entries: Vec<LineEntry>,
+    underlays: Vec<PaintQuad>,
+    overlays: Vec<PaintQuad>,
+    table_rows: Vec<TableRowPaint>,
+    images: Vec<PaintedImage>,
+    checked_task_boxes: Vec<Bounds<Pixels>>,
+    code_badges: Vec<CodeCopyBadge>,
+}
+
+impl IntoElement for PreviewPane {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for PreviewPane {
+    type RequestLayoutState = ();
+    type PrepaintState = PreviewPrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        // 预览面板独立行高表（图片缩放宽度与编辑区不同）
+        let total = self.view.read(cx).preview_total;
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = px(total).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let view = self.view.read(cx);
+        let mut base_font = window.text_style().font();
+        base_font.family = view.settings.body_font.clone().into();
+        let base_size = window.text_style().font_size.to_pixels(window.rem_size());
+        let dark = view.settings.theme_mode.is_dark(window.appearance());
+        let _ = syntect_theme_name(dark);
+        let width = f32::from(bounds.size.width);
+        {
+            let stale = (view.preview_sig.3 - width).abs() > 2.0
+                || view.preview_sig.0 != view.doc.edit_epoch()
+                || (view.preview_sig.1 - view.settings.base_font_size).abs() > 0.01
+                || view.preview_sig.2 != view.image_version
+                || view.preview_sig.4 != view.settings_gen
+                || view.preview_heights.len() != view.doc.line_count();
+            if stale {
+                self.view.update(cx, |view, _| {
+                    view.sync_preview_heights(view.settings.base_font_size, width);
+                });
+            }
+        }
+
+        let (
+            entries,
+            underlays,
+            overlays,
+            table_rows,
+            images,
+            checked_task_boxes,
+            code_badges,
+            base_line,
+            rendered_updates,
+            code_updates,
+            image_requests,
+            math_requests,
+        ) = {
+            let view = self.view.read(cx);
+            let doc = &view.doc;
+            let theme = theme_for_mode(view.settings.theme_mode, window.appearance());
+            let mono_font = view.settings.mono_font.clone();
+            let line_height = view.settings.line_height.max(1.0);
+            let doc_dir = view
+                .path
+                .as_ref()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let image_cache = &view.image_cache;
+            let math_cache = &view.math_cache;
+            let has_math_renderer = view.math_renderer.is_some();
+            let rendered_cache = view.rendered.borrow();
+            let code_cache = view.code_runs_cache.borrow();
+            let heights = &view.preview_heights;
+            let prefix = &view.preview_prefix;
+
+            let mut rendered_updates: Vec<(usize, RenderedEntry)> = Vec::new();
+            let mut code_updates: Vec<(CodeRunsKey, Vec<Vec<TextRun>>)> = Vec::new();
+            let mut image_requests: Vec<String> = Vec::new();
+            let mut math_requests: Vec<(String, bool)> = Vec::new();
+
+            let mask = window.content_mask().bounds;
+            let local_top = f32::from(mask.origin.y - bounds.origin.y);
+            let local_bottom = f32::from(mask.bottom() - bounds.origin.y);
+            let overscan = (local_bottom - local_top).max(0.0) * 2.0;
+            let line_count = doc.line_count();
+            let first_line = if prefix.len() < line_count + 1 {
+                0
+            } else {
+                first_visible_line(prefix, local_top - overscan)
+            };
+            let last_line = if prefix.len() < line_count + 1 {
+                line_count
+            } else {
+                end_visible_line(prefix, local_bottom + overscan)
+                    .max(first_line + 1)
+                    .min(line_count)
+            };
+
+            let mut entries = Vec::with_capacity((last_line - first_line).max(1));
+            let mut underlays = Vec::new();
+            let mut overlays = Vec::new();
+            let mut table_rows: Vec<TableRowPaint> = Vec::new();
+            let mut images: Vec<PaintedImage> = Vec::new();
+            let mut checked_task_boxes: Vec<Bounds<Pixels>> = Vec::new();
+            let mut code_badges: Vec<CodeCopyBadge> = Vec::new();
+            let mut rendered_block: Option<RenderedBlock> = None;
+            // 表格双阶段协商列宽缓存（整块一次，行进复用）
+            let mut current_table_layout: Option<(usize, Arc<Vec<Pixels>>)> = None;
+            let mut pending_code: Option<(CodeRunsKey, Vec<Vec<TextRun>>)> = None;
+
+            for line in first_line..last_line {
+                let line_start = doc.line_start(line);
+                let line_end = doc.line_end(line);
+                let block = doc.block_at(line_start);
+                let font_size = block.as_ref().map_or(base_size, |index| {
+                    block_font_size(&doc.block(*index).kind, base_size)
+                });
+                let row_h = f32::from(font_size) * line_height + LINE_GAP;
+                let top_margin = block.as_ref().map_or(0.0, |idx| {
+                    let b = doc.block(*idx);
+                    if doc.line_of(b.start) == line {
+                        block_vertical_margins(&b.kind).0
+                    } else {
+                        0.0
+                    }
+                });
+                let y = bounds.origin.y + px(prefix[line] + top_margin);
+                let line_h = heights.get(line).copied().unwrap_or(row_h);
+                let mut wrapped: Option<WrappedLine> = None;
+
+                let Some(index) = block else {
+                    // 分隔空行
+                    entries.push(LineEntry {
+                        wrapped: None,
+                        origin: point(bounds.origin.x, y),
+                        width: bounds.size.width,
+                        font_size,
+                        row_h,
+                        height: px(line_h),
+                        kind: None,
+                        rendered_row: None,
+                    });
+                    continue;
+                };
+                let block_info = doc.block(index);
+                let first_line_of_block = doc.line_of(block_info.start);
+                let line_in_block = line - first_line_of_block;
+                let kind = block_info.kind.clone();
+
+                match &kind {
+                    BlockKind::CodeBlock { info } => {
+                        let text = doc.text_slice(line_start..line_end);
+                        let last_line_of_block =
+                            doc.line_of(block_info.end.saturating_sub(1).max(block_info.start));
+                        let hide_fence = (line == first_line_of_block
+                            && is_fence_line(text.trim()))
+                            || (line == last_line_of_block
+                                && line > first_line_of_block
+                                && is_fence_line(text.trim()));
+                        if !hide_fence {
+                            let rev = doc.block_revision(index);
+                            let key = (block_info.start, block_info.end, rev, dark);
+                            let line_runs = match code_cache.get(&key) {
+                                Some(block_runs) => block_runs.get(line_in_block).cloned(),
+                                None => {
+                                    let block_runs = match &pending_code {
+                                        Some((pk, runs)) if *pk == key => Some(runs.clone()),
+                                        _ => {
+                                            let text = doc.block_text(index);
+                                            let all = highlight_code_block(
+                                                &text,
+                                                info.as_deref(),
+                                                dark,
+                                                &theme,
+                                                &mono_font,
+                                            );
+                                            pending_code = Some((key, all.clone()));
+                                            Some(all)
+                                        }
+                                    };
+                                    block_runs.and_then(|runs| runs.get(line_in_block).cloned())
+                                }
+                            };
+                            wrapped = window
+                                .text_system()
+                                .shape_text(
+                                    SharedString::from(text),
+                                    font_size,
+                                    &line_runs.unwrap_or_default(),
+                                    None, // 代码块不换行
+                                    None,
+                                )
+                                .ok()
+                                .and_then(|lines| lines.into_iter().next());
+                        }
+                    }
+                    BlockKind::ThematicBreak => {}
+                    BlockKind::Table { alignments } => {
+                        if line_in_block == 1 {
+                            continue;
+                        }
+                        let col_widths = match &current_table_layout {
+                            Some((prev_idx, widths)) if *prev_idx == index => widths.clone(),
+                            _ => {
+                                let table_text = doc.text_slice(block_info.start..block_info.end);
+                                let layout = crate::table_layout::compute_table_layout(
+                                    &table_text,
+                                    alignments,
+                                    bounds.size.width,
+                                    font_size,
+                                );
+                                let widths = layout.col_widths.clone();
+                                current_table_layout = Some((index, widths.clone()));
+                                widths
+                            }
+                        };
+                        let text = doc.text_slice(line_start..line_end);
+                        table_rows.push(TableRowPaint {
+                            row_bounds: Bounds::new(
+                                point(bounds.origin.x, y),
+                                size(bounds.size.width, px(line_h)),
+                            ),
+                            cells: split_table_cells(&text),
+                            alignments: alignments.clone(),
+                            is_header: line_in_block == 0,
+                            separator_row: false,
+                            col_widths,
+                        });
+                    }
+                    BlockKind::Image { alt, url } => {
+                        if line_in_block == 0 {
+                            wrapped = prepaint_image_block(
+                                alt,
+                                url,
+                                doc_dir.as_deref(),
+                                bounds,
+                                y,
+                                font_size,
+                                &theme,
+                                &base_font,
+                                image_cache,
+                                window,
+                                &mut underlays,
+                                &mut images,
+                                &mut image_requests,
+                            );
+                        }
+                    }
+                    BlockKind::MathBlock => {
+                        let formula = extract_math_formula(&doc.block_text(index));
+                        let raw_line = doc.text_slice(line_start..line_end);
+                        let entry = prepaint_math_block_line(
+                            window,
+                            bounds,
+                            y,
+                            line_h,
+                            row_h,
+                            font_size,
+                            &theme,
+                            &base_font,
+                            &mono_font,
+                            dark,
+                            &formula,
+                            &raw_line,
+                            line_in_block == 0,
+                            math_cache,
+                            has_math_renderer,
+                            &mut math_requests,
+                            &mut images,
+                        );
+                        entries.push(entry);
+                        continue;
+                    }
+                    _ => {
+                        // Setext 标题底线行（`===` / `---`）在预览面板隐藏标记
+                        if !(matches!(kind, BlockKind::Heading { .. }) && line_in_block > 0) {
+                            // 段落/标题/列表/引用：渲染态文本（wrap）
+                            let need_rebuild =
+                                rendered_block.as_ref().is_none_or(|rb| rb.index != index);
+                            if need_rebuild {
+                                let rev = doc.block_revision(index);
+                                let cached = rendered_cache.get(index).is_some_and(|entry| {
+                                    entry.revision == rev
+                                        && entry.start == block_info.start
+                                        && entry.end == block_info.end
+                                });
+                                let inline = if cached {
+                                    let entry = &rendered_cache[index];
+                                    build_rendered_block(
+                                        index,
+                                        &entry.rendered.text,
+                                        &entry.rendered.spans,
+                                    )
+                                } else {
+                                    let parsed = parse_inline(&doc.block_text(index)).1;
+                                    rendered_updates.push((
+                                        index,
+                                        RenderedEntry {
+                                            revision: rev,
+                                            start: block_info.start,
+                                            end: block_info.end,
+                                            rendered: parsed.clone(),
+                                        },
+                                    ));
+                                    build_rendered_block(index, &parsed.text, &parsed.spans)
+                                };
+                                rendered_block = Some(inline);
+                            }
+                            if let Some(rb) = rendered_block.as_ref()
+                                && let Some((content, spans, _line_off)) =
+                                    rb.lines.get(line_in_block)
+                            {
+                                let (font, color, indent) = line_visual(
+                                    &theme,
+                                    Some(&kind),
+                                    false,
+                                    base_font.clone(),
+                                    &mono_font,
+                                );
+                                let origin = point(bounds.origin.x + px(indent), y);
+                                let width = bounds.size.width - px(indent);
+                                let prefix_text =
+                                    item_prefix(&Some(kind.clone()), line_in_block == 0);
+                                let full_text = format!("{prefix_text}{content}");
+                                let runs = runs_from_spans(
+                                    &theme,
+                                    &full_text,
+                                    spans,
+                                    font,
+                                    color,
+                                    prefix_text.len(),
+                                    &mono_font,
+                                );
+                                wrapped = window
+                                    .text_system()
+                                    .shape_text(
+                                        SharedString::from(full_text),
+                                        font_size,
+                                        &runs,
+                                        Some(width.max(px(40.))),
+                                        None,
+                                    )
+                                    .ok()
+                                    .and_then(|lines| lines.into_iter().next());
+
+                                // 任务列表勾选框（首行；按层级缩进对齐）
+                                if line_in_block == 0
+                                    && let BlockKind::ListItem {
+                                        marker: nmd_core::ListMarker::Task { checked, .. },
+                                        depth,
+                                    } = &kind
+                                {
+                                    let box_size = 14.0f32;
+                                    let box_y = origin.y + px((row_h - box_size) / 2.);
+                                    let box_x = bounds.origin.x + px(8.0 + (*depth as f32) * 20.0);
+                                    let box_bounds = Bounds::new(
+                                        point(box_x, box_y),
+                                        size(px(box_size), px(box_size)),
+                                    );
+                                    if *checked {
+                                        let mut q = fill(box_bounds, rgb(theme.blue));
+                                        q.corner_radii = (3.0).into();
+                                        underlays.push(q);
+                                        checked_task_boxes.push(box_bounds);
+                                    } else {
+                                        let mut q = fill(box_bounds, rgb(theme.surface));
+                                        q.corner_radii = (3.0).into();
+                                        q.border_widths = (1.5).into();
+                                        q.border_color = rgb(theme.overlay).into();
+                                        underlays.push(q);
+                                    }
+                                }
+
+                                entries.push(LineEntry {
+                                    wrapped,
+                                    origin,
+                                    width,
+                                    font_size,
+                                    row_h,
+                                    height: px(line_h),
+                                    kind: Some(kind),
+                                    rendered_row: None,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                let indent = if matches!(kind, BlockKind::CodeBlock { .. }) {
+                    block_indent(Some(&kind), true)
+                } else {
+                    0.
+                };
+                entries.push(LineEntry {
+                    wrapped,
+                    origin: point(bounds.origin.x + px(indent), y),
+                    width: (bounds.size.width - px(indent)).max(px(40.)),
+                    font_size,
+                    row_h,
+                    height: px(line_h),
+                    kind: Some(kind),
+                    rendered_row: None,
+                });
+            }
+
+            // 预览面板块级图形（代码块底色、引用条、分割线）——仅可视块
+            let spans = &view.preview_spans;
+            let lo_blk = spans.partition_point(|&(_, last)| last < first_line);
+            let hi_blk = spans.partition_point(|&(first, _)| first < last_line);
+            for (index, &(first_line_of_block, last_line_of_block)) in spans
+                .iter()
+                .enumerate()
+                .skip(lo_blk)
+                .take(hi_blk.saturating_sub(lo_blk))
+            {
+                let block = doc.block(index);
+                let (top_margin, bottom_margin) = block_vertical_margins(&block.kind);
+                let top = bounds.origin.y + px(prefix[first_line_of_block] + top_margin * 0.3);
+                let bottom = bounds.origin.y
+                    + px(prefix[last_line_of_block] + heights[last_line_of_block]
+                        - bottom_margin * 0.3);
+                match &block.kind {
+                    BlockKind::CodeBlock { info } => {
+                        let (card_bounds, hdr_h) = build_code_block_card(
+                            bounds,
+                            prefix,
+                            heights,
+                            (first_line_of_block, last_line_of_block),
+                            &theme,
+                            false,
+                            &mut underlays,
+                        );
+                        if first_line_of_block >= first_line && card_bounds.size.height >= px(24.) {
+                            code_badges.push(CodeCopyBadge {
+                                card_bounds,
+                                hdr_h,
+                                lang: info.as_deref().unwrap_or("").trim().to_string(),
+                                block_index: index,
+                                hide_fences: true,
+                            });
+                        }
+                    }
+                    BlockKind::MathBlock => {
+                        build_math_block_card(
+                            bounds,
+                            prefix,
+                            heights,
+                            (first_line_of_block, last_line_of_block),
+                            &theme,
+                            false,
+                            &mut underlays,
+                            &mut overlays,
+                        );
+                    }
+                    BlockKind::Quote => {
+                        let block_text = doc.block_text(index);
+                        build_quote_card(
+                            bounds,
+                            (top, bottom),
+                            &block_text,
+                            &theme,
+                            dark,
+                            &mut underlays,
+                            &mut overlays,
+                        );
+                    }
+                    BlockKind::Heading { level } if *level <= 2 => {
+                        overlays.push(fill(
+                            Bounds::new(
+                                point(bounds.origin.x, bottom - px(2.)),
+                                size(bounds.size.width, px(1.)),
+                            ),
+                            rgb(theme.overlay),
+                        ));
+                    }
+                    BlockKind::ThematicBreak => build_thematic_break_quads(
+                        bounds,
+                        top + px(heights[first_line_of_block]) / 2.,
+                        &theme,
+                        &mut overlays,
+                    ),
+                    _ => {}
+                }
+            }
+
+            if let Some(pending) = pending_code {
+                code_updates.push(pending);
+            }
+
+            (
+                entries,
+                underlays,
+                overlays,
+                table_rows,
+                images,
+                checked_task_boxes,
+                code_badges,
+                first_line,
+                rendered_updates,
+                code_updates,
+                image_requests,
+                math_requests,
+            )
+        };
+
+        // 写回：渲染/高亮缓存 + 预览行几何 + 图片异步解码（RefCell 写入，无 cx.notify）
+        {
+            let view = self.view.read(cx);
+            if !rendered_updates.is_empty() {
+                let mut rendered = view.rendered.borrow_mut();
+                rendered.truncate(view.doc.block_count());
+                if rendered.len() < view.doc.block_count() {
+                    rendered.resize_with(view.doc.block_count(), || RenderedEntry {
+                        revision: u64::MAX,
+                        start: usize::MAX,
+                        end: usize::MAX,
+                        rendered: RenderedInline::default(),
+                    });
+                }
+                for (index, entry) in rendered_updates {
+                    if index < rendered.len() {
+                        rendered[index] = entry;
+                    }
+                }
+            }
+            if !code_updates.is_empty() {
+                let mut code_runs_cache = view.code_runs_cache.borrow_mut();
+                if code_runs_cache.len() > 512 {
+                    code_runs_cache.clear();
+                }
+                code_runs_cache.extend(code_updates);
+            }
+            for key in image_requests {
+                if view.image_loading.borrow_mut().insert(key.clone()) {
+                    let bg = cx.background_executor().clone();
+                    let view_handle = self.view.downgrade();
+                    cx.spawn(async move |cx| {
+                        let decoded = {
+                            let decode_key = key.clone();
+                            bg.spawn(async move { decode_image_bytes(&decode_key) })
+                                .await
+                        };
+                        let _ = view_handle.update(cx, |view, cx| {
+                            view.image_loading.borrow_mut().remove(&key);
+                            view.image_cache.insert(key.clone(), decoded);
+                            view.image_version += 1;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            let mut pht = view.preview_hit_test.borrow_mut();
+            pht.preview_entries = entries
+                .iter()
+                .map(|entry| (entry.origin, entry.height))
+                .collect();
+            pht.preview_entries_base = base_line;
+        }
+        spawn_math_requests(&self.view, math_requests, f32::from(base_size), cx);
+
+        PreviewPrepaintState {
+            entries,
+            underlays,
+            overlays,
+            table_rows,
+            images,
+            checked_task_boxes,
+            code_badges,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (theme, body_font, mono_font, font_size, copied_state, hovered_copy) = {
+            let view = self.view.read(cx);
+            (
+                theme_of_window(window, &view.settings),
+                view.settings.body_font.clone(),
+                view.settings.mono_font.clone(),
+                px(view.settings.base_font_size),
+                view.copied_code_block,
+                view.hovered_copy_block,
+            )
+        };
+        for quad in prepaint.underlays.drain(..) {
+            window.paint_quad(quad);
+        }
+        for row in &prepaint.table_rows {
+            paint_table_row(row, window, cx, &theme, &body_font, &mono_font, font_size);
+        }
+        for entry in &prepaint.entries {
+            paint_clipped_entry(entry, window, cx);
+        }
+        paint_images(&prepaint.images, window, cx);
+        paint_task_checkmarks(&prepaint.checked_task_boxes, &body_font, window, cx);
+        let mut preview_copy_boxes: Vec<(Bounds<Pixels>, usize)> = Vec::new();
+        for badge in &prepaint.code_badges {
+            let hit = paint_code_copy_badge(
+                badge,
+                copied_state,
+                hovered_copy,
+                &theme,
+                (&body_font, &mono_font),
+                window,
+                cx,
+            );
+            preview_copy_boxes.push((hit, badge.block_index));
+        }
+        self.view
+            .read(cx)
+            .preview_hit_test
+            .borrow_mut()
+            .preview_code_copy_boxes = preview_copy_boxes;
+        for quad in prepaint.overlays.drain(..) {
+            window.paint_quad(quad);
+        }
+    }
+}

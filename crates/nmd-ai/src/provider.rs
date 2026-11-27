@@ -4,6 +4,10 @@
 //! 解析 delta 块，回调式上报增量文本。API 密钥经 `Authorization`
 //! 头传递；endpoint 可配（默认 `https://api.openai.com/v1`）。
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 /// AI 提供方配置。
@@ -75,7 +79,7 @@ impl std::error::Error for AiError {}
 /// 流式回调：每收到一个增量文本块调用一次。
 pub type ChunkCallback<'a> = dyn FnMut(&str) + Send + 'a;
 
-/// 发送 chat completion 请求并流式回调增量文本；返回完整文本。
+/// 发送 chat completion 请求并流式回调增量文本；支持外部取消令牌，返回完整文本。
 ///
 /// 同步阻塞调用（建议在后台线程/任务中执行）。
 pub fn stream_chat(
@@ -85,6 +89,21 @@ pub fn stream_chat(
     temperature: f64,
     on_chunk: &mut ChunkCallback<'_>,
 ) -> Result<String, AiError> {
+    stream_chat_cancellable(config, messages, max_tokens, temperature, None, on_chunk)
+}
+
+/// 可取消版 SSE 流式对话请求。
+pub fn stream_chat_cancellable(
+    config: &AiConfig,
+    messages: &[ChatMessage],
+    max_tokens: u32,
+    temperature: f64,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_chunk: &mut ChunkCallback<'_>,
+) -> Result<String, AiError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(AiError("已取消".into()));
+    }
     let url = format!("{}/chat/completions", config.endpoint.trim_end_matches('/'));
     let request = ChatRequest {
         model: config.model.clone(),
@@ -94,7 +113,10 @@ pub fn stream_chat(
         temperature,
     };
 
-    let client = reqwest::blocking::Client::new();
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| AiError(format!("客户端构建失败: {e}")))?;
     let response = client
         .post(&url)
         .header("Authorization", format!("Bearer {}", config.api_key))
@@ -117,6 +139,9 @@ pub fn stream_chat(
 
     use std::io::Read;
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(AiError("已取消".into()));
+        }
         let n = match reader.read(&mut byte_buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -131,6 +156,9 @@ pub fn stream_chat(
 
         // 按行分割，处理完整的 SSE 事件
         while let Some(pos) = buffer.find('\n') {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(AiError("已取消".into()));
+            }
             let line = buffer[..pos].to_string();
             buffer.drain(..=pos);
             if let Some(delta) = parse_sse_line(&line) {
@@ -169,7 +197,11 @@ pub fn chat(config: &AiConfig, messages: &[ChatMessage]) -> Result<String, AiErr
         temperature: 0.7,
     };
 
-    let client = reqwest::blocking::Client::new();
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| AiError(format!("客户端构建失败: {e}")))?;
     let response = client
         .post(&url)
         .header("Authorization", format!("Bearer {}", config.api_key))
