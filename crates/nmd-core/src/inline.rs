@@ -23,6 +23,7 @@ pub struct InlineStyle {
     pub code: bool,
     pub link: bool,
     pub highlight: bool,
+    pub math: bool,
 }
 
 impl InlineStyle {
@@ -34,6 +35,7 @@ impl InlineStyle {
             code: self.code || extra.code,
             link: self.link || extra.link,
             highlight: self.highlight || extra.highlight,
+            math: self.math || extra.math,
         }
     }
 }
@@ -45,6 +47,7 @@ const BOLD: InlineStyle = InlineStyle {
     code: false,
     link: false,
     highlight: false,
+    math: false,
 };
 const ITALIC: InlineStyle = InlineStyle {
     bold: false,
@@ -53,6 +56,7 @@ const ITALIC: InlineStyle = InlineStyle {
     code: false,
     link: false,
     highlight: false,
+    math: false,
 };
 const STRIKE: InlineStyle = InlineStyle {
     bold: false,
@@ -61,6 +65,7 @@ const STRIKE: InlineStyle = InlineStyle {
     code: false,
     link: false,
     highlight: false,
+    math: false,
 };
 const LINK: InlineStyle = InlineStyle {
     bold: false,
@@ -69,6 +74,7 @@ const LINK: InlineStyle = InlineStyle {
     code: false,
     link: true,
     highlight: false,
+    math: false,
 };
 const CODE: InlineStyle = InlineStyle {
     bold: false,
@@ -77,6 +83,7 @@ const CODE: InlineStyle = InlineStyle {
     code: true,
     link: false,
     highlight: false,
+    math: false,
 };
 const HIGHLIGHT: InlineStyle = InlineStyle {
     bold: false,
@@ -85,6 +92,16 @@ const HIGHLIGHT: InlineStyle = InlineStyle {
     code: false,
     link: false,
     highlight: true,
+    math: false,
+};
+const MATH: InlineStyle = InlineStyle {
+    bold: false,
+    italic: false,
+    strike: false,
+    code: false,
+    link: false,
+    highlight: false,
+    math: true,
 };
 
 /// 源文本字节区间 + 行内样式。
@@ -105,6 +122,8 @@ pub struct RenderedInline {
     pub text: String,
     pub spans: Vec<InlineSpan>,
     pub source_map: Vec<u32>,
+    /// 行内公式跨度（区间相对 `text`，对应原始 LaTeX 源码）。
+    pub inline_maths: Vec<(Range<usize>, String)>,
 }
 
 impl RenderedInline {
@@ -195,13 +214,28 @@ pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
                 let display = format!("[^{label}]");
                 push_rendered(&mut rendered, &display, range.start, style);
             }
-            Event::Code(t) | Event::InlineMath(t) | Event::DisplayMath(t) => {
+            Event::Code(t) => {
                 let style = stack.last().unwrap().push_style(CODE);
                 source_spans.push(InlineSpan {
                     range: range.clone(),
                     style,
                 });
                 push_rendered(&mut rendered, &t, range.start, style);
+            }
+            Event::InlineMath(ref t) | Event::DisplayMath(ref t) => {
+                let is_inline = matches!(event, Event::InlineMath(_));
+                let style = stack.last().unwrap().push_style(MATH);
+                source_spans.push(InlineSpan {
+                    range: range.clone(),
+                    style,
+                });
+                let r_start = rendered.text.len();
+                push_rendered(&mut rendered, t, range.start, style);
+                if is_inline && !t.contains('\n') && !t.trim().is_empty() {
+                    rendered
+                        .inline_maths
+                        .push((r_start..rendered.text.len(), t.to_string()));
+                }
             }
             Event::SoftBreak | Event::HardBreak => {
                 // 换行保留 → 渲染行数与源行数 1:1；映射到源换行位置
@@ -482,7 +516,7 @@ fn scan_bare_urls(text: &str) -> Vec<Range<usize>> {
 }
 
 /// 扫描普通文本中的 Wiki 双链 `[[目标]]` / `[[目标|显示文本]]` 区间与目标名。
-fn scan_wiki_links(text: &str) -> Vec<(Range<usize>, String)> {
+pub fn scan_wiki_links(text: &str) -> Vec<(Range<usize>, String)> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while let Some(rel) = text[i..].find("[[") {
@@ -551,6 +585,23 @@ pub fn link_url_at(text: &str, byte_offset: usize) -> Option<String> {
         }
         if byte_offset >= wiki_range.start && byte_offset <= wiki_range.end {
             return Some(format!("wiki:{target}"));
+        }
+    }
+    None
+}
+
+/// 查找块文本中覆盖给定源字节偏移 `byte_offset` 的行内数学公式 `(源字节区间, LaTeX 内容)`。
+pub fn inline_math_at(text: &str, byte_offset: usize) -> Option<(Range<usize>, String)> {
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH
+        | Options::ENABLE_FOOTNOTES;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        if let Event::InlineMath(t) = event
+            && byte_offset >= range.start
+            && byte_offset <= range.end
+        {
+            return Some((range, t.to_string()));
         }
     }
     None
@@ -701,9 +752,21 @@ mod tests {
 
     #[test]
     fn inline_math_renders_cleanly() {
-        let (_, rendered) = parse_inline("公式 $x^2 + y^2$ 成立");
+        let (src_spans, rendered) = parse_inline("公式 $x^2 + y^2$ 成立");
         assert!(rendered.text.contains("x^2 + y^2"));
         assert!(!rendered.text.contains('$'));
+        assert!(src_spans.iter().any(|s| s.style.math));
+        assert_eq!(rendered.inline_maths.len(), 1);
+        assert_eq!(rendered.inline_maths[0].1, "x^2 + y^2");
+        assert_eq!(
+            &rendered.text[rendered.inline_maths[0].0.clone()],
+            "x^2 + y^2"
+        );
+        assert_eq!(
+            inline_math_at("计算 $x^2 + y^2$ 的值", 9).map(|(_, f)| f),
+            Some("x^2 + y^2".to_string())
+        );
+        assert_eq!(inline_math_at("计算 $x^2 + y^2$ 的值", 0), None);
     }
 
     #[test]

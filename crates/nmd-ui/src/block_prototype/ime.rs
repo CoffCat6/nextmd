@@ -112,13 +112,25 @@ impl EntityInputHandler for BlockPrototype {
             .or(self.marked_range.clone())
             .unwrap_or_else(|| self.sel.range());
         self.commit_mark();
+        let sanitized;
+        let effective_text = if !self.source_mode
+            && matches!(
+                self.doc
+                    .block_kind_at(range.start.min(self.doc.len_bytes())),
+                Some(BlockKind::Table { .. })
+            ) {
+            sanitized = commands::sanitize_table_cell_text(new_text);
+            sanitized.as_str()
+        } else {
+            new_text
+        };
         let now = self.now();
         commands::replace_range(
             &mut self.doc,
             &mut self.sel,
             &mut self.history,
             range,
-            new_text,
+            effective_text,
             now,
         );
         self.mark_dirty(cx);
@@ -190,21 +202,43 @@ impl EntityInputHandler for BlockPrototype {
             .and_then(|index| ht.entries.get(index))?;
         let wrapped0 = entry0.wrapped.as_ref()?;
         let pitch = px(entry0.row_h);
+        let map_index = |entry: &LineEntry, line: usize, abs_off: usize| -> usize {
+            if let Some(row) = &entry.rendered_row {
+                let c_idx = row
+                    .map
+                    .partition_point(|&v| row.block_start + (v as usize) < abs_off)
+                    .min(row.content_len);
+                row.prefix_len + c_idx
+            } else {
+                abs_off.saturating_sub(self.doc.line_start(line))
+            }
+        };
         // wrap 后：start/end 可能落在不同视觉行，y 随行号
         let pos0 =
-            wrapped0.position_for_index(range.start - self.doc.line_start(start_line), pitch)?;
+            wrapped0.position_for_index(map_index(entry0, start_line, range.start), pitch)?;
         let pos1 = if start_line == end_line {
-            wrapped0.position_for_index(range.end - self.doc.line_start(start_line), pitch)
+            wrapped0.position_for_index(map_index(entry0, start_line, range.end), pitch)
         } else {
             entry1.wrapped.as_ref().and_then(|wrapped| {
-                wrapped.position_for_index(range.end - self.doc.line_start(end_line), pitch)
+                wrapped.position_for_index(map_index(entry1, end_line, range.end), pitch)
             })
         };
-        let text_h = line_height_of(entry0.font_size, self.settings.line_height);
+        let (band_y, band_h) = centered_line_band(
+            wrapped0,
+            entry0.font_size,
+            self.settings.line_height.max(1.0),
+            entry0.row_h,
+        );
         let p1 = pos1.unwrap_or(point(px(f32::from(entry1.width)), pos0.y));
         Some(Bounds::from_corners(
-            point(entry0.origin.x + pos0.x, entry0.origin.y + pos0.y),
-            point(entry1.origin.x + p1.x, entry0.origin.y + pos0.y + text_h),
+            point(
+                entry0.origin.x + pos0.x,
+                entry0.origin.y + pos0.y + px(band_y),
+            ),
+            point(
+                entry1.origin.x + p1.x,
+                entry0.origin.y + pos0.y + px(band_y + band_h),
+            ),
         ))
     }
 

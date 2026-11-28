@@ -43,7 +43,11 @@
 | `Ctrl+Shift+O` | 打开工作区文件夹 |
 | `Ctrl+W` / `Ctrl+Tab` / `Ctrl+Shift+Tab` | 关闭标签 / 切换上下标签 |
 | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | 撤销 / 重做 |
-| `Ctrl+B` / `Ctrl+I` | 选区加粗 / 斜体（toggle） |
+| `Ctrl+B` / `Ctrl+I` / `` `Ctrl+` `` | 选区加粗 / 斜体 / 行内代码（无选区成对插入） |
+| `Ctrl+Shift+X` / `Ctrl+Shift+H` | 删除线 / 高亮文本（`==...==`） |
+| `Ctrl+L` / `Ctrl+Shift+C` | 插入链接 / 围栏代码块 |
+| `Ctrl+Shift+8` / `7` / `9` / `Q` | 切换无序列表 / 有序列表 / 任务列表 / 引用块 |
+| `Alt+↑` / `Alt+↓` / `Ctrl+D` | 上下移动当前行 / 复制当前行 |
 | `Ctrl+1`–`6` / `Ctrl+0` | 切换 H1–H6 标题 / 恢复正文段落 |
 | `Tab` / `Shift+Tab` | 增加 / 减少缩进（表格内用于单元格导航，Ghost Text 激活时 `Tab` 采纳） |
 | `Ctrl+F` | 打开查找与替换（`Enter` / `Shift+Enter` 上下导航，`Esc` 关闭） |

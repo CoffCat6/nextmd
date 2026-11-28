@@ -73,9 +73,21 @@ pub(super) fn paint_code_copy_badge(
     window: &mut Window,
     cx: &mut App,
 ) -> Bounds<Pixels> {
+    paint_code_copy_badge_with_lang(badge, copied, hovered_block, theme, fonts, window, cx).0
+}
+
+pub(super) fn paint_code_copy_badge_with_lang(
+    badge: &CodeCopyBadge,
+    copied: Option<(usize, std::time::Instant)>,
+    hovered_block: Option<usize>,
+    theme: &Theme,
+    fonts: (&str, &str),
+    window: &mut Window,
+    cx: &mut App,
+) -> (Bounds<Pixels>, Option<Bounds<Pixels>>) {
     let (body_font, mono_font) = fonts;
-    if badge.hide_fences {
-        paint_code_header_label(
+    let lang_bounds = if badge.hide_fences {
+        Some(paint_code_header_label(
             badge.card_bounds,
             badge.hdr_h,
             &badge.lang,
@@ -83,8 +95,10 @@ pub(super) fn paint_code_copy_badge(
             mono_font,
             window,
             cx,
-        );
-    }
+        ))
+    } else {
+        None
+    };
 
     let anim = copy_feedback_anim(copied, badge.block_index, std::time::Instant::now());
     let anim_t = anim.map_or(0.0, |a| a.0);
@@ -172,11 +186,12 @@ pub(super) fn paint_code_copy_badge(
         cx,
     );
 
-    if show_lang_in_pill {
+    let copy_hit = if show_lang_in_pill {
         badge_bounds
     } else {
         copy_bounds
-    }
+    };
+    (copy_hit, lang_bounds)
 }
 
 /// 在代码块标题栏左侧绘制语义化语言名称（隐藏围栏符号时的渲染态与预览栏共用）。
@@ -188,11 +203,11 @@ pub(super) fn paint_code_header_label(
     mono_font: &str,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> Bounds<Pixels> {
     let label = if lang.is_empty() {
-        "代码块".to_string()
+        "代码块 ▾".to_string()
     } else {
-        lang.to_string()
+        format!("{lang} ▾")
     };
     let mut font = gpui::font(mono_font.to_string());
     font.weight = gpui::FontWeight(600.);
@@ -213,7 +228,12 @@ pub(super) fn paint_code_header_label(
         .text_system()
         .shape_line(SharedString::from(label), px(12.), &run, None);
     let y = card_bounds.top() + ((hdr_h - px(16.)) / 2.0).max(px(4.));
-    let _ = shaped.paint(point(card_bounds.left() + px(14.), y), px(16.), window, cx);
+    let left = card_bounds.left() + px(14.);
+    let _ = shaped.paint(point(left, y), px(16.), window, cx);
+    Bounds::new(
+        point(left - px(4.), card_bounds.top() + px(2.)),
+        size(shaped.width + px(10.), hdr_h.max(px(20.))),
+    )
 }
 
 /// 生成单个代码块各行的高亮 `TextRun`（首尾围栏行做语义弱化/语言色突出，避免干扰 `syntect` 高亮状态）。
@@ -648,12 +668,17 @@ pub(super) fn paint_task_checkmarks(
     }
 }
 
-/// 绘制单行排版文本；代码块单行在卡片右侧边界内裁剪防溢出（编辑器与预览栏共用）。
-pub(super) fn paint_clipped_entry(entry: &LineEntry, window: &mut Window, cx: &mut App) {
+/// 绘制单行排版文本；代码块不换行时在卡片右侧边界内裁剪防溢出（编辑器与预览栏共用）。
+pub(super) fn paint_clipped_entry_opt(
+    entry: &LineEntry,
+    clip_code: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let Some(wrapped) = &entry.wrapped else {
         return;
     };
-    if matches!(entry.kind, Some(BlockKind::CodeBlock { .. })) {
+    if clip_code && matches!(entry.kind, Some(BlockKind::CodeBlock { .. })) {
         let clip_bounds = Bounds::new(
             entry.origin,
             size(
@@ -690,6 +715,10 @@ pub(super) fn paint_clipped_entry(entry: &LineEntry, window: &mut Window, cx: &m
             )
             .ok();
     }
+}
+
+pub(super) fn paint_clipped_entry(entry: &LineEntry, window: &mut Window, cx: &mut App) {
+    paint_clipped_entry_opt(entry, true, window, cx);
 }
 
 /// 构建代码块背景卡片：主底色、顶部标题栏底纹、分割线与圆角边框（编辑器与预览栏共用）。
@@ -761,10 +790,12 @@ pub(super) fn paint_table_row(
     let table_w: Pixels = px(col_widths.iter().map(|&w| f32::from(w)).sum());
 
     // 行底色：表头深色，数据行交替（斑马纹）
-    let row_bg = if row.is_header {
-        rgb(theme.surface)
+    let row_bg: gpui::Hsla = if row.is_header {
+        rgb(theme.surface).into()
+    } else if row.row_index.saturating_sub(2).is_multiple_of(2) {
+        rgb(theme.bg).into()
     } else {
-        rgb(theme.body_bg)
+        blend_rgb_hsla(theme.bg, theme.surface, 0.55)
     };
     window.paint_quad(fill(
         Bounds::new(bounds.origin, size(table_w, line_h)),
@@ -786,29 +817,31 @@ pub(super) fn paint_table_row(
         let col_left = current_x;
         current_x += col_w;
 
-        let raw_cell = row.cells.get(col).map(|s| s.as_str()).unwrap_or("");
-        let trimmed = raw_cell.trim();
-        if trimmed.is_empty() {
-            continue;
+        let is_active_cell = row.active_cell.as_ref().is_some_and(|(ac, _)| *ac == col);
+        if is_active_cell {
+            window.paint_quad(fill(
+                Bounds::new(point(col_left, bounds.top()), size(col_w, line_h)),
+                rgb(theme.body_bg),
+            ));
         }
+        let (cell_text, spans, use_left_align) =
+            if let Some((_, active_raw)) = row.active_cell.as_ref().filter(|(ac, _)| *ac == col) {
+                if active_raw.is_empty() {
+                    continue;
+                }
+                let (source_spans, _) = parse_inline(active_raw);
+                (active_raw.clone(), source_spans, true)
+            } else {
+                let raw_cell = row.cells.get(col).map(|s| s.as_str()).unwrap_or("");
+                let trimmed = raw_cell.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let (_, rendered) = parse_inline(trimmed);
+                (rendered.text, rendered.spans.clone(), false)
+            };
 
         let cell_w = (col_w - cell_pad * 2.0).max(px(10.));
-        let (spans, cell_text) = if row.is_header {
-            let style = InlineStyle {
-                bold: true,
-                ..Default::default()
-            };
-            (
-                vec![InlineSpan {
-                    range: 0..trimmed.len(),
-                    style,
-                }],
-                trimmed.to_string(),
-            )
-        } else {
-            let (_, rendered) = parse_inline(trimmed);
-            (rendered.spans.clone(), rendered.text)
-        };
 
         let runs = runs_from_spans(
             theme,
@@ -836,10 +869,14 @@ pub(super) fn paint_table_row(
                 .get(col)
                 .copied()
                 .unwrap_or(nmd_core::TableAlignment::None);
-            let text_align = match alignment {
-                nmd_core::TableAlignment::Center => TextAlign::Center,
-                nmd_core::TableAlignment::Right => TextAlign::Right,
-                _ => TextAlign::Left,
+            let text_align = if use_left_align || is_active_cell {
+                TextAlign::Left
+            } else {
+                match alignment {
+                    nmd_core::TableAlignment::Center => TextAlign::Center,
+                    nmd_core::TableAlignment::Right => TextAlign::Right,
+                    _ => TextAlign::Left,
+                }
             };
             let cell_clip = Bounds::new(
                 point(col_left + px(1.), bounds.top()),
@@ -977,11 +1014,11 @@ pub(super) fn prepaint_math_block_line(
     is_first: bool,
     math_cache: &MathCache,
     has_renderer: bool,
-    math_requests: &mut Vec<(String, bool)>,
+    math_requests: &mut Vec<(String, bool, bool)>,
     images: &mut Vec<PaintedImage>,
 ) -> LineEntry {
     let kind = Some(BlockKind::MathBlock);
-    match math_cache.get(&(formula.to_string(), dark)) {
+    match math_cache.get(&(formula.to_string(), dark, false)) {
         Some(Some((img, pw, ph))) => {
             if is_first {
                 let avail = (f32::from(bounds.size.width) - 32.0).max(60.0);
@@ -1017,7 +1054,7 @@ pub(super) fn prepaint_math_block_line(
             };
         }
         None if has_renderer && !formula.is_empty() && is_first => {
-            math_requests.push((formula.to_string(), dark));
+            math_requests.push((formula.to_string(), dark, false));
         }
         _ => {}
     }
@@ -1039,10 +1076,10 @@ pub(super) fn prepaint_math_block_line(
     }
 }
 
-/// 在后台线程池异步光栅化未缓存的公式块。
+/// 在后台线程池异步光栅化未缓存的块级/行内公式。
 pub(super) fn spawn_math_requests(
     view_entity: &Entity<BlockPrototype>,
-    requests: Vec<(String, bool)>,
+    requests: Vec<(String, bool, bool)>,
     base_size: f32,
     cx: &mut App,
 ) {
@@ -1057,8 +1094,8 @@ pub(super) fn spawn_math_requests(
         r
     };
     let view = view_entity.read(cx);
-    for (formula, dark) in requests {
-        let key = (formula.clone(), dark);
+    for (formula, dark, is_inline) in requests {
+        let key = (formula.clone(), dark, is_inline);
         if view.math_loading.borrow_mut().insert(key.clone()) {
             let bg = cx.background_executor().clone();
             let view_handle = view_entity.downgrade();
@@ -1066,7 +1103,8 @@ pub(super) fn spawn_math_requests(
             cx.spawn(async move |cx| {
                 let decoded = {
                     let f = formula.clone();
-                    bg.spawn(async move { renderer(&f, dark, base_size) }).await
+                    bg.spawn(async move { renderer(&f, dark, base_size, is_inline) })
+                        .await
                 };
                 let _ = view_handle.update(cx, |view, cx| {
                     view.math_loading.borrow_mut().remove(&key);
@@ -1076,6 +1114,442 @@ pub(super) fn spawn_math_requests(
                 });
             })
             .detach();
+        }
+    }
+}
+
+/// 图片块鼠标命中区（用于双击放大 Lightbox 与右键菜单操作）。
+#[derive(Clone)]
+pub(super) struct ImageHitBox {
+    pub(super) bounds: Bounds<Pixels>,
+    pub(super) url: String,
+    pub(super) alt: String,
+    pub(super) resolved_key: String,
+}
+
+/// 行内或块级已渲染公式的鼠标命中区（用于点击直达 LaTeX 源码及悬停提示）。
+#[derive(Clone)]
+pub(super) struct MathHitBox {
+    pub(super) bounds: Bounds<Pixels>,
+    pub(super) src_range: Range<usize>,
+    pub(super) latex: String,
+}
+
+/// 编辑态数学公式实时预览浮层卡片。
+pub(super) struct MathPreviewCard {
+    pub(super) card_quad: PaintQuad,
+    pub(super) accent_quad: PaintQuad,
+    pub(super) label: Option<WrappedLine>,
+    pub(super) label_pt: Point<Pixels>,
+    pub(super) image: Option<PaintedImage>,
+    pub(super) status: Option<WrappedLine>,
+    pub(super) status_pt: Point<Pixels>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_math_preview_card(
+    anchor_x: Pixels,
+    anchor_y: Pixels,
+    avail_w: f32,
+    formula: &str,
+    is_inline: bool,
+    dark: bool,
+    theme: &Theme,
+    base_font: &gpui::Font,
+    math_cache: &MathCache,
+    has_renderer: bool,
+    math_requests: &mut Vec<(String, bool, bool)>,
+    window: &mut Window,
+) -> Option<MathPreviewCard> {
+    let trimmed = formula.trim();
+    if trimmed.is_empty() || !has_renderer {
+        return None;
+    }
+
+    let key = (trimmed.to_string(), dark, is_inline);
+    let label_text = if is_inline {
+        "行内公式预览"
+    } else {
+        "公式实时预览"
+    };
+    let label = shape_plain_styled_line(
+        window,
+        label_text.to_string(),
+        px(11.),
+        base_font.clone(),
+        rgb(theme.muted).into(),
+        None,
+    );
+
+    let max_card_w = if is_inline {
+        avail_w.clamp(160.0, 460.0)
+    } else {
+        avail_w.max(220.0)
+    };
+
+    let (inner_w, inner_h, image, status, is_error) = match math_cache.get(&key) {
+        Some(Some((img, pw, ph))) => {
+            let max_img_w = (max_card_w - 28.0).max(80.0);
+            let natural_w = (*pw as f32) * 0.5;
+            let natural_h = (*ph as f32) * 0.5;
+            let scale = (max_img_w / natural_w.max(1.0)).min(1.0);
+            let dw = (natural_w * scale).max(16.0);
+            let dh = (natural_h * scale).max(16.0);
+            (dw, dh, Some((img.clone(), dw, dh)), None, false)
+        }
+        Some(None) => {
+            let err_line = shape_plain_styled_line(
+                window,
+                "LaTeX 语法暂无法解析，请检查括号或命令拼写".to_string(),
+                px(12.),
+                base_font.clone(),
+                rgb(theme.red).into(),
+                Some(px((max_card_w - 28.0).max(120.0))),
+            );
+            (260.0, 20.0, None, err_line, true)
+        }
+        None => {
+            math_requests.push(key);
+            let loading = shape_plain_styled_line(
+                window,
+                "正在渲染公式预览…".to_string(),
+                px(12.),
+                base_font.clone(),
+                rgb(theme.muted).into(),
+                None,
+            );
+            (150.0, 18.0, None, loading, false)
+        }
+    };
+
+    let card_w = if is_inline {
+        (inner_w + 28.0).clamp(132.0, max_card_w)
+    } else {
+        max_card_w
+    };
+    let header_h = 18.0;
+    let card_h = header_h + inner_h + 18.0;
+    let card_bounds = Bounds::new(point(anchor_x, anchor_y), size(px(card_w), px(card_h)));
+    let mut card_quad = fill(card_bounds, rgb(theme.surface));
+    card_quad.corner_radii = (8.0).into();
+    card_quad.border_widths = gpui::Edges::all(px(1.2));
+    card_quad.border_color = if is_error {
+        rgb(theme.red).into()
+    } else {
+        rgb(theme.blue).into()
+    };
+
+    let accent_quad = fill(
+        Bounds::new(
+            point(anchor_x + px(4.), anchor_y + px(5.)),
+            size(px(3.), px((card_h - 10.0).max(12.0))),
+        ),
+        if is_error {
+            rgb(theme.red)
+        } else {
+            rgb(theme.blue)
+        },
+    );
+
+    let label_pt = point(anchor_x + px(14.), anchor_y + px(5.));
+    let content_y = anchor_y + px(header_h + 6.0);
+    let status_pt = point(anchor_x + px(14.), content_y);
+    let painted_image = image.map(|(img, dw, dh)| {
+        let img_x = if is_inline {
+            anchor_x + px(14.)
+        } else {
+            anchor_x + px(((card_w - dw) * 0.5).max(14.0))
+        };
+        PaintedImage::formula(
+            img,
+            Bounds::new(point(img_x, content_y), size(px(dw), px(dh))),
+        )
+    });
+
+    Some(MathPreviewCard {
+        card_quad,
+        accent_quad,
+        label,
+        label_pt,
+        image: painted_image,
+        status,
+        status_pt,
+    })
+}
+
+pub(super) fn paint_math_preview_card(card: MathPreviewCard, window: &mut Window, cx: &mut App) {
+    window.paint_quad(card.card_quad);
+    window.paint_quad(card.accent_quad);
+    if let Some(label) = card.label {
+        label
+            .paint(card.label_pt, px(16.), TextAlign::Left, None, window, cx)
+            .ok();
+    }
+    if let Some(img) = card.image {
+        paint_images(&[img], window, cx);
+    }
+    if let Some(status) = card.status {
+        status
+            .paint(card.status_pt, px(18.), TextAlign::Left, None, window, cx)
+            .ok();
+    }
+}
+
+/// 行内公式排版定位项。
+pub(super) struct PlacedInlineMath {
+    pub(super) full_off: usize,
+    pub(super) image: Arc<gpui::RenderImage>,
+    pub(super) disp_w: f32,
+    pub(super) disp_h: f32,
+    pub(super) src_rel_range: Range<usize>,
+    pub(super) latex: String,
+}
+
+/// 行内 `$...$` 渲染预处理结果：替换已缓存公式为等宽不换行占位符并重映射跨度/源偏移。
+pub(super) struct PreparedInlineMathLine {
+    pub(super) content: String,
+    pub(super) spans: Vec<InlineSpan>,
+    pub(super) map: Option<Vec<u32>>,
+    pub(super) placed: Vec<PlacedInlineMath>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_rendered_line_with_inline_math(
+    content: &str,
+    spans: &[InlineSpan],
+    line_maths: &[(Range<usize>, String)],
+    row_map: Option<&[u32]>,
+    prefix_len: usize,
+    font_size: Pixels,
+    font: &gpui::Font,
+    dark: bool,
+    math_cache: &MathCache,
+    has_math_renderer: bool,
+    math_requests: &mut Vec<(String, bool, bool)>,
+    window: &mut Window,
+) -> PreparedInlineMathLine {
+    if line_maths.is_empty() {
+        return PreparedInlineMathLine {
+            content: content.to_string(),
+            spans: spans.to_vec(),
+            map: row_map.map(|m| m.to_vec()),
+            placed: Vec::new(),
+        };
+    }
+
+    let mut nbsp_w_cache: Option<f32> = None;
+    let mut out_text = String::with_capacity(content.len() + 16);
+    let mut out_map = row_map.map(|m| Vec::with_capacity(m.len() + 16));
+    let mut remap = vec![0usize; content.len() + 1];
+    let mut placed = Vec::new();
+    let mut cursor = 0usize;
+
+    for (m_range, latex) in line_maths {
+        if m_range.start < cursor || m_range.end > content.len() || m_range.start >= m_range.end {
+            continue;
+        }
+        // 复制公式前的普通字符并建立 1:1 偏移映射
+        let before = &content[cursor..m_range.start];
+        let base_out = out_text.len();
+        for (i, slot) in remap
+            .iter_mut()
+            .enumerate()
+            .take(m_range.start)
+            .skip(cursor)
+        {
+            *slot = base_out + (i - cursor);
+        }
+        out_text.push_str(before);
+        if let (Some(om), Some(rm)) = (out_map.as_mut(), row_map) {
+            om.extend_from_slice(&rm[cursor..m_range.start]);
+        }
+
+        match math_cache.get(&(latex.clone(), dark, true)) {
+            Some(Some((img, pw, ph))) => {
+                let nbsp_w = *nbsp_w_cache.get_or_insert_with(|| {
+                    let run = [TextRun {
+                        len: "\u{00A0}".len(),
+                        font: font.clone(),
+                        color: gpui::transparent_black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }];
+                    let shaped = window.text_system().shape_line(
+                        SharedString::from("\u{00A0}"),
+                        font_size,
+                        &run,
+                        None,
+                    );
+                    f32::from(shaped.width).max(2.0)
+                });
+                let natural_w = (*pw as f32) * 0.5;
+                let natural_h = (*ph as f32) * 0.5;
+                let max_h = (f32::from(font_size) * 1.45).max(14.0);
+                let scale = if natural_h > max_h {
+                    max_h / natural_h
+                } else {
+                    1.0
+                };
+                let disp_w = (natural_w * scale).max(6.0);
+                let disp_h = (natural_h * scale).max(6.0);
+                let count = ((disp_w + 2.0) / nbsp_w).ceil().clamp(1.0, 120.0) as usize;
+                let placeholder = "\u{00A0}".repeat(count);
+
+                let new_start = out_text.len();
+                for r in remap.iter_mut().take(m_range.end).skip(m_range.start) {
+                    *r = new_start;
+                }
+                out_text.push_str(&placeholder);
+                let src_rel_range = row_map
+                    .and_then(|rm| rm.get(m_range.start).copied())
+                    .map(|s| {
+                        let start = s as usize + 1;
+                        start..(start + latex.len())
+                    })
+                    .unwrap_or_else(|| 0..latex.len());
+                placed.push(PlacedInlineMath {
+                    full_off: prefix_len + new_start,
+                    image: img.clone(),
+                    disp_w,
+                    disp_h,
+                    src_rel_range,
+                    latex: latex.clone(),
+                });
+
+                if let (Some(om), Some(rm)) = (out_map.as_mut(), row_map) {
+                    let src_slice = &rm[m_range.start..m_range.end];
+                    let placeholder_bytes = placeholder.len();
+                    for b in 0..placeholder_bytes {
+                        let mapped = if src_slice.is_empty() {
+                            0
+                        } else {
+                            let idx = (b * src_slice.len()) / placeholder_bytes;
+                            src_slice[idx.min(src_slice.len() - 1)]
+                        };
+                        om.push(mapped);
+                    }
+                }
+            }
+            state => {
+                if state.is_none() && has_math_renderer {
+                    math_requests.push((latex.clone(), dark, true));
+                }
+                let seg = &content[m_range.clone()];
+                let seg_base = out_text.len();
+                for (i, slot) in remap
+                    .iter_mut()
+                    .enumerate()
+                    .take(m_range.end)
+                    .skip(m_range.start)
+                {
+                    *slot = seg_base + (i - m_range.start);
+                }
+                out_text.push_str(seg);
+                if let (Some(om), Some(rm)) = (out_map.as_mut(), row_map) {
+                    om.extend_from_slice(&rm[m_range.clone()]);
+                }
+            }
+        }
+        cursor = m_range.end;
+    }
+
+    // 复制尾部剩余文本
+    let tail = &content[cursor..];
+    let tail_base = out_text.len();
+    for (i, slot) in remap
+        .iter_mut()
+        .enumerate()
+        .take(content.len() + 1)
+        .skip(cursor)
+    {
+        *slot = tail_base + (i - cursor);
+    }
+    out_text.push_str(tail);
+    if let (Some(om), Some(rm)) = (out_map.as_mut(), row_map) {
+        om.extend_from_slice(&rm[cursor..]);
+    }
+
+    let new_spans = spans
+        .iter()
+        .filter_map(|span| {
+            let s = remap[span.range.start.min(content.len())];
+            let e = remap[span.range.end.min(content.len())];
+            (s < e).then_some(InlineSpan {
+                range: s..e,
+                style: span.style,
+            })
+        })
+        .collect();
+
+    PreparedInlineMathLine {
+        content: out_text,
+        spans: new_spans,
+        map: out_map,
+        placed,
+    }
+}
+
+/// 计算文本在 `row_h` 视觉行盒内垂直居中的高亮/光标区间 `(y_offset, height)`。
+/// GPUI 绘制文本时会将 `(ascent + descent)` 垂直居中放置在 `row_h` 内，
+/// 因此光标、选区、搜索匹配与 IME 候选框必须按同一中心对齐。
+pub(super) fn centered_band_for_glyphs(
+    glyph_h: f32,
+    font_size: Pixels,
+    line_height: f32,
+    row_h: f32,
+) -> (f32, f32) {
+    let band_h = if glyph_h > 1.0 {
+        (glyph_h + 2.0).min(row_h)
+    } else {
+        (f32::from(font_size) * line_height).min(row_h)
+    };
+    let y_offset = ((row_h - band_h) * 0.5).max(0.0);
+    (y_offset, band_h)
+}
+
+pub(super) fn centered_line_band(
+    wrapped: &WrappedLine,
+    font_size: Pixels,
+    line_height: f32,
+    row_h: f32,
+) -> (f32, f32) {
+    let glyph_h = f32::from(wrapped.unwrapped_layout.ascent + wrapped.unwrapped_layout.descent);
+    centered_band_for_glyphs(glyph_h, font_size, line_height, row_h)
+}
+
+/// 根据已塑形 `WrappedLine` 定位每个行内公式的视觉坐标并生成待绘制图像（可选收集命中区）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn place_inline_math_images(
+    placed: Vec<PlacedInlineMath>,
+    wrapped: Option<&WrappedLine>,
+    origin: Point<Pixels>,
+    row_h: f32,
+    block_start: usize,
+    _font_size: Pixels,
+    _line_height: f32,
+    images: &mut Vec<PaintedImage>,
+    mut math_boxes: Option<&mut Vec<MathHitBox>>,
+) {
+    let Some(wrapped) = wrapped else {
+        return;
+    };
+    for item in placed {
+        if let Some(pos) = wrapped.position_for_index(item.full_off, px(row_h)) {
+            let y_off = ((row_h - item.disp_h) * 0.5).max(0.0);
+            let bounds = Bounds::new(
+                point(origin.x + pos.x, origin.y + pos.y + px(y_off)),
+                size(px(item.disp_w), px(item.disp_h)),
+            );
+            images.push(PaintedImage::formula(item.image, bounds));
+            if let Some(boxes) = math_boxes.as_deref_mut() {
+                boxes.push(MathHitBox {
+                    bounds,
+                    src_range: (block_start + item.src_rel_range.start)
+                        ..(block_start + item.src_rel_range.end),
+                    latex: item.latex,
+                });
+            }
         }
     }
 }
@@ -1092,14 +1566,19 @@ pub(super) fn shape_plain_styled_line(
     if text.is_empty() {
         return None;
     }
-    let runs = [TextRun {
-        len: text.len(),
+    let fallback = cached_italic_fallback_for_family(font.family.as_ref());
+    let mut runs = Vec::new();
+    push_runs_with_italic_fallback(
+        &mut runs,
+        &text,
         font,
         color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    }];
+        None,
+        None,
+        None,
+        false,
+        fallback.as_ref(),
+    );
     window
         .text_system()
         .shape_text(SharedString::from(text), font_size, &runs, wrap_width, None)
@@ -1185,6 +1664,292 @@ pub(super) fn spans_for_line(
         .collect()
 }
 
+/// 当基础字体缺少真斜体字重（如 Noto Sans CJK SC）时，为西文、CJK 与等宽代码
+/// 分别记录具备真斜体的回退字体族；GPUI Linux 不会对缺斜体字体合成伪斜体。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ItalicFontFallback {
+    pub(super) latin_family: String,
+    pub(super) cjk_family: String,
+    pub(super) mono_family: String,
+}
+
+thread_local! {
+    static ITALIC_FONT_CACHE: RefCell<HashMap<(String, String), ItalicFontFallback>> =
+        RefCell::new(HashMap::new());
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2E80..=0x303F
+            | 0x3040..=0x31BF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x323AF
+    )
+}
+
+/// 按候选优先级挑选真斜体回退字体；`has_italic(family, require_cjk)` 判定字重与字形覆盖。
+pub(super) fn pick_italic_fallback_with_probe<F>(
+    body_font: &str,
+    mono_font: &str,
+    mut has_italic: F,
+) -> ItalicFontFallback
+where
+    F: FnMut(&str, bool) -> bool,
+{
+    let is_serif = body_font.contains("Serif") || body_font.contains("Song");
+    let latin_candidates_sans = [
+        body_font,
+        "Noto Sans",
+        "Inter",
+        "Liberation Sans",
+        "DejaVu Sans",
+        "IBM Plex Sans",
+        "Ubuntu",
+        "Roboto",
+        "Cantarell",
+        "Arial",
+        "Helvetica",
+        mono_font,
+        "Maple Mono NF CN",
+        "Maple Mono Normal NF CN",
+    ];
+    let latin_candidates_serif = [
+        body_font,
+        "Noto Serif",
+        "Liberation Serif",
+        "DejaVu Serif",
+        "Times New Roman",
+        "Georgia",
+        "Noto Sans",
+        mono_font,
+        "Maple Mono NF CN",
+    ];
+    let latin_list: &[&str] = if is_serif {
+        &latin_candidates_serif
+    } else {
+        &latin_candidates_sans
+    };
+    let latin_family = latin_list
+        .iter()
+        .copied()
+        .find(|f| has_italic(f, false))
+        .unwrap_or(body_font)
+        .to_string();
+
+    let cjk_candidates = [
+        body_font,
+        mono_font,
+        "Maple Mono NF CN",
+        "Maple Mono Normal NF CN",
+        "LXGW WenKai Mono",
+        "Noto Sans Mono CJK SC",
+    ];
+    let cjk_family = cjk_candidates
+        .iter()
+        .copied()
+        .find(|f| has_italic(f, true))
+        .unwrap_or(body_font)
+        .to_string();
+
+    let mono_candidates = [
+        mono_font,
+        "Maple Mono NF CN",
+        "Maple Mono Normal NF CN",
+        "JetBrains Mono",
+        "Fira Code",
+        "DejaVu Sans Mono",
+        "Noto Sans Mono CJK SC",
+    ];
+    let mono_family = mono_candidates
+        .iter()
+        .copied()
+        .find(|f| has_italic(f, false))
+        .unwrap_or(mono_font)
+        .to_string();
+
+    ItalicFontFallback {
+        latin_family,
+        cjk_family,
+        mono_family,
+    }
+}
+
+/// 解析并缓存 `(body_font, mono_font)` 对应的真斜体字体回退方案（每组配置只查询一次 TextSystem）。
+pub(super) fn ensure_italic_fallback(
+    window: &Window,
+    body_font: &str,
+    mono_font: &str,
+) -> ItalicFontFallback {
+    let key = (body_font.to_string(), mono_font.to_string());
+    if let Some(hit) = ITALIC_FONT_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let ts = window.text_system();
+    let all_names = ts.all_font_names();
+    let resolved = pick_italic_fallback_with_probe(body_font, mono_font, |family, require_cjk| {
+        if all_names
+            .binary_search_by(|name| name.as_str().cmp(family))
+            .is_err()
+        {
+            return false;
+        }
+        let normal = gpui::font(family.to_string());
+        let mut italic = normal.clone();
+        italic.style = gpui::FontStyle::Italic;
+        let normal_id = ts.resolve_font(&normal);
+        let italic_id = ts.resolve_font(&italic);
+        if normal_id == italic_id {
+            return false;
+        }
+        let probe = if require_cjk { '中' } else { 'a' };
+        ts.typographic_bounds(italic_id, px(16.), probe).is_ok()
+    });
+    ITALIC_FONT_CACHE.with(|c| {
+        c.borrow_mut().insert(key, resolved.clone());
+    });
+    resolved
+}
+
+pub(super) fn cached_italic_fallback(
+    body_font: &str,
+    mono_font: &str,
+) -> Option<ItalicFontFallback> {
+    ITALIC_FONT_CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|((b, m), _)| b == body_font && m == mono_font)
+            .map(|(_, v)| v.clone())
+    })
+}
+
+pub(super) fn cached_italic_fallback_for_family(family: &str) -> Option<ItalicFontFallback> {
+    ITALIC_FONT_CACHE.with(|c| {
+        let map = c.borrow();
+        map.iter()
+            .find(|((b, _), _)| b == family)
+            .or_else(|| map.iter().find(|((_, m), _)| m == family))
+            .map(|(_, v)| v.clone())
+    })
+}
+
+/// 将一段同样式文本拆分为一个或多个 `TextRun`；当处于斜体样式且启用了字体回退时，
+/// 沿 CJK / 非 CJK 脚本边界拆分，确保拉丁字母与中文各自命中真斜体字面。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_runs_with_italic_fallback(
+    out: &mut Vec<TextRun>,
+    segment: &str,
+    mut font: gpui::Font,
+    color: gpui::Hsla,
+    background_color: Option<gpui::Hsla>,
+    underline: Option<UnderlineStyle>,
+    strikethrough: Option<gpui::StrikethroughStyle>,
+    is_code: bool,
+    fallback: Option<&ItalicFontFallback>,
+) {
+    if segment.is_empty() {
+        return;
+    }
+    if font.style != gpui::FontStyle::Italic {
+        out.push(TextRun {
+            len: segment.len(),
+            font,
+            color,
+            background_color,
+            underline,
+            strikethrough,
+        });
+        return;
+    }
+    let Some(fb) = fallback else {
+        out.push(TextRun {
+            len: segment.len(),
+            font,
+            color,
+            background_color,
+            underline,
+            strikethrough,
+        });
+        return;
+    };
+    if is_code {
+        if font.family.as_ref() != fb.mono_family {
+            font.family = fb.mono_family.clone().into();
+        }
+        out.push(TextRun {
+            len: segment.len(),
+            font,
+            color,
+            background_color,
+            underline,
+            strikethrough,
+        });
+        return;
+    }
+    if fb.latin_family == fb.cjk_family {
+        if font.family.as_ref() != fb.latin_family {
+            font.family = fb.latin_family.clone().into();
+        }
+        out.push(TextRun {
+            len: segment.len(),
+            font,
+            color,
+            background_color,
+            underline,
+            strikethrough,
+        });
+        return;
+    }
+
+    let mut run_start = 0usize;
+    let mut cur_cjk: Option<bool> = None;
+    for (idx, ch) in segment.char_indices() {
+        let cjk = is_cjk_char(ch);
+        match cur_cjk {
+            Some(prev) if prev != cjk => {
+                let mut part_font = font.clone();
+                part_font.family = if prev {
+                    fb.cjk_family.clone().into()
+                } else {
+                    fb.latin_family.clone().into()
+                };
+                out.push(TextRun {
+                    len: idx - run_start,
+                    font: part_font,
+                    color,
+                    background_color,
+                    underline,
+                    strikethrough,
+                });
+                run_start = idx;
+                cur_cjk = Some(cjk);
+            }
+            None => cur_cjk = Some(cjk),
+            _ => {}
+        }
+    }
+    if run_start < segment.len() {
+        let mut part_font = font;
+        part_font.family = if cur_cjk.unwrap_or(false) {
+            fb.cjk_family.clone().into()
+        } else {
+            fb.latin_family.clone().into()
+        };
+        out.push(TextRun {
+            len: segment.len() - run_start,
+            font: part_font,
+            color,
+            background_color,
+            underline,
+            strikethrough,
+        });
+    }
+}
+
 /// 从行内样式跨度构造 TextRun（逐字节并集样式，间隙默认样式）。
 /// `spans_offset`：跨度相对行文本的偏移（渲染态前缀占位，前缀弱化色）。
 pub(super) fn runs_from_spans(
@@ -1207,6 +1972,7 @@ pub(super) fn runs_from_spans(
             strikethrough: None,
         }];
     }
+    let fallback = cached_italic_fallback(base_font.family.as_ref(), mono_font);
     // 逐字节样式并集
     let mut styles = vec![InlineStyle::default(); len];
     for span in spans {
@@ -1220,6 +1986,7 @@ pub(super) fn runs_from_spans(
                 s.code |= span.style.code;
                 s.link |= span.style.link;
                 s.highlight |= span.style.highlight;
+                s.math |= span.style.math;
             }
         }
     }
@@ -1236,13 +2003,13 @@ pub(super) fn runs_from_spans(
         if style.bold {
             font.weight = gpui::FontWeight(700.);
         }
-        if style.italic {
+        if style.italic || style.math {
             font.style = gpui::FontStyle::Italic;
         }
         if style.code {
             font.family = mono_font.to_string().into();
         }
-        let run_color = if style.link {
+        let run_color = if style.link || style.math {
             rgb(theme.blue).into()
         } else if pos < spans_offset {
             rgba(theme.accent_bar).into()
@@ -1253,27 +2020,33 @@ pub(super) fn runs_from_spans(
         } else {
             color
         };
-        runs.push(TextRun {
-            len: end - pos,
-            font,
-            color: run_color,
-            background_color: if style.code {
-                Some(rgb(theme.code_bg).into())
-            } else if style.highlight {
-                Some(rgba(theme.highlight_bg).into())
-            } else {
-                None
-            },
-            underline: style.link.then_some(UnderlineStyle {
-                color: Some(rgb(theme.blue).into()),
-                thickness: px(1.),
-                wavy: false,
-            }),
-            strikethrough: style.strike.then_some(gpui::StrikethroughStyle {
-                color: Some(rgb(theme.muted).into()),
-                thickness: px(1.5),
-            }),
+        let background_color = if style.code {
+            Some(rgb(theme.code_bg).into())
+        } else if style.highlight {
+            Some(rgba(theme.highlight_bg).into())
+        } else {
+            None
+        };
+        let underline = style.link.then_some(UnderlineStyle {
+            color: Some(rgb(theme.blue).into()),
+            thickness: px(1.),
+            wavy: false,
         });
+        let strikethrough = style.strike.then_some(gpui::StrikethroughStyle {
+            color: Some(rgb(theme.muted).into()),
+            thickness: px(1.5),
+        });
+        push_runs_with_italic_fallback(
+            &mut runs,
+            &text[pos..end],
+            font,
+            run_color,
+            background_color,
+            underline,
+            strikethrough,
+            style.code,
+            fallback.as_ref(),
+        );
         pos = end;
     }
     runs

@@ -20,6 +20,24 @@ fn theme_set() -> &'static ThemeSet {
     HTML_THEME_SET.get_or_init(ThemeSet::load_defaults)
 }
 
+/// HTML 导出选项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtmlExportOptions {
+    /// 是否在正文顶部生成目录（≥ 2 个标题时）。
+    pub include_toc: bool,
+    /// 是否强制使用亮色打印友好样式（忽略系统暗色模式）。
+    pub light_only: bool,
+}
+
+impl Default for HtmlExportOptions {
+    fn default() -> Self {
+        Self {
+            include_toc: true,
+            light_only: false,
+        }
+    }
+}
+
 /// Markdown → 完整 HTML 文档（无基准目录时图片保持原链接）。
 #[cfg(test)]
 pub fn markdown_to_html(title: &str, markdown: &str) -> String {
@@ -31,6 +49,16 @@ pub fn markdown_to_html_with_base(
     title: &str,
     markdown: &str,
     image_base: Option<&Path>,
+) -> String {
+    markdown_to_html_with_options(title, markdown, image_base, HtmlExportOptions::default())
+}
+
+/// Markdown → 自包含完整 HTML 文档（支持自定义目录与主题选项）。
+pub fn markdown_to_html_with_options(
+    title: &str,
+    markdown: &str,
+    image_base: Option<&Path>,
+    export_opts: HtmlExportOptions,
 ) -> String {
     let options = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -133,7 +161,7 @@ pub fn markdown_to_html_with_base(
     let mut body = String::new();
     pulldown_cmark::html::push_html(&mut body, mapped_events.into_iter());
 
-    let toc_html = if toc.len() >= 2 {
+    let toc_html = if export_opts.include_toc && toc.len() >= 2 {
         let mut nav = String::from("<nav class=\"toc\"><div class=\"toc-title\">目录</div><ul>\n");
         for (level, id, label) in &toc {
             let indent = level.saturating_sub(1);
@@ -150,6 +178,25 @@ pub fn markdown_to_html_with_base(
         String::new()
     };
 
+    let color_scheme = if export_opts.light_only {
+        "light"
+    } else {
+        "light dark"
+    };
+    let dark_css = if export_opts.light_only {
+        ""
+    } else {
+        r#"  @media (prefers-color-scheme: dark) {
+    body { color: #cdd6f4; background: #1e1e2e; }
+    a { color: #89b4fa; }
+    code { background: #313244; }
+    .toc, .math-block { background: #181825; border-color: #45475a; }
+    .math-svg svg { filter: invert(0.88) hue-rotate(180deg); }
+    th { background: #313244; }
+    table, th, td { border-color: #6c7086; }
+  }"#
+    };
+
     format!(
         r#"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -158,22 +205,14 @@ pub fn markdown_to_html_with_base(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title>
 <style>
-  :root {{ color-scheme: light dark; }}
+  :root {{ color-scheme: {color_scheme}; }}
   body {{
     font-family: "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif;
     max-width: 880px; margin: 0 auto; padding: 2rem 1.5rem 6rem;
     line-height: 1.75;
     color: #1f2430; background: #ffffff;
   }}
-  @media (prefers-color-scheme: dark) {{
-    body {{ color: #cdd6f4; background: #1e1e2e; }}
-    a {{ color: #89b4fa; }}
-    code {{ background: #313244; }}
-    .toc, .math-block {{ background: #181825; border-color: #45475a; }}
-    .math-svg svg {{ filter: invert(0.88) hue-rotate(180deg); }}
-    th {{ background: #313244; }}
-    table, th, td {{ border-color: #6c7086; }}
-  }}
+{dark_css}
   h1, h2, h3 {{ line-height: 1.3; margin-top: 2em; }}
   a {{ color: #2563eb; text-decoration: none; }}
   a:hover {{ text-decoration: underline; }}
@@ -329,6 +368,18 @@ mod tests {
         );
         assert!(html.contains("class=\"math-block"), "块级数学应带样式容器");
         assert!(html.contains("<svg"), "块级数学应内嵌 Typst 矢量 SVG");
+
+        let no_toc_light = markdown_to_html_with_options(
+            "笔记",
+            md,
+            Some(&dir),
+            HtmlExportOptions {
+                include_toc: false,
+                light_only: true,
+            },
+        );
+        assert!(!no_toc_light.contains("class=\"toc\""));
+        assert!(!no_toc_light.contains("prefers-color-scheme: dark"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

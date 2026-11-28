@@ -97,6 +97,7 @@ impl Element for PreviewPane {
         base_font.family = view.settings.body_font.clone().into();
         let base_size = window.text_style().font_size.to_pixels(window.rem_size());
         let dark = view.settings.theme_mode.is_dark(window.appearance());
+        let _ = ensure_italic_fallback(window, &base_font.family, &view.settings.mono_font);
         let _ = syntect_theme_name(dark);
         let width = f32::from(bounds.size.width);
         {
@@ -147,7 +148,7 @@ impl Element for PreviewPane {
             let mut rendered_updates: Vec<(usize, RenderedEntry)> = Vec::new();
             let mut code_updates: Vec<(CodeRunsKey, Vec<Vec<TextRun>>)> = Vec::new();
             let mut image_requests: Vec<String> = Vec::new();
-            let mut math_requests: Vec<(String, bool)> = Vec::new();
+            let mut math_requests: Vec<(String, bool, bool)> = Vec::new();
 
             let mask = window.content_mask().bounds;
             let local_top = f32::from(mask.origin.y - bounds.origin.y);
@@ -294,8 +295,10 @@ impl Element for PreviewPane {
                             cells: split_table_cells(&text),
                             alignments: alignments.clone(),
                             is_header: line_in_block == 0,
+                            row_index: line_in_block,
                             separator_row: false,
                             col_widths,
+                            active_cell: None,
                         });
                     }
                     BlockKind::Image { alt, url } => {
@@ -361,6 +364,7 @@ impl Element for PreviewPane {
                                         index,
                                         &entry.rendered.text,
                                         &entry.rendered.spans,
+                                        &entry.rendered.inline_maths,
                                     )
                                 } else {
                                     let parsed = parse_inline(&doc.block_text(index)).1;
@@ -373,12 +377,17 @@ impl Element for PreviewPane {
                                             rendered: parsed.clone(),
                                         },
                                     ));
-                                    build_rendered_block(index, &parsed.text, &parsed.spans)
+                                    build_rendered_block(
+                                        index,
+                                        &parsed.text,
+                                        &parsed.spans,
+                                        &parsed.inline_maths,
+                                    )
                                 };
                                 rendered_block = Some(inline);
                             }
                             if let Some(rb) = rendered_block.as_ref()
-                                && let Some((content, spans, _line_off)) =
+                                && let Some((content, spans, _line_off, line_maths)) =
                                     rb.lines.get(line_in_block)
                             {
                                 let (font, color, indent) = line_visual(
@@ -392,11 +401,25 @@ impl Element for PreviewPane {
                                 let width = bounds.size.width - px(indent);
                                 let prefix_text =
                                     item_prefix(&Some(kind.clone()), line_in_block == 0);
-                                let full_text = format!("{prefix_text}{content}");
+                                let prepared = prepare_rendered_line_with_inline_math(
+                                    content,
+                                    spans,
+                                    line_maths,
+                                    None,
+                                    prefix_text.len(),
+                                    font_size,
+                                    &font,
+                                    dark,
+                                    math_cache,
+                                    has_math_renderer,
+                                    &mut math_requests,
+                                    window,
+                                );
+                                let full_text = format!("{prefix_text}{}", prepared.content);
                                 let runs = runs_from_spans(
                                     &theme,
                                     &full_text,
-                                    spans,
+                                    &prepared.spans,
                                     font,
                                     color,
                                     prefix_text.len(),
@@ -413,6 +436,17 @@ impl Element for PreviewPane {
                                     )
                                     .ok()
                                     .and_then(|lines| lines.into_iter().next());
+                                place_inline_math_images(
+                                    prepared.placed,
+                                    wrapped.as_ref(),
+                                    origin,
+                                    row_h,
+                                    block_info.start,
+                                    font_size,
+                                    line_height,
+                                    &mut images,
+                                    None,
+                                );
 
                                 // 任务列表勾选框（首行；按层级缩进对齐）
                                 if line_in_block == 0
@@ -663,6 +697,7 @@ impl Element for PreviewPane {
                 view.hovered_copy_block,
             )
         };
+        let _ = ensure_italic_fallback(window, &body_font, &mono_font);
         for quad in prepaint.underlays.drain(..) {
             window.paint_quad(quad);
         }

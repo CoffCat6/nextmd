@@ -36,6 +36,8 @@ pub struct Settings {
     pub focus_mode: bool,
     /// 打字机滚动开关。
     pub typewriter_scroll: bool,
+    /// 代码块自动换行开关。
+    pub code_wrap: bool,
     /// 启动时是否恢复上次会话。
     pub restore_session: bool,
     /// AI API 端点。
@@ -64,6 +66,7 @@ impl Default for Settings {
             tab_spaces: 2,
             focus_mode: false,
             typewriter_scroll: false,
+            code_wrap: false,
             restore_session: true,
             ai_endpoint: "https://api.openai.com/v1".into(),
             ai_model: "gpt-4o-mini".into(),
@@ -88,6 +91,7 @@ impl Settings {
             tab_spaces: if self.tab_spaces >= 4 { 4 } else { 2 },
             focus_mode: self.focus_mode,
             typewriter_scroll: self.typewriter_scroll,
+            code_wrap: self.code_wrap,
             restore_session: self.restore_session,
             ai_endpoint: self.ai_endpoint.clone(),
             ai_model: self.ai_model.clone(),
@@ -114,6 +118,7 @@ impl Settings {
             tab_spaces: ui.tab_spaces,
             focus_mode: ui.focus_mode,
             typewriter_scroll: ui.typewriter_scroll,
+            code_wrap: ui.code_wrap,
             restore_session: ui.restore_session,
             ai_endpoint: ui.ai_endpoint.clone(),
             ai_model: ui.ai_model.clone(),

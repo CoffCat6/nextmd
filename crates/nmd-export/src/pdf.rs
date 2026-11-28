@@ -28,191 +28,625 @@ fn cached_system_fonts() -> &'static (Vec<Font>, FontBook) {
 
 /// 将常见 LaTeX 数学表达式转为等价的 Typst 数学语法，便于内置 Typst 引擎排版。
 pub fn latex_to_typst_math(latex: &str) -> String {
-    let mut s = latex.trim().to_string();
-    // 常见 LaTeX 结构宏转换为 Typst 函数调用：\frac{a}{b} -> frac(a, b)
-    s = replace_two_arg_macro(&s, "\\frac", "frac");
-    s = replace_one_arg_macro(&s, "\\sqrt", "sqrt");
-    s = replace_one_arg_text_macro(&s, "\\text");
-    s = replace_one_arg_text_macro(&s, "\\mathrm");
-
-    const REPLACEMENTS: &[(&str, &str)] = &[
-        ("\\left(", "("),
-        ("\\right)", ")"),
-        ("\\left[", "["),
-        ("\\right]", "]"),
-        ("\\left\\{", "{"),
-        ("\\right\\}", "}"),
-        ("\\left|", "|"),
-        ("\\right|", "|"),
-        ("\\cdot", "dot "),
-        ("\\times", "times "),
-        ("\\div", "div "),
-        ("\\pm", "plus.minus "),
-        ("\\leq", "<="),
-        ("\\le", "<="),
-        ("\\geq", ">="),
-        ("\\ge", ">="),
-        ("\\neq", "!="),
-        ("\\ne", "!="),
-        ("\\approx", "approx "),
-        ("\\equiv", "equiv "),
-        ("\\infty", "infinity "),
-        ("\\to", "-> "),
-        ("\\rightarrow", "-> "),
-        ("\\leftarrow", "<- "),
-        ("\\Rightarrow", "=> "),
-        ("\\sum", "sum"),
-        ("\\prod", "product"),
-        ("\\int", "integral"),
-        ("\\partial", "partial"),
-        ("\\nabla", "nabla"),
-        ("\\forall", "forall "),
-        ("\\exists", "exists "),
-        ("\\in", "in "),
-        ("\\notin", "in.not "),
-        ("\\subset", "subset "),
-        ("\\cup", "union "),
-        ("\\cap", "sect "),
-        ("\\alpha", "alpha "),
-        ("\\beta", "beta "),
-        ("\\gamma", "gamma "),
-        ("\\delta", "delta "),
-        ("\\epsilon", "epsilon "),
-        ("\\theta", "theta "),
-        ("\\lambda", "lambda "),
-        ("\\mu", "mu "),
-        ("\\pi", "pi "),
-        ("\\sigma", "sigma "),
-        ("\\phi", "phi "),
-        ("\\omega", "omega "),
-        ("\\Delta", "Delta "),
-        ("\\Sigma", "Sigma "),
-        ("\\Omega", "Omega "),
-        ("\\quad", " quad "),
-        ("\\qquad", " wide "),
-        ("\\,", " thin "),
-        ("\\\\", " \\ "),
-    ];
-    for &(from, to) in REPLACEMENTS {
-        s = s.replace(from, to);
-    }
-    // `^{...}` / `_{...}` -> `^(...)` / `_(...)`
-    s = convert_script_braces(&s);
-    // 清除其余未识别命令前导反斜杠，避免 Typst 报未知转义
-    s.replace('\\', " ")
+    let mut parser = LatexToTypst::new(latex.trim());
+    parser.parse_until(StopCondition::Eof).trim().to_string()
 }
 
-fn find_brace_group(s: &str, open_idx: usize) -> Option<(usize, &str)> {
-    if !s[open_idx..].starts_with('{') {
-        return None;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopCondition {
+    Eof,
+    Brace,
+    Bracket,
+    EnvEnd,
+}
+
+struct LatexToTypst<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> LatexToTypst<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
     }
-    let mut depth = 0usize;
-    for (off, ch) in s[open_idx..].char_indices() {
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek_char(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.peek_char()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(c) = self.peek_char() {
+            if c.is_ascii_whitespace() {
+                self.pos += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_until(&mut self, stop: StopCondition) -> String {
+        let mut out = String::new();
+        while !self.rest().is_empty() {
+            if stop == StopCondition::Brace && self.peek_char() == Some('}') {
+                self.pos += 1;
+                break;
+            }
+            if stop == StopCondition::Bracket && self.peek_char() == Some(']') {
+                self.pos += 1;
+                break;
+            }
+            if stop == StopCondition::EnvEnd && self.rest().starts_with("\\end") {
+                break;
+            }
+            self.parse_next_token(&mut out, stop);
+        }
+        out
+    }
+
+    fn parse_next_token(&mut self, out: &mut String, stop: StopCondition) {
+        let Some(ch) = self.peek_char() else {
+            return;
+        };
         match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((open_idx + off, &s[open_idx + 1..open_idx + off]));
+            '\\' => {
+                self.pos += 1;
+                self.parse_command(out);
+            }
+            '^' | '_' => {
+                self.pos += 1;
+                out.push(ch);
+                self.skip_ws();
+                let arg = self.parse_atom();
+                if arg.len() > 1 && !(arg.starts_with('(') && arg.ends_with(')')) {
+                    out.push('(');
+                    out.push_str(&arg);
+                    out.push(')');
+                } else {
+                    out.push_str(&arg);
                 }
             }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn replace_two_arg_macro(input: &str, macro_name: &str, typst_fn: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(macro_name) {
-        out.push_str(&rest[..pos]);
-        let after = rest[pos + macro_name.len()..].trim_start();
-        if let Some((end1, arg1)) = find_brace_group(after, 0) {
-            let after1 = after[end1 + 1..].trim_start();
-            if let Some((end2, arg2)) = find_brace_group(after1, 0) {
-                let r1 = replace_two_arg_macro(arg1, macro_name, typst_fn);
-                let r2 = replace_two_arg_macro(arg2, macro_name, typst_fn);
-                out.push_str(&format!("{typst_fn}({r1}, {r2})"));
-                rest = &after1[end2 + 1..];
-                continue;
+            '{' => {
+                self.pos += 1;
+                let inner = self.parse_until(StopCondition::Brace);
+                out.push('(');
+                out.push_str(&inner);
+                out.push(')');
+            }
+            '}' => {
+                // 未匹配的 `}` 忽略，避免 Typst 语法报错
+                self.pos += 1;
+            }
+            'a'..='z' | 'A'..='Z' => {
+                // Typst 数学模式会把连续字母如 `dx`、`mc`、`ac` 识别为未知变量；
+                // 对裸英文串（非命令）按单字母拆分，同时保留常用标准函数名。
+                let start = self.pos;
+                while let Some(c) = self.peek_char() {
+                    if c.is_ascii_alphabetic() {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let ident = &self.src[start..self.pos];
+                if is_typst_builtin_ident(ident) {
+                    push_spaced_token(out, ident);
+                } else {
+                    for letter in ident.chars() {
+                        push_spaced_token(out, &letter.to_string());
+                    }
+                }
+            }
+            '0'..='9' => {
+                let start = self.pos;
+                while let Some(c) = self.peek_char() {
+                    if c.is_ascii_digit() || c == '.' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push_str(&self.src[start..self.pos]);
+                if matches!(self.peek_char(), Some('a'..='z' | 'A'..='Z')) {
+                    out.push(' ');
+                }
+            }
+            ',' if stop == StopCondition::EnvEnd => {
+                self.pos += 1;
+                out.push_str("\",\"");
+            }
+            _ => {
+                self.pos += ch.len_utf8();
+                out.push(ch);
             }
         }
-        out.push_str(macro_name);
-        rest = &rest[pos + macro_name.len()..];
     }
-    out.push_str(rest);
-    out
+
+    /// 解析单个原子参数（用于 `^`/`_` 或单参数宏），自动处理 `{...}` 与 `\cmd`。
+    fn parse_atom(&mut self) -> String {
+        self.skip_ws();
+        match self.peek_char() {
+            Some('{') => {
+                self.pos += 1;
+                self.parse_until(StopCondition::Brace).trim().to_string()
+            }
+            Some('\\') => {
+                let mut buf = String::new();
+                self.pos += 1;
+                self.parse_command(&mut buf);
+                buf.trim().to_string()
+            }
+            Some(c) => {
+                self.pos += c.len_utf8();
+                c.to_string()
+            }
+            None => String::new(),
+        }
+    }
+
+    /// 解析 `{...}` 分组（若无花括号则回退解析单原子）。
+    fn parse_brace_or_atom(&mut self) -> String {
+        self.skip_ws();
+        if self.peek_char() == Some('{') {
+            self.pos += 1;
+            self.parse_until(StopCondition::Brace).trim().to_string()
+        } else {
+            self.parse_atom()
+        }
+    }
+
+    /// 读取 `{...}` 内的原始文本（不做数学拆字，供 `\text` / `\begin{env}` 等使用）。
+    fn read_raw_braced(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.peek_char() != Some('{') {
+            return None;
+        }
+        self.pos += 1;
+        let start = self.pos;
+        let mut depth = 1usize;
+        while let Some(c) = self.next_char() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(self.src[start..self.pos - 1].to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(self.src[start..].to_string())
+    }
+
+    fn parse_command(&mut self, out: &mut String) {
+        let Some(first) = self.peek_char() else {
+            return;
+        };
+        // 单字符转义符号：\\, \{, \}, \|, \,, \;, \:, \!, \ , \%
+        if !first.is_ascii_alphabetic() {
+            self.pos += first.len_utf8();
+            match first {
+                '\\' => out.push_str(" \\ "),
+                '{' => out.push_str("brace.l "),
+                '}' => out.push_str("brace.r "),
+                '|' => out.push_str("||"),
+                ',' => out.push_str(" thin "),
+                ';' | ':' => out.push_str(" med "),
+                '!' => {}
+                ' ' => out.push_str(" space "),
+                '%' => out.push_str("\\%"),
+                '&' => out.push_str("\\&"),
+                '#' => out.push_str("\\#"),
+                '$' => out.push_str("\\$"),
+                '_' => out.push_str("\\_"),
+                _ => out.push(first),
+            }
+            return;
+        }
+
+        let cmd_start = self.pos;
+        while let Some(c) = self.peek_char() {
+            if c.is_ascii_alphabetic() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let cmd = &self.src[cmd_start..self.pos];
+
+        match cmd {
+            "frac" | "dfrac" | "tfrac" => {
+                let a = self.parse_brace_or_atom();
+                let b = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("frac({a}, {b})"));
+            }
+            "binom" | "dbinom" | "tbinom" => {
+                let n = self.parse_brace_or_atom();
+                let k = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("binom({n}, {k})"));
+            }
+            "sqrt" => {
+                self.skip_ws();
+                if self.peek_char() == Some('[') {
+                    self.pos += 1;
+                    let deg = self.parse_until(StopCondition::Bracket);
+                    let body = self.parse_brace_or_atom();
+                    push_spaced_token(out, &format!("root({}, {body})", deg.trim()));
+                } else {
+                    let body = self.parse_brace_or_atom();
+                    push_spaced_token(out, &format!("sqrt({body})"));
+                }
+            }
+            "text" | "textrm" | "mathrm" | "mbox" => {
+                if let Some(txt) = self.read_raw_braced() {
+                    let escaped = txt.replace('"', "\\\"");
+                    push_spaced_token(out, &format!("\"{escaped}\""));
+                }
+            }
+            "operatorname" => {
+                if let Some(txt) = self.read_raw_braced() {
+                    let escaped = txt.replace('"', "\\\"");
+                    push_spaced_token(out, &format!("op(\"{escaped}\")"));
+                }
+            }
+            "mathbf" | "boldsymbol" | "bm" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("bold({arg})"));
+            }
+            "mathbb" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("bb({arg})"));
+            }
+            "mathcal" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("cal({arg})"));
+            }
+            "mathfrak" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("frak({arg})"));
+            }
+            "mathsf" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("sans({arg})"));
+            }
+            "mathtt" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("mono({arg})"));
+            }
+            "hat" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("hat({arg})"));
+            }
+            "bar" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("macron({arg})"));
+            }
+            "overline" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("overline({arg})"));
+            }
+            "underline" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("underline({arg})"));
+            }
+            "vec" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("arrow({arg})"));
+            }
+            "tilde" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("tilde({arg})"));
+            }
+            "dot" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("dot({arg})"));
+            }
+            "ddot" => {
+                let arg = self.parse_brace_or_atom();
+                push_spaced_token(out, &format!("dot.double({arg})"));
+            }
+            "left" | "right" => {
+                self.skip_ws();
+                match self.peek_char() {
+                    Some('.') => {
+                        self.pos += 1;
+                    }
+                    Some('\\') => {
+                        self.pos += 1;
+                        if self.peek_char() == Some('{') {
+                            self.pos += 1;
+                            out.push_str("brace.l ");
+                        } else if self.peek_char() == Some('}') {
+                            self.pos += 1;
+                            out.push_str("brace.r ");
+                        } else {
+                            self.parse_command(out);
+                        }
+                    }
+                    Some(c) => {
+                        self.pos += c.len_utf8();
+                        out.push(c);
+                    }
+                    None => {}
+                }
+            }
+            "begin" => {
+                let env = self.read_raw_braced().unwrap_or_default();
+                let body = self.parse_until(StopCondition::EnvEnd);
+                if self.rest().starts_with("\\end") {
+                    self.pos += 4;
+                    let _ = self.read_raw_braced();
+                }
+                let formatted = format_latex_env(env.trim(), &body);
+                push_spaced_token(out, &formatted);
+            }
+            _ => {
+                if let Some(mapped) = map_latex_symbol(cmd) {
+                    push_spaced_token(out, mapped);
+                } else {
+                    push_spaced_token(out, &format!("op(\"{cmd}\")"));
+                }
+            }
+        }
+    }
 }
 
-fn replace_one_arg_macro(input: &str, macro_name: &str, typst_fn: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(macro_name) {
-        out.push_str(&rest[..pos]);
-        let after = rest[pos + macro_name.len()..].trim_start();
-        if let Some((end1, arg1)) = find_brace_group(after, 0) {
-            out.push_str(&format!("{typst_fn}({arg1})"));
-            rest = &after[end1 + 1..];
-            continue;
-        }
-        out.push_str(macro_name);
-        rest = &rest[pos + macro_name.len()..];
+fn push_spaced_token(out: &mut String, token: &str) {
+    if !out.is_empty()
+        && !out.ends_with([
+            ' ', '(', '\n', '^', '_', '+', '-', '=', '<', '>', ',', ';', '&',
+        ])
+    {
+        out.push(' ');
     }
-    out.push_str(rest);
-    out
+    out.push_str(token);
 }
 
-fn replace_one_arg_text_macro(input: &str, macro_name: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(macro_name) {
-        out.push_str(&rest[..pos]);
-        let after = rest[pos + macro_name.len()..].trim_start();
-        if let Some((end1, arg1)) = find_brace_group(after, 0) {
-            out.push('"');
-            out.push_str(&arg1.replace('"', "\\\""));
-            out.push('"');
-            rest = &after[end1 + 1..];
-            continue;
-        }
-        out.push_str(macro_name);
-        rest = &rest[pos + macro_name.len()..];
-    }
-    out.push_str(rest);
-    out
+fn is_typst_builtin_ident(ident: &str) -> bool {
+    matches!(
+        ident,
+        "sin"
+            | "cos"
+            | "tan"
+            | "cot"
+            | "sec"
+            | "csc"
+            | "arcsin"
+            | "arccos"
+            | "arctan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "log"
+            | "ln"
+            | "exp"
+            | "lim"
+            | "max"
+            | "min"
+            | "sup"
+            | "inf"
+            | "det"
+            | "dim"
+            | "gcd"
+            | "arg"
+            | "deg"
+            | "Pr"
+            | "mod"
+    )
 }
 
-fn convert_script_braces(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if (bytes[i] == b'^' || bytes[i] == b'_')
-            && i + 1 < bytes.len()
-            && bytes[i + 1] == b'{'
-            && let Some((end, inner)) = find_brace_group(input, i + 1)
-        {
-            out.push(bytes[i] as char);
-            out.push('(');
-            out.push_str(&convert_script_braces(inner));
-            out.push(')');
-            i = end + 1;
-            continue;
+fn format_latex_env(env: &str, body: &str) -> String {
+    let rows: Vec<&str> = body
+        .split(" \\ ")
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .collect();
+    match env {
+        "pmatrix" | "bmatrix" | "Bmatrix" | "vmatrix" | "Vmatrix" | "matrix" => {
+            let delim = match env {
+                "pmatrix" => "\"(\"",
+                "bmatrix" => "\"[\"",
+                "Bmatrix" => "\"{\"",
+                "vmatrix" => "\"|\"",
+                "Vmatrix" => "\"||\"",
+                _ => "#none",
+            };
+            let formatted_rows: Vec<String> = rows
+                .iter()
+                .map(|r| r.split('&').map(str::trim).collect::<Vec<_>>().join(", "))
+                .collect();
+            format!("mat(delim: {delim}, {})", formatted_rows.join("; "))
         }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        "cases" => {
+            let formatted_rows: Vec<String> = rows.iter().map(|r| (*r).to_string()).collect();
+            format!("cases({})", formatted_rows.join(", "))
+        }
+        "aligned" | "align" | "align*" | "gather" | "gather*" | "split" => rows.join(" \\ "),
+        _ => body.trim().to_string(),
     }
-    out
+}
+
+fn map_latex_symbol(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "cdot" => "dot",
+        "times" => "times",
+        "div" => "div",
+        "pm" => "plus.minus",
+        "mp" => "minus.plus",
+        "leq" | "le" => "<=",
+        "geq" | "ge" => ">=",
+        "neq" | "ne" => "!=",
+        "approx" => "approx",
+        "equiv" => "equiv",
+        "sim" => "tilde.op",
+        "simeq" => "tilde.eq",
+        "cong" => "tilde.equiv",
+        "propto" => "prop",
+        "ll" => "<<",
+        "gg" => ">>",
+        "infty" => "infinity",
+        "to" | "rightarrow" => "->",
+        "leftarrow" => "<-",
+        "leftrightarrow" => "<->",
+        "Rightarrow" => "=>",
+        "Leftarrow" => "arrow.l.double",
+        "Leftrightarrow" => "<=>",
+        "mapsto" => "|->",
+        "sum" => "sum",
+        "prod" => "product",
+        "coprod" => "product.co",
+        "int" => "integral",
+        "iint" => "integral.double",
+        "iiint" => "integral.triple",
+        "oint" => "integral.cont",
+        "partial" => "partial",
+        "nabla" => "nabla",
+        "forall" => "forall",
+        "exists" => "exists",
+        "in" => "in",
+        "notin" => "in.not",
+        "subset" => "subset",
+        "subseteq" => "subset.eq",
+        "supset" => "supset",
+        "supseteq" => "supset.eq",
+        "cup" => "union",
+        "cap" => "sect",
+        "bigcup" => "union.big",
+        "bigcap" => "sect.big",
+        "emptyset" | "varnothing" => "emptyset",
+        "mid" => "|",
+        "perp" => "perp",
+        "parallel" => "parallel",
+        "angle" => "angle",
+        "dots" | "ldots" => "dots.h",
+        "cdots" => "dots.c",
+        "vdots" => "dots.v",
+        "ddots" => "dots.down",
+        "sin" => "sin",
+        "cos" => "cos",
+        "tan" => "tan",
+        "cot" => "cot",
+        "sec" => "sec",
+        "csc" => "csc",
+        "arcsin" => "arcsin",
+        "arccos" => "arccos",
+        "arctan" => "arctan",
+        "sinh" => "sinh",
+        "cosh" => "cosh",
+        "tanh" => "tanh",
+        "log" => "log",
+        "ln" => "ln",
+        "exp" => "exp",
+        "lim" => "lim",
+        "limsup" => "limsup",
+        "liminf" => "liminf",
+        "max" => "max",
+        "min" => "min",
+        "sup" => "sup",
+        "inf" => "inf",
+        "det" => "det",
+        "dim" => "dim",
+        "gcd" => "gcd",
+        "arg" => "arg",
+        "deg" => "deg",
+        "Pr" => "Pr",
+        "bmod" | "pmod" => "mod",
+        "alpha" => "alpha",
+        "beta" => "beta",
+        "gamma" => "gamma",
+        "delta" => "delta",
+        "epsilon" => "epsilon",
+        "varepsilon" => "epsilon.alt",
+        "zeta" => "zeta",
+        "eta" => "eta",
+        "theta" => "theta",
+        "vartheta" => "theta.alt",
+        "iota" => "iota",
+        "kappa" => "kappa",
+        "lambda" => "lambda",
+        "mu" => "mu",
+        "nu" => "nu",
+        "xi" => "xi",
+        "pi" => "pi",
+        "rho" => "rho",
+        "sigma" => "sigma",
+        "tau" => "tau",
+        "upsilon" => "upsilon",
+        "phi" => "phi",
+        "varphi" => "phi.alt",
+        "chi" => "chi",
+        "psi" => "psi",
+        "omega" => "omega",
+        "Gamma" => "Gamma",
+        "Delta" => "Delta",
+        "Theta" => "Theta",
+        "Lambda" => "Lambda",
+        "Xi" => "Xi",
+        "Pi" => "Pi",
+        "Sigma" => "Sigma",
+        "Phi" => "Phi",
+        "Psi" => "Psi",
+        "Omega" => "Omega",
+        "quad" => "quad",
+        "qquad" => "wide",
+        _ => return None,
+    })
+}
+
+/// PDF 导出页面与排版选项。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PdfExportOptions {
+    pub paper: &'static str,
+    pub margin_cm: f32,
+    pub font_pt: f32,
+    pub page_numbers: bool,
+}
+
+impl Default for PdfExportOptions {
+    fn default() -> Self {
+        Self {
+            paper: "a4",
+            margin_cm: 2.0,
+            font_pt: 11.0,
+            page_numbers: true,
+        }
+    }
 }
 
 /// Markdown → typst 源码。
 pub fn markdown_to_typst(markdown: &str, image_base: Option<&Path>) -> String {
-    let mut out = String::from(
-        "#set page(paper: \"a4\", margin: 2cm, numbering: \"1 / 1\")\n\
-         #set text(font: (\"Noto Sans CJK SC\", \"DejaVu Sans\"), size: 11pt, lang: \"zh\")\n\
+    markdown_to_typst_with_options(markdown, image_base, PdfExportOptions::default())
+}
+
+/// Markdown → typst 源码（带纸张、页边距、字号与页码选项）。
+pub fn markdown_to_typst_with_options(
+    markdown: &str,
+    image_base: Option<&Path>,
+    pdf_opts: PdfExportOptions,
+) -> String {
+    let numbering = if pdf_opts.page_numbers {
+        ", numbering: \"1 / 1\""
+    } else {
+        ""
+    };
+    let mut out = format!(
+        "#set page(paper: \"{}\", margin: {:.1}cm{numbering})\n\
+         #set text(font: (\"Noto Sans CJK SC\", \"DejaVu Sans\"), size: {:.1}pt, lang: \"zh\")\n\
+         #show math.equation: set text(font: (\"STIX Two Math\", \"New Computer Modern Math\", \"Latin Modern Math\", \"DejaVu Math TeX Gyre\", \"Noto Sans Math\", \"Noto Sans CJK SC\"))\n\
          #set par(justify: true)\n\n",
+        pdf_opts.paper,
+        pdf_opts.margin_cm.clamp(0.8, 4.0),
+        pdf_opts.font_pt.clamp(8.5, 16.0),
     );
 
     let options = Options::ENABLE_STRIKETHROUGH
@@ -429,6 +863,14 @@ fn collect_system_fonts() -> (Vec<Font>, FontBook) {
             if !matches!(ext.as_str(), "ttf" | "otf" | "ttc") {
                 continue;
             }
+            // 跳过彩色/Emoji 字体，避免 Typst 数学/文本回退选中 SVG 位图数字导致基线错位
+            let lower_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if lower_name.contains("emoji") || lower_name.contains("colrv1") {
+                continue;
+            }
             let Ok(bytes) = fs::read(&path) else {
                 continue;
             };
@@ -495,24 +937,34 @@ impl typst::World for TypstWorld {
     }
 }
 
-/// 将 LaTeX 数学公式编译为纯矢量 SVG 字符串（供 HTML 导出内嵌；失败返回 None）。
-pub fn render_math_svg(latex: &str, display: bool, font_size_pt: f32) -> Option<String> {
+/// 将 LaTeX 数学公式编译为纯矢量 SVG 字符串（可指定前景色、边距与行内/块级模式；失败返回 None）。
+fn render_math_svg_styled(
+    latex: &str,
+    display: bool,
+    font_size_pt: f32,
+    fg_hex: &str,
+    margin: &str,
+) -> Option<String> {
     let typst_expr = latex_to_typst_math(latex);
     if typst_expr.trim().is_empty() {
         return None;
     }
     let pt = font_size_pt.clamp(10.0, 24.0);
-    let math_line = if display {
-        format!("$ {typst_expr} $")
+    let src = if display {
+        format!(
+            "#set page(width: auto, height: auto, margin: {margin}, fill: none)\n\
+             #set text(size: {pt:.1}pt, fill: rgb(\"{fg_hex}\"))\n\
+             #show math.equation: set text(font: (\"STIX Two Math\", \"New Computer Modern Math\", \"Latin Modern Math\", \"DejaVu Math TeX Gyre\", \"Noto Sans Math\", \"Noto Sans CJK SC\"))\n\
+             $ {typst_expr} $\n"
+        )
     } else {
-        format!("${typst_expr}$")
+        format!(
+            "#set page(width: auto, height: auto, margin: {margin}, fill: none)\n\
+             #set text(size: {pt:.1}pt, fill: rgb(\"{fg_hex}\"), top-edge: \"bounds\", bottom-edge: \"bounds\")\n\
+             #show math.equation: set text(font: (\"STIX Two Math\", \"New Computer Modern Math\", \"Latin Modern Math\", \"DejaVu Math TeX Gyre\", \"Noto Sans Math\", \"Noto Sans CJK SC\"))\n\
+             ${typst_expr}$\n"
+        )
     };
-    let margin = if display { "4pt" } else { "1pt" };
-    let src = format!(
-        "#set page(width: auto, height: auto, margin: {margin}, fill: none)\n\
-         #set text(size: {pt:.1}pt, fill: rgb(\"#1f2430\"))\n\
-         {math_line}\n"
-    );
     let world = TypstWorld::new(&src);
     let doc: typst_layout::PagedDocument = typst::compile(&world).output.ok()?;
     let page = doc.pages().first()?;
@@ -525,33 +977,22 @@ pub fn render_math_svg(latex: &str, display: bool, font_size_pt: f32) -> Option<
     ))
 }
 
-/// 将块级 LaTeX 数学公式编译为 SVG 再光栅化为 BGRA 像素缓冲（用于 GPUI 渲染排版公式）。
-pub fn render_math_block_bgra(
+/// 将 LaTeX 数学公式编译为纯矢量 SVG 字符串（供 HTML 导出内嵌；失败返回 None）。
+pub fn render_math_svg(latex: &str, display: bool, font_size_pt: f32) -> Option<String> {
+    let margin = if display { "4pt" } else { "1pt" };
+    render_math_svg_styled(latex, display, font_size_pt, "#1f2430", margin)
+}
+
+fn render_math_bgra_inner(
     latex: &str,
     dark: bool,
     font_size: f32,
+    display: bool,
+    margin: &str,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    let typst_expr = latex_to_typst_math(latex);
-    if typst_expr.trim().is_empty() {
-        return None;
-    }
     let fg_hex = if dark { "#cdd6f4" } else { "#1f2430" };
-    let pt = (font_size * 0.85).clamp(11.0, 24.0);
-    let src = format!(
-        "#set page(width: auto, height: auto, margin: 6pt, fill: none)\n\
-         #set text(size: {pt:.1}pt, fill: rgb(\"{fg_hex}\"))\n\
-         $ {typst_expr} $\n"
-    );
-    let world = TypstWorld::new(&src);
-    let doc: typst_layout::PagedDocument = typst::compile(&world).output.ok()?;
-    let page = doc.pages().first()?;
-    let svg_str = typst_svg::svg(
-        page,
-        &typst_svg::SvgOptions {
-            render_bleed: false,
-            pretty: false,
-        },
-    );
+    let pt = (font_size * 0.85).clamp(10.0, 24.0);
+    let svg_str = render_math_svg_styled(latex, display, pt, fg_hex, margin)?;
     let tree = resvg::usvg::Tree::from_str(&svg_str, &resvg::usvg::Options::default()).ok()?;
     let sz = tree.size();
     let scale = 2.0f32;
@@ -581,9 +1022,35 @@ pub fn render_math_block_bgra(
     Some((bgra, pw, ph))
 }
 
+/// 将块级 LaTeX 数学公式编译为 SVG 再光栅化为 BGRA 像素缓冲（用于 GPUI 渲染排版公式）。
+pub fn render_math_block_bgra(
+    latex: &str,
+    dark: bool,
+    font_size: f32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    render_math_bgra_inner(latex, dark, font_size, true, "6pt")
+}
+
+/// 将行内 `$...$` LaTeX 公式编译为紧凑型 BGRA 像素缓冲（供编辑器行内排版嵌入）。
+pub fn render_inline_math_bgra(
+    latex: &str,
+    dark: bool,
+    font_size: f32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    render_math_bgra_inner(latex, dark, font_size, false, "(x: 1pt, y: 2pt)")
+}
+
 /// Markdown → PDF 字节流（编译约数十到数百毫秒，建议后台线程调用）。
 pub fn markdown_to_pdf(markdown: &str, doc_dir: Option<&Path>) -> Result<Vec<u8>, String> {
-    let typst_source = markdown_to_typst(markdown, doc_dir);
+    markdown_to_pdf_with_options(markdown, doc_dir, PdfExportOptions::default())
+}
+
+pub fn markdown_to_pdf_with_options(
+    markdown: &str,
+    doc_dir: Option<&Path>,
+    pdf_opts: PdfExportOptions,
+) -> Result<Vec<u8>, String> {
+    let typst_source = markdown_to_typst_with_options(markdown, doc_dir, pdf_opts);
     let world = TypstWorld::new(&typst_source);
     let document = typst::compile(&world).output.map_err(|errors| {
         errors
@@ -659,14 +1126,50 @@ mod tests {
 
     #[test]
     fn math_block_renders_nonempty_pixmap() {
-        let rendered = render_math_block_bgra(r"\frac{E}{m} = c^2", false, 18.0);
-        let (bytes, w, h) = rendered.expect("Typst+resvg 应成功光栅化数学公式");
-        assert!(w > 10 && h > 10);
-        assert_eq!(bytes.len(), (w * h * 4) as usize);
+        let samples = [
+            r"\frac{E}{m} = c^2",
+            r"E = mc^2",
+            r"x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}",
+            r"\int_{0}^{\infty} e^{-x^2} dx = \frac{\sqrt{\pi}}{2}",
+            r"\sum_{i=1}^{n} a_{ij} + \binom{n}{k} + \sqrt[3]{x}",
+            r"\mathbb{R}, \mathbf{x}, \vec{a}, \hat{y}, \bar{z}, \overline{AB}",
+            r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}",
+            r"f(x) = \begin{cases} x^2, & x \ge 0 \\ -x, & x < 0 \end{cases}",
+            r"\begin{aligned} a &= b + c \\ d &= e + f \end{aligned}",
+            r"\left\{ x \in \mathbb{R} \mid x > 0 \right\}",
+        ];
+        for latex in samples {
+            let rendered = render_math_block_bgra(latex, false, 18.0);
+            let (bytes, w, h) = rendered.unwrap_or_else(|| {
+                panic!(
+                    "LaTeX 渲染失败：{latex} -> typst: {}",
+                    latex_to_typst_math(latex)
+                )
+            });
+            assert!(w > 5 && h > 5, "空尺寸：{latex}");
+            assert_eq!(bytes.len(), (w * h * 4) as usize);
+            assert!(
+                bytes.iter().skip(3).step_by(4).any(|&a| a > 0),
+                "应包含非透明前景像素：{latex}"
+            );
+        }
+
+        for inline_latex in [r"E = mc^2", r"\frac{1}{2} + dx", r"\pi r^2"] {
+            let (bytes, w, h) = render_inline_math_bgra(inline_latex, false, 18.0)
+                .unwrap_or_else(|| panic!("行内公式渲染失败：{inline_latex}"));
+            assert!(w > 4 && h > 4);
+            assert_eq!(bytes.len(), (w * h * 4) as usize);
+            assert!(bytes.iter().skip(3).step_by(4).any(|&a| a > 0));
+        }
+
+        // 回归校验：分数不应回退选中彩色 Emoji SVG 位图数字，且分子/分母纵向分布合理
+        let frac_svg = render_math_svg(r"\frac{1}{2}", true, 16.0).unwrap();
         assert!(
-            bytes.iter().skip(3).step_by(4).any(|&a| a > 0),
-            "应包含非透明前景像素"
+            !frac_svg.contains("<image"),
+            "分数 SVG 不应回退为 Emoji 位图：{frac_svg}"
         );
+        let (_, _, ih) = render_inline_math_bgra(r"\frac{1}{2}", false, 18.0).unwrap();
+        assert!(ih >= 60, "行内分数不应被上下裁切，实际高度={ih}");
     }
 
     #[test]
@@ -679,5 +1182,23 @@ mod tests {
             "第一项应为已勾选：{src}"
         );
         assert!(src[second..].contains("[ ]"), "第二项应为未勾选：{src}");
+    }
+
+    #[test]
+    fn custom_pdf_export_options_apply_to_preamble() {
+        let typ = markdown_to_typst_with_options(
+            "# 测试",
+            None,
+            PdfExportOptions {
+                paper: "us-letter",
+                margin_cm: 1.5,
+                font_pt: 12.0,
+                page_numbers: false,
+            },
+        );
+        assert!(typ.contains("paper: \"us-letter\""));
+        assert!(typ.contains("margin: 1.5cm"));
+        assert!(typ.contains("size: 12.0pt"));
+        assert!(!typ.contains("numbering:"));
     }
 }

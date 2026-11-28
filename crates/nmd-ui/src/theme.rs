@@ -204,6 +204,8 @@ pub struct UiSettings {
     pub focus_mode: bool,
     /// 打字机滚动：编辑与移动光标时保持当前行居中。
     pub typewriter_scroll: bool,
+    /// 代码块是否自动换行（默认 false，保持水平紧凑展示）。
+    pub code_wrap: bool,
     /// 启动时自动恢复上次会话（工作区/标签页/窗口几何）。
     pub restore_session: bool,
     pub ai_endpoint: String,
@@ -228,6 +230,7 @@ impl Default for UiSettings {
             tab_spaces: 2,
             focus_mode: false,
             typewriter_scroll: false,
+            code_wrap: false,
             restore_session: true,
             ai_endpoint: "https://api.openai.com/v1".into(),
             ai_model: "gpt-4o-mini".into(),

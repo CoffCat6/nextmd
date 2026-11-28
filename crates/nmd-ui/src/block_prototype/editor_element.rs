@@ -24,6 +24,12 @@ pub(super) struct PrepaintState {
     table_cells: Vec<TableCellHit>,
     /// 代码块顶部标题栏与复制按钮绘制数据。
     code_badges: Vec<CodeCopyBadge>,
+    /// 图片块命中区（双击放大查看 Lightbox）。
+    image_boxes: Vec<ImageHitBox>,
+    /// 行内及块级已渲染数学公式命中区。
+    math_boxes: Vec<MathHitBox>,
+    /// 光标位于公式块或行内公式内时的实时预览浮层。
+    math_preview: Option<MathPreviewCard>,
     /// AI 流式 Ghost Text 行几何（起始点 + 行高 + 分行塑形结果）。
     ghost_lines: Option<(Point<Pixels>, f32, Vec<WrappedLine>)>,
 }
@@ -34,14 +40,12 @@ pub(super) struct TableRowPaint {
     pub(super) cells: Vec<String>,
     pub(super) alignments: Vec<nmd_core::TableAlignment>,
     pub(super) is_header: bool,
+    pub(super) row_index: usize,
     /// 分隔行标记（M2 表格编辑用）。
     #[allow(dead_code)]
     pub(super) separator_row: bool,
     pub(super) col_widths: Arc<Vec<Pixels>>,
-}
-
-pub(super) fn line_height_of(font_size: Pixels, line_height: f32) -> Pixels {
-    font_size * line_height.max(1.0)
+    pub(super) active_cell: Option<(usize, String)>,
 }
 
 /// 专注模式：将非活动块的文本前景透明度按比例柔化。
@@ -74,11 +78,22 @@ pub fn block_vertical_margins(kind: &BlockKind) -> (f32, f32) {
 
 /// 单个逻辑行的视觉行数（快速几何近似；wrap 宽 = 内容宽 - 缩进）。
 /// 代码块不换行（恒 1，与 Typora 一致）；空行 1。
+#[cfg(test)]
 pub(super) fn line_visual_count(
     doc: &Document,
     line: usize,
     base_size: f32,
     content_width: f32,
+) -> u32 {
+    line_visual_count_with_code_wrap(doc, line, base_size, content_width, false)
+}
+
+pub(super) fn line_visual_count_with_code_wrap(
+    doc: &Document,
+    line: usize,
+    base_size: f32,
+    content_width: f32,
+    code_wrap: bool,
 ) -> u32 {
     let line_start = doc.line_start(line);
     let line_end = doc.line_end(line);
@@ -86,7 +101,7 @@ pub(super) fn line_visual_count(
         return 1;
     };
     let block = doc.block(block_index);
-    if matches!(block.kind, BlockKind::CodeBlock { .. }) {
+    if matches!(block.kind, BlockKind::CodeBlock { .. }) && !code_wrap {
         return 1;
     }
     let text = doc.text_slice(line_start..line_end);
@@ -150,35 +165,35 @@ pub(super) fn rebuild_heights(
         let pitch = font * lh_scale + LINE_GAP;
         let (top_margin, bottom_margin) = block_vertical_margins(&block.kind);
 
-        if let BlockKind::Table { alignments } = &block.kind {
-            let is_editing = active_block == Some(index);
-            if !is_editing {
-                let table_text = doc.text_slice(block.start..block.end);
-                let layout = crate::table_layout::compute_table_layout(
-                    &table_text,
-                    alignments,
-                    px(avail_width),
-                    px(base_size),
-                );
-                let row_count = last_line - first_line + 1;
-                for i in 0..row_count {
-                    let line = first_line + i;
-                    let h = layout
-                        .row_heights
-                        .get(i)
-                        .copied()
-                        .map_or((base_size * 1.5).max(30.0), f32::from);
-                    let mut row_h = h;
-                    if i == 0 {
-                        row_h += top_margin;
-                    }
-                    if i == row_count - 1 {
-                        row_h += bottom_margin;
-                    }
-                    heights[line] = row_h;
+        if let BlockKind::Table { alignments } = &block.kind
+            && hide_code_fences
+        {
+            let _ = active_block;
+            let table_text = doc.text_slice(block.start..block.end);
+            let layout = crate::table_layout::compute_table_layout(
+                &table_text,
+                alignments,
+                px(avail_width),
+                px(base_size),
+            );
+            let row_count = last_line - first_line + 1;
+            for i in 0..row_count {
+                let line = first_line + i;
+                let h = layout
+                    .row_heights
+                    .get(i)
+                    .copied()
+                    .map_or((base_size * 1.5).max(30.0), f32::from);
+                let mut row_h = h;
+                if i == 0 {
+                    row_h += top_margin;
                 }
-                continue;
+                if i == row_count - 1 {
+                    row_h += bottom_margin;
+                }
+                heights[line] = row_h;
             }
+            continue;
         }
 
         if matches!(block.kind, BlockKind::CodeBlock { .. })
@@ -222,8 +237,8 @@ pub(super) fn rebuild_heights(
         if matches!(block.kind, BlockKind::MathBlock) && active_block != Some(index) {
             let formula = extract_math_formula(&doc.block_text(index));
             if let Some(Some((_, pw, ph))) = math_cache
-                .get(&(formula.clone(), false))
-                .or_else(|| math_cache.get(&(formula, true)))
+                .get(&(formula.clone(), false, false))
+                .or_else(|| math_cache.get(&(formula, true, false)))
             {
                 let avail = (avail_width - 32.0).max(60.0);
                 let disp_scale = (avail / (*pw as f32 * 0.5)).min(1.0);
@@ -340,24 +355,32 @@ pub(super) struct RenderedRowInfo {
     pub(super) map: Vec<u32>,
 }
 
+/// 渲染态单行描述：`(内容, 行内跨度, 行首相对块起点的偏移, 行内 `$...$` 公式区间)`。
+pub(super) type RenderedBlockLine = (String, Vec<InlineSpan>, usize, Vec<(Range<usize>, String)>);
+
 /// 当前块的渲染态行（每帧每块构建一次，替代旧每行 O(块行数) 重切分）。
 pub(super) struct RenderedBlock {
     pub(super) index: usize,
-    /// 每渲染行：(内容, 已裁剪到该行的跨度, 行起始在渲染文本中的偏移)。
-    pub(super) lines: Vec<(String, Vec<InlineSpan>, usize)>,
+    pub(super) lines: Vec<RenderedBlockLine>,
 }
 
 pub(super) fn build_rendered_block(
     index: usize,
     text: &str,
     spans: &[InlineSpan],
+    inline_maths: &[(Range<usize>, String)],
 ) -> RenderedBlock {
     let mut lines = Vec::new();
     let mut offset = 0usize;
     for line in text.split('\n') {
         let end = offset + line.len();
         let line_spans = spans_for_line(spans, offset, end);
-        lines.push((line.to_string(), line_spans, offset));
+        let line_maths = inline_maths
+            .iter()
+            .filter(|(r, _)| r.start >= offset && r.end <= end)
+            .map(|(r, latex)| ((r.start - offset)..(r.end - offset), latex.clone()))
+            .collect();
+        lines.push((line.to_string(), line_spans, offset, line_maths));
         offset = end + 1; // 跳过 '\n'
     }
     RenderedBlock { index, lines }
@@ -493,6 +516,7 @@ impl Element for BlocksElement {
         base_font.family = view.settings.body_font.clone().into();
         let base_size = window.text_style().font_size.to_pixels(window.rem_size());
         let dark = view.settings.theme_mode.is_dark(window.appearance());
+        let _ = ensure_italic_fallback(window, &base_font.family, &view.settings.mono_font);
         let _ = syntect_theme_name(dark);
         let width = f32::from(bounds.size.width);
         let focused = view.focus.is_focused(window);
@@ -541,6 +565,9 @@ impl Element for BlocksElement {
             task_boxes,
             table_cells,
             code_badges,
+            image_boxes,
+            math_boxes,
+            math_preview,
             ghost_lines,
             base_line,
             visible_lines,
@@ -563,6 +590,7 @@ impl Element for BlocksElement {
             let mono_font = view.settings.mono_font.clone();
             let line_height = view.settings.line_height.max(1.0);
             let focus_mode = view.settings.focus_mode;
+            let code_wrap = view.settings.code_wrap;
             let doc_dir = view
                 .path
                 .as_ref()
@@ -584,7 +612,7 @@ impl Element for BlocksElement {
             let mut rendered_updates: Vec<(usize, RenderedEntry)> = Vec::new();
             let mut code_updates: Vec<(CodeRunsKey, Vec<Vec<TextRun>>)> = Vec::new();
             let mut image_requests: Vec<String> = Vec::new();
-            let mut math_requests: Vec<(String, bool)> = Vec::new();
+            let mut math_requests: Vec<(String, bool, bool)> = Vec::new();
 
             // ---- 视口计算（Phase 1-D）：滚动容器的 content_mask 即裁剪区。
             let mask = window.content_mask().bounds;
@@ -615,6 +643,8 @@ impl Element for BlocksElement {
             let mut task_boxes: Vec<(Bounds<Pixels>, usize)> = Vec::new();
             let mut table_cells: Vec<TableCellHit> = Vec::new();
             let mut code_badges: Vec<CodeCopyBadge> = Vec::new();
+            let mut image_boxes: Vec<ImageHitBox> = Vec::new();
+            let mut math_boxes: Vec<MathHitBox> = Vec::new();
             // 当前块的渲染态行（跨行复用；每帧每块构建一次而非每行一次）
             let mut rendered_block: Option<RenderedBlock> = None;
             // 表格双阶段协商列宽缓存（整块一次，行进复用）
@@ -626,10 +656,11 @@ impl Element for BlocksElement {
                 let line_start = doc.line_start(line);
                 let line_end = doc.line_end(line);
                 let block = doc.block_at(line_start);
-                // 预览模式与纯源码模式：全部源码态
+                // 预览模式与纯源码模式：全部源码态；表格在所见即所得模式下始终保持网格就地编辑
                 let is_source = all_source
                     || block.is_none_or(|index| {
-                        Some(index) == active_block
+                        (Some(index) == active_block
+                            && !matches!(doc.block(index).kind, BlockKind::Table { .. }))
                             || matches!(doc.block(index).kind, BlockKind::CodeBlock { .. })
                     });
 
@@ -743,11 +774,11 @@ impl Element for BlocksElement {
                         });
                         continue;
                     }
-                    // 源码行换行；代码块不换行（Typora 行为）
+                    // 源码行换行；代码块按设置决定是否换行
                     if focus_mode && !all_source && block.is_some() && !is_active {
                         fade_runs(&mut runs, 0.42);
                     }
-                    let wrap_width = (!is_code).then(|| width.max(px(40.)));
+                    let wrap_width = (!is_code || code_wrap).then(|| width.max(px(40.)));
                     wrapped = window
                         .text_system()
                         .shape_text(
@@ -774,7 +805,7 @@ impl Element for BlocksElement {
 
                 match kind.as_ref() {
                     Some(BlockKind::Table { .. }) => {
-                        // 表格渲染态：本行 = 表格的一行，网格在 paint 阶段绘制
+                        // 表格渲染态（含活动单元格就地编辑）：本行 = 表格的一行，网格在 paint 阶段绘制
                         let index = block.unwrap();
                         let table = doc.block(index);
                         let first_line_of_block = doc.line_of(table.start);
@@ -795,6 +826,22 @@ impl Element for BlocksElement {
                         }
                         let text = doc.text_slice(line_start..line_end);
                         let cells = split_table_cells(&text);
+                        let is_active_row = Some(index) == active_block
+                            && doc.line_of(sel.head.min(doc.len_bytes())) == line;
+                        let active_col = is_active_row
+                            .then(|| {
+                                commands::table_cell_col_at(
+                                    &text,
+                                    sel.head.saturating_sub(line_start),
+                                )
+                            })
+                            .flatten();
+                        let mut active_cell_paint: Option<(usize, String)> = None;
+                        let mut active_entry_wrapped: Option<WrappedLine> = None;
+                        let mut active_entry_origin = point(bounds.origin.x, y);
+                        let mut active_entry_row_h = row_h;
+                        let mut active_rendered_row: Option<RenderedRowInfo> = None;
+
                         if let Some(alignments) = table_alignments(&kind).cloned() {
                             let col_widths = match &current_table_layout {
                                 Some((prev_idx, widths)) if *prev_idx == index => widths.clone(),
@@ -811,6 +858,246 @@ impl Element for BlocksElement {
                                     widths
                                 }
                             };
+                            let cell_pad = px(8.);
+                            let cell_font_size = (font_size * 0.92).max(px(13.));
+                            let cell_line_h = cell_font_size * 1.35;
+                            let cell_y_offset = if px(line_h) > cell_line_h * 1.5 {
+                                px(6.)
+                            } else {
+                                ((px(line_h) - cell_line_h) / 2.0).max(px(4.))
+                            };
+                            let mut cell_font = base_font.clone();
+                            if row == 0 {
+                                cell_font.weight = gpui::FontWeight(700.);
+                            }
+
+                            let mut cell_x = bounds.origin.x;
+                            for (col, &col_w) in col_widths.iter().enumerate() {
+                                let caret_rel = commands::table_cell_caret_offset(&text, col);
+                                let (cs_edit, ce_edit) =
+                                    commands::table_cell_editable_span(&text, col)
+                                        .unwrap_or((caret_rel, caret_rel));
+                                let cell_src_start = line_start + cs_edit;
+                                let cell_src_end = line_start + ce_edit;
+                                let raw_edit = &text[cs_edit..ce_edit];
+                                let cell_w = (col_w - cell_pad * 2.0).max(px(10.));
+                                let text_origin = point(cell_x + cell_pad, y + cell_y_offset);
+                                let is_cur_active = active_col == Some(col);
+
+                                let shaped_cell = if is_cur_active {
+                                    active_cell_paint = Some((col, raw_edit.to_string()));
+                                    if raw_edit.is_empty() {
+                                        None
+                                    } else {
+                                        let (src_spans, _) = parse_inline(raw_edit);
+                                        let runs = runs_from_spans(
+                                            &theme,
+                                            raw_edit,
+                                            &src_spans,
+                                            cell_font.clone(),
+                                            rgb(theme.fg).into(),
+                                            0,
+                                            &mono_font,
+                                        );
+                                        window
+                                            .text_system()
+                                            .shape_text(
+                                                SharedString::from(raw_edit.to_string()),
+                                                cell_font_size,
+                                                &runs,
+                                                Some(cell_w),
+                                                Some(6),
+                                            )
+                                            .ok()
+                                            .and_then(|lines| lines.into_iter().next())
+                                    }
+                                } else {
+                                    let trimmed = cells.get(col).map(|s| s.trim()).unwrap_or("");
+                                    if trimmed.is_empty() {
+                                        None
+                                    } else {
+                                        let (_, rendered_cell) = parse_inline(trimmed);
+                                        let runs = runs_from_spans(
+                                            &theme,
+                                            &rendered_cell.text,
+                                            &rendered_cell.spans,
+                                            cell_font.clone(),
+                                            rgb(theme.fg).into(),
+                                            0,
+                                            &mono_font,
+                                        );
+                                        window
+                                            .text_system()
+                                            .shape_text(
+                                                SharedString::from(rendered_cell.text),
+                                                cell_font_size,
+                                                &runs,
+                                                Some(cell_w),
+                                                Some(6),
+                                            )
+                                            .ok()
+                                            .and_then(|lines| lines.into_iter().next())
+                                    }
+                                };
+
+                                if is_cur_active {
+                                    // 活动单元格焦点外框
+                                    let cell_box = Bounds::new(
+                                        point(cell_x + px(1.), y + px(1.)),
+                                        size(
+                                            (col_w - px(2.)).max(px(4.)),
+                                            (px(line_h) - px(2.)).max(px(4.)),
+                                        ),
+                                    );
+                                    overlays.push(fill(
+                                        Bounds::new(
+                                            cell_box.origin,
+                                            size(cell_box.size.width, px(1.5)),
+                                        ),
+                                        rgb(theme.blue),
+                                    ));
+                                    overlays.push(fill(
+                                        Bounds::new(
+                                            point(cell_box.left(), cell_box.bottom() - px(1.5)),
+                                            size(cell_box.size.width, px(1.5)),
+                                        ),
+                                        rgb(theme.blue),
+                                    ));
+                                    overlays.push(fill(
+                                        Bounds::new(
+                                            cell_box.origin,
+                                            size(px(1.5), cell_box.size.height),
+                                        ),
+                                        rgb(theme.blue),
+                                    ));
+                                    overlays.push(fill(
+                                        Bounds::new(
+                                            point(cell_box.right() - px(1.5), cell_box.top()),
+                                            size(px(1.5), cell_box.size.height),
+                                        ),
+                                        rgb(theme.blue),
+                                    ));
+
+                                    // 活动单元格内选区高亮
+                                    if !selection.is_empty()
+                                        && selection.end > cell_src_start
+                                        && selection.start < cell_src_end
+                                        && let Some(w_cell) = shaped_cell.as_ref()
+                                    {
+                                        let s_rel = selection.start.saturating_sub(cell_src_start);
+                                        let e_rel = selection
+                                            .end
+                                            .min(cell_src_end)
+                                            .saturating_sub(cell_src_start);
+                                        for (rix, (rs, re)) in
+                                            wrapped_row_ranges(w_cell).into_iter().enumerate()
+                                        {
+                                            let s = s_rel.clamp(rs, re);
+                                            let e = e_rel.clamp(rs, re);
+                                            if s >= e {
+                                                continue;
+                                            }
+                                            let x0 = w_cell
+                                                .position_for_index(s, cell_line_h)
+                                                .map_or(0.0, |p| f32::from(p.x));
+                                            let x1 = w_cell
+                                                .position_for_index(e, cell_line_h)
+                                                .map_or(f32::from(cell_w), |p| f32::from(p.x));
+                                            if x1 > x0 {
+                                                let (by, bh) = centered_line_band(
+                                                    w_cell,
+                                                    cell_font_size,
+                                                    1.35,
+                                                    f32::from(cell_line_h),
+                                                );
+                                                let mut sq = fill(
+                                                    Bounds::new(
+                                                        point(
+                                                            text_origin.x + px(x0),
+                                                            text_origin.y
+                                                                + px(f32::from(cell_line_h)
+                                                                    * rix as f32
+                                                                    + by),
+                                                        ),
+                                                        size(px(x1 - x0), px(bh)),
+                                                    ),
+                                                    rgba(theme.selection),
+                                                );
+                                                sq.corner_radii = (2.5).into();
+                                                underlays.push(sq);
+                                            }
+                                        }
+                                    }
+
+                                    // 活动单元格内光标（兼容空单元格与多字节位置）
+                                    if focused && sel.is_empty() {
+                                        let local = sel
+                                            .head
+                                            .saturating_sub(cell_src_start)
+                                            .min(raw_edit.len());
+                                        if let Some(w_cell) = shaped_cell.as_ref()
+                                            && let Some(pos) =
+                                                w_cell.position_for_index(local, cell_line_h)
+                                        {
+                                            let (by, bh) = centered_line_band(
+                                                w_cell,
+                                                cell_font_size,
+                                                1.35,
+                                                f32::from(cell_line_h),
+                                            );
+                                            overlays.push(fill(
+                                                Bounds::new(
+                                                    point(
+                                                        text_origin.x + pos.x,
+                                                        text_origin.y + pos.y + px(by),
+                                                    ),
+                                                    size(px(2.), px(bh)),
+                                                ),
+                                                rgb(theme.blue),
+                                            ));
+                                        } else {
+                                            let caret_h = cell_font_size * 1.2;
+                                            let caret_y = text_origin.y
+                                                + ((cell_line_h - caret_h) * 0.5).max(px(0.));
+                                            overlays.push(fill(
+                                                Bounds::new(
+                                                    point(text_origin.x, caret_y),
+                                                    size(px(2.), caret_h),
+                                                ),
+                                                rgb(theme.blue),
+                                            ));
+                                        }
+                                    }
+
+                                    active_entry_origin = text_origin;
+                                    active_entry_row_h = f32::from(cell_line_h);
+                                    active_rendered_row = Some(RenderedRowInfo {
+                                        block_start: line_start,
+                                        content_len: ce_edit - cs_edit,
+                                        prefix_len: 0,
+                                        map: (cs_edit..ce_edit).map(|i| i as u32).collect(),
+                                    });
+                                    active_entry_wrapped = shaped_cell.clone();
+                                }
+
+                                table_cells.push(TableCellHit {
+                                    bounds: Bounds::new(point(cell_x, y), size(col_w, px(line_h))),
+                                    offset: line_start + caret_rel,
+                                    wrapped: shaped_cell,
+                                    text_origin,
+                                    cell_line_h,
+                                    cell_w,
+                                    alignment: alignments
+                                        .get(col)
+                                        .copied()
+                                        .unwrap_or(nmd_core::TableAlignment::None),
+                                    is_active: is_cur_active,
+                                    src_start: cell_src_start,
+                                    src_end: cell_src_end,
+                                });
+                                cell_x += col_w;
+                            }
+
                             table_rows.push(TableRowPaint {
                                 row_bounds: Bounds::new(
                                     point(bounds.origin.x, y),
@@ -819,32 +1106,26 @@ impl Element for BlocksElement {
                                 cells,
                                 alignments,
                                 is_header: row == 0,
+                                row_index: row,
                                 separator_row: false,
                                 col_widths: col_widths.clone(),
+                                active_cell: active_cell_paint,
                             });
-                            let mut cell_x = bounds.origin.x;
-                            for (col, &col_w) in col_widths.iter().enumerate() {
-                                let caret_rel = commands::table_cell_caret_offset(&text, col);
-                                table_cells.push(TableCellHit {
-                                    bounds: Bounds::new(point(cell_x, y), size(col_w, px(line_h))),
-                                    offset: line_start + caret_rel,
-                                });
-                                cell_x += col_w;
-                            }
                         }
                         entries.push(LineEntry {
-                            wrapped: None,
-                            origin: point(bounds.origin.x, y),
+                            wrapped: active_entry_wrapped,
+                            origin: active_entry_origin,
                             width: bounds.size.width,
                             font_size,
-                            row_h,
+                            row_h: active_entry_row_h,
                             height: px(line_h),
                             kind: kind.clone(),
-                            rendered_row: None,
+                            rendered_row: active_rendered_row,
                         });
                         continue;
                     }
                     Some(BlockKind::Image { alt, url }) => {
+                        let img_before = images.len();
                         // 图片渲染态：缓存命中画圆角图+图题；未加载/失败 → 占位行 + 异步解码
                         wrapped = prepaint_image_block(
                             alt,
@@ -861,6 +1142,14 @@ impl Element for BlocksElement {
                             &mut images,
                             &mut image_requests,
                         );
+                        if images.len() > img_before {
+                            image_boxes.push(ImageHitBox {
+                                bounds: images[img_before].bounds,
+                                url: url.clone(),
+                                alt: alt.clone(),
+                                resolved_key: resolve_image_url(url, doc_dir.as_deref()),
+                            });
+                        }
                         entries.push(LineEntry {
                             wrapped,
                             origin: point(bounds.origin.x, y),
@@ -891,6 +1180,7 @@ impl Element for BlocksElement {
                         let is_first = doc.line_of(binfo.start) == line;
                         let formula = extract_math_formula(&doc.block_text(index));
                         let raw_line = doc.text_slice(line_start..line_end);
+                        let img_before = images.len();
                         let entry = prepaint_math_block_line(
                             window,
                             bounds,
@@ -910,6 +1200,18 @@ impl Element for BlocksElement {
                             &mut math_requests,
                             &mut images,
                         );
+                        if is_first && images.len() > img_before {
+                            let formula_start = doc
+                                .block_text(index)
+                                .find(&formula)
+                                .map_or(binfo.start, |rel| binfo.start + rel);
+                            let formula_end = (formula_start + formula.len()).min(binfo.end);
+                            math_boxes.push(MathHitBox {
+                                bounds: images[img_before].bounds,
+                                src_range: formula_start..formula_end,
+                                latex: formula,
+                            });
+                        }
                         entries.push(entry);
                     }
                     _ => {
@@ -955,6 +1257,7 @@ impl Element for BlocksElement {
                                     index,
                                     &entry.rendered.text,
                                     &entry.rendered.spans,
+                                    &entry.rendered.inline_maths,
                                 )
                             } else {
                                 let parsed = parse_inline(&doc.block_text(index)).1;
@@ -967,7 +1270,12 @@ impl Element for BlocksElement {
                                         rendered: parsed.clone(),
                                     },
                                 ));
-                                build_rendered_block(index, &parsed.text, &parsed.spans)
+                                build_rendered_block(
+                                    index,
+                                    &parsed.text,
+                                    &parsed.spans,
+                                    &parsed.inline_maths,
+                                )
                             };
                             rendered_block = Some(inline);
                         }
@@ -978,7 +1286,8 @@ impl Element for BlocksElement {
                                 && line_in_block == 0;
                         if let Some(rb) = rendered_block.as_ref()
                             && (rb.lines.len() == source_count || is_setext_first)
-                            && let Some((content, spans, line_off)) = rb.lines.get(line_in_block)
+                            && let Some((content, spans, line_off, line_maths)) =
+                                rb.lines.get(line_in_block)
                         {
                             // 本帧新解析（缓存未命中）时从 rendered_updates 取映射
                             let fresh_map = rendered_updates.iter().rev().find_map(|(idx, e)| {
@@ -1000,14 +1309,7 @@ impl Element for BlocksElement {
                                     entry.rendered.source_map[*line_off..*line_off + content.len()]
                                         .to_vec()
                                 });
-                            let rendered_row = cached_map.or(fresh_map).map(|map| {
-                                RenderedRowInfo {
-                                    block_start: block_info.start,
-                                    content_len: content.len(),
-                                    prefix_len: 0, // 占位，下方按 prefix 修正
-                                    map,
-                                }
-                            });
+                            let raw_map = cached_map.or(fresh_map);
                             let (font, color, indent) = line_visual(
                                 &theme,
                                 kind.as_ref(),
@@ -1018,11 +1320,31 @@ impl Element for BlocksElement {
                             let origin = point(bounds.origin.x + px(indent), y);
                             let width = bounds.size.width - px(indent);
                             let prefix_text = item_prefix(&kind, line == first_line_of_block);
-                            let full_text = format!("{prefix_text}{content}");
+                            let prepared = prepare_rendered_line_with_inline_math(
+                                content,
+                                spans,
+                                line_maths,
+                                raw_map.as_deref(),
+                                prefix_text.len(),
+                                font_size,
+                                &font,
+                                dark,
+                                math_cache,
+                                has_math_renderer,
+                                &mut math_requests,
+                                window,
+                            );
+                            let rendered_row = prepared.map.map(|map| RenderedRowInfo {
+                                block_start: block_info.start,
+                                content_len: prepared.content.len(),
+                                prefix_len: prefix_text.len(),
+                                map,
+                            });
+                            let full_text = format!("{prefix_text}{}", prepared.content);
                             let mut runs = runs_from_spans(
                                 &theme,
                                 &full_text,
-                                spans,
+                                &prepared.spans,
                                 font,
                                 color,
                                 prefix_text.len(),
@@ -1031,10 +1353,6 @@ impl Element for BlocksElement {
                             if focus_mode && !preview_mode && block.is_some() && !is_active {
                                 fade_runs(&mut runs, 0.42);
                             }
-                            let rendered_row = rendered_row.map(|mut row| {
-                                row.prefix_len = prefix_text.len();
-                                row
-                            });
                             wrapped = window
                                 .text_system()
                                 .shape_text(
@@ -1046,6 +1364,17 @@ impl Element for BlocksElement {
                                 )
                                 .ok()
                                 .and_then(|lines| lines.into_iter().next());
+                            place_inline_math_images(
+                                prepared.placed,
+                                wrapped.as_ref(),
+                                origin,
+                                row_h,
+                                block_info.start,
+                                font_size,
+                                line_height,
+                                &mut images,
+                                Some(&mut math_boxes),
+                            );
                             entries.push(LineEntry {
                                 wrapped,
                                 origin,
@@ -1215,6 +1544,9 @@ impl Element for BlocksElement {
             // source_map 换算为 entry 文本偏移后按 wrap 边界分片（Phase 2-G3）
             if !selection.is_empty() {
                 for (i, entry) in entries.iter().enumerate() {
+                    if !all_source && matches!(entry.kind, Some(BlockKind::Table { .. })) {
+                        continue;
+                    }
                     let line = first_line + i;
                     let ls = doc.line_start(line);
                     let le = doc.line_end(line);
@@ -1262,11 +1594,13 @@ impl Element for BlocksElement {
                         if x1 <= x0 {
                             continue;
                         }
-                        let row_y = entry.origin.y + px(entry.row_h * row_ix as f32);
+                        let (band_y, band_h) =
+                            centered_line_band(wrapped, entry.font_size, line_height, entry.row_h);
+                        let row_y = entry.origin.y + px(entry.row_h * row_ix as f32 + band_y);
                         let mut sel_quad = fill(
                             Bounds::new(
                                 point(entry.origin.x + px(x0), row_y),
-                                size(px(x1 - x0), px(f32::from(entry.font_size) * line_height)),
+                                size(px(x1 - x0), px(band_h)),
                             ),
                             rgba(theme.selection),
                         );
@@ -1335,7 +1669,13 @@ impl Element for BlocksElement {
                             if x1 <= x0 {
                                 continue;
                             }
-                            let row_y = entry.origin.y + px(entry.row_h * row_ix as f32);
+                            let (band_y, band_h) = centered_line_band(
+                                wrapped,
+                                entry.font_size,
+                                line_height,
+                                entry.row_h,
+                            );
+                            let row_y = entry.origin.y + px(entry.row_h * row_ix as f32 + band_y);
                             let color = if k == match_index {
                                 rgba(theme.search_match_active)
                             } else {
@@ -1344,7 +1684,7 @@ impl Element for BlocksElement {
                             let mut match_quad = fill(
                                 Bounds::new(
                                     point(entry.origin.x + px(x0), row_y),
-                                    size(px(x1 - x0), px(f32::from(entry.font_size) * line_height)),
+                                    size(px(x1 - x0), px(band_h)),
                                 ),
                                 color,
                             );
@@ -1357,21 +1697,23 @@ impl Element for BlocksElement {
             }
 
             // 光标（塌缩点；光标所在块恒为源码态，wrap 后经
-            // position_for_index 定位到视觉行内）
+            // position_for_index 定位到视觉行内；表格活动单元格光标已在表格阶段绘制）
             if focused && sel.is_empty() {
                 let cursor_line = doc.line_of(sel.head.min(doc.len_bytes()));
                 if cursor_line >= first_line
                     && cursor_line < last_line
                     && let Some(entry) = entries.get(cursor_line - first_line)
+                    && !(!all_source && matches!(entry.kind, Some(BlockKind::Table { .. })))
                     && let Some(wrapped) = &entry.wrapped
                 {
                     let local = sel.head - doc.line_start(cursor_line);
                     if let Some(pos) = wrapped.position_for_index(local, px(entry.row_h)) {
-                        let text_h = f32::from(entry.font_size) * line_height;
+                        let (band_y, band_h) =
+                            centered_line_band(wrapped, entry.font_size, line_height, entry.row_h);
                         overlays.push(fill(
                             Bounds::new(
-                                point(entry.origin.x + pos.x, entry.origin.y + pos.y),
-                                size(px(2.), px(text_h)),
+                                point(entry.origin.x + pos.x, entry.origin.y + pos.y + px(band_y)),
+                                size(px(2.), px(band_h)),
                             ),
                             rgb(theme.blue),
                         ));
@@ -1425,6 +1767,85 @@ impl Element for BlocksElement {
                 None
             };
 
+            let math_preview = if focused && !all_source {
+                if let Some(idx) = active_block {
+                    let b = doc.block(idx);
+                    match &b.kind {
+                        BlockKind::MathBlock => {
+                            let formula = extract_math_formula(&doc.block_text(idx));
+                            let last_l = doc
+                                .line_of(b.end.saturating_sub(1).max(b.start))
+                                .min(heights.len().saturating_sub(1));
+                            let anchor_y =
+                                bounds.origin.y + px(prefix[last_l] + heights[last_l] + 4.0);
+                            build_math_preview_card(
+                                bounds.origin.x,
+                                anchor_y,
+                                f32::from(bounds.size.width),
+                                &formula,
+                                false,
+                                dark,
+                                &theme,
+                                &base_font,
+                                math_cache,
+                                has_math_renderer,
+                                &mut math_requests,
+                                window,
+                            )
+                        }
+                        BlockKind::CodeBlock { .. } | BlockKind::Table { .. } => None,
+                        _ => {
+                            let b_text = doc.block_text(idx);
+                            let rel = sel.head.saturating_sub(b.start);
+                            if let Some((_, formula)) =
+                                nmd_core::inline::inline_math_at(&b_text, rel)
+                            {
+                                let cur_line = doc.line_of(sel.head.min(doc.len_bytes()));
+                                if let Some(entry) = cur_line
+                                    .checked_sub(first_line)
+                                    .and_then(|i| entries.get(i))
+                                {
+                                    let pos_y = entry
+                                        .wrapped
+                                        .as_ref()
+                                        .and_then(|w| {
+                                            w.position_for_index(
+                                                sel.head.saturating_sub(doc.line_start(cur_line)),
+                                                px(entry.row_h),
+                                            )
+                                        })
+                                        .map_or(px(0.), |p| p.y);
+                                    let anchor_x = entry.origin.x;
+                                    let anchor_y = entry.origin.y + pos_y + px(entry.row_h + 4.0);
+                                    build_math_preview_card(
+                                        anchor_x,
+                                        anchor_y,
+                                        f32::from(entry.width),
+                                        &formula,
+                                        true,
+                                        dark,
+                                        &theme,
+                                        &base_font,
+                                        math_cache,
+                                        has_math_renderer,
+                                        &mut math_requests,
+                                        window,
+                                    )
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let visible_lines = entries.len();
             (
                 entries,
@@ -1435,6 +1856,9 @@ impl Element for BlocksElement {
                 task_boxes,
                 table_cells,
                 code_badges,
+                image_boxes,
+                math_boxes,
+                math_preview,
                 ghost_lines,
                 first_line,
                 visible_lines,
@@ -1518,6 +1942,9 @@ impl Element for BlocksElement {
             task_boxes,
             table_cells,
             code_badges,
+            image_boxes,
+            math_boxes,
+            math_preview,
             ghost_lines,
         }
     }
@@ -1533,9 +1960,13 @@ impl Element for BlocksElement {
         cx: &mut App,
     ) {
         let t0 = std::time::Instant::now();
-        let (focus_handle, perf_show) = {
+        let (focus_handle, perf_show, code_wrap) = {
             let view = self.view.read(cx);
-            (view.focus.clone(), view.perf.get().show)
+            (
+                view.focus.clone(),
+                view.perf.get().show,
+                view.settings.code_wrap,
+            )
         };
         window.handle_input(
             &focus_handle,
@@ -1547,7 +1978,7 @@ impl Element for BlocksElement {
             window.paint_quad(quad);
         }
         for entry in &prepaint.entries {
-            paint_clipped_entry(entry, window, cx);
+            paint_clipped_entry_opt(entry, !code_wrap, window, cx);
         }
         if let Some((origin, row_h, lines)) = &prepaint.ghost_lines {
             for (idx, wrapped) in lines.iter().enumerate() {
@@ -1577,6 +2008,7 @@ impl Element for BlocksElement {
                 px(view.settings.base_font_size),
             )
         };
+        let _ = ensure_italic_fallback(window, &body_font, &mono_font);
         for row in &prepaint.table_rows {
             paint_table_row(row, window, cx, &theme, &body_font, &mono_font, font_size);
         }
@@ -1609,8 +2041,9 @@ impl Element for BlocksElement {
             (view.copied_code_block, view.hovered_copy_block)
         };
         let mut code_copy_boxes: Vec<(Bounds<Pixels>, usize)> = Vec::new();
+        let mut code_lang_boxes: Vec<(Bounds<Pixels>, usize)> = Vec::new();
         for badge in &prepaint.code_badges {
-            let hit = paint_code_copy_badge(
+            let (copy_hit, lang_hit) = paint_code_copy_badge_with_lang(
                 badge,
                 copied_state,
                 hovered_copy,
@@ -1619,7 +2052,15 @@ impl Element for BlocksElement {
                 window,
                 cx,
             );
-            code_copy_boxes.push((hit, badge.block_index));
+            code_copy_boxes.push((copy_hit, badge.block_index));
+            if let Some(lb) = lang_hit {
+                code_lang_boxes.push((lb, badge.block_index));
+            }
+        }
+
+        // 编辑态公式实时预览浮层（置于所有正文字行上方）
+        if let Some(card) = prepaint.math_preview.take() {
+            paint_math_preview_card(card, window, cx);
         }
 
         // 帧耗时 overlay（F12 开关）
@@ -1631,6 +2072,8 @@ impl Element for BlocksElement {
         let base_line = prepaint.base_line;
         let task_boxes = std::mem::take(&mut prepaint.task_boxes);
         let table_cells = std::mem::take(&mut prepaint.table_cells);
+        let image_boxes = std::mem::take(&mut prepaint.image_boxes);
+        let math_boxes = std::mem::take(&mut prepaint.math_boxes);
         let paint_us = t0.elapsed().as_secs_f64() * 1e6;
         {
             let view = self.view.read(cx);
@@ -1640,6 +2083,9 @@ impl Element for BlocksElement {
             ht.task_boxes = task_boxes;
             ht.table_cells = table_cells;
             ht.code_copy_boxes = code_copy_boxes;
+            ht.code_lang_boxes = code_lang_boxes;
+            ht.image_boxes = image_boxes;
+            ht.math_boxes = math_boxes;
             let mut perf = view.perf.get();
             perf.paint_us = paint_us;
             view.perf.set(perf);

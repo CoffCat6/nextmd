@@ -88,6 +88,8 @@ pub struct SettingsWindow {
     system_prompt_input: Entity<TextInput>,
     key_masked: bool,
     test_status: Option<(bool, String)>,
+    scroll_handle: gpui::ScrollHandle,
+    scrollbar: crate::scrollbar::ScrollbarState,
 }
 
 impl SettingsWindow {
@@ -130,6 +132,8 @@ impl SettingsWindow {
             system_prompt_input: make_input("可选：如「请用简洁中文输出」", sys, false, cx),
             key_masked: true,
             test_status: None,
+            scroll_handle: gpui::ScrollHandle::new(),
+            scrollbar: crate::scrollbar::ScrollbarState::new(),
         }
     }
 
@@ -444,6 +448,7 @@ impl Render for SettingsWindow {
                     cx.listener(move |this, _, _, cx| {
                         this.active_tab = tab;
                         this.test_status = None;
+                        this.scroll_handle.set_offset(gpui::point(px(0.), px(0.)));
                         cx.notify();
                     }),
                 )
@@ -1115,12 +1120,24 @@ impl Render for SettingsWindow {
                     .flex_col()
                     .child(
                         div()
-                            .id("settings-scroll-body")
+                            .relative()
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .p_6()
-                            .child(content),
+                            .child(
+                                div()
+                                    .id("settings-scroll-body")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll_handle)
+                                    .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+                                    .p_6()
+                                    .child(content),
+                            )
+                            .child(crate::scrollbar::Scrollbar::vertical(
+                                self.scroll_handle.clone(),
+                                self.scrollbar.clone(),
+                                &theme,
+                            )),
                     )
                     .children(self.test_status.as_ref().map(|(ok, msg)| {
                         div()

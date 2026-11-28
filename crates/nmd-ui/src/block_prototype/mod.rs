@@ -45,6 +45,8 @@ actions!(
         Down,
         Home,
         End,
+        PageUp,
+        PageDown,
         WordLeft,
         WordRight,
         SelectLeft,
@@ -53,6 +55,8 @@ actions!(
         SelectDown,
         SelectHome,
         SelectEnd,
+        SelectPageUp,
+        SelectPageDown,
         SelectWordLeft,
         SelectWordRight,
         SelectAll,
@@ -67,6 +71,18 @@ actions!(
         New,
         ToggleBold,
         ToggleItalic,
+        ToggleInlineCode,
+        ToggleStrikethrough,
+        ToggleHighlight,
+        InsertLink,
+        InsertCodeBlock,
+        ToggleBulletList,
+        ToggleOrderedList,
+        ToggleTaskList,
+        ToggleQuote,
+        MoveLineUp,
+        MoveLineDown,
+        DuplicateLine,
         ExportHtml,
         TogglePreview,
         ToggleSourceMode,
@@ -95,10 +111,12 @@ actions!(
         NextTab,
         PrevTab,
         QuickOpen,
+        CommandPalette,
+        WorkspaceSearchOpen,
     ]
 );
 
-actions!(block_editor, [AiContinue, AiPolish]);
+actions!(block_editor, [AiContinue, AiPolish, AiCustomOpen]);
 
 /// 编辑器向 app 层上报的事件（文件持久化在 app 层执行，计划书 4.1）。
 pub enum EditorEvent {
@@ -127,8 +145,17 @@ pub enum EditorEvent {
     OpenFolder,
     /// 导出 HTML（app 层决定路径并写盘）。
     ExportHtml,
+    /// 按定制参数导出 HTML。
+    ExportHtmlCustom { include_toc: bool, light_only: bool },
     /// 导出 PDF（typst 编译，app 层后台执行）。
     ExportPdf,
+    /// 按定制参数导出 PDF。
+    ExportPdfCustom {
+        paper: &'static str,
+        margin_cm: f32,
+        font_pt: f32,
+        page_numbers: bool,
+    },
     /// 设置变更（app 层持久化到 settings.json）。
     SettingsChanged,
     /// 导出 DOCX（docx-rs 嵌入）。
@@ -237,6 +264,7 @@ fn code_line_runs(
     let mut runs = Vec::new();
     if let Ok(style_spans) = highlighter.highlight_line(line, syntax_set()) {
         let mono = gpui::font(mono_font.to_string());
+        let fallback = render_helpers::cached_italic_fallback_for_family(mono_font);
         for (style, text) in style_spans {
             let fg = style.foreground;
             let mut font = mono.clone();
@@ -253,14 +281,17 @@ fn code_line_runs(
                 font.style = gpui::FontStyle::Italic;
             }
             let hex = u32::from(fg.r) << 16 | u32::from(fg.g) << 8 | u32::from(fg.b);
-            runs.push(TextRun {
-                len: text.len(),
+            render_helpers::push_runs_with_italic_fallback(
+                &mut runs,
+                text,
                 font,
-                color: rgb(hex).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            });
+                rgb(hex).into(),
+                None,
+                None,
+                None,
+                true,
+                fallback.as_ref(),
+            );
         }
     }
     if runs.is_empty() && !line.is_empty() {
@@ -308,7 +339,29 @@ pub fn ime_backend() -> &'static str {
 pub enum SidebarTab {
     #[default]
     Files,
+    Search,
     Outline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WorkspaceSearchHit {
+    pub path: PathBuf,
+    pub line: usize,
+    pub preview: String,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BacklinkHit {
+    pub path: PathBuf,
+    pub offset: usize,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WikiMenuState {
+    trigger_offset: usize,
+    selected: usize,
 }
 
 /// 顶部菜单栏分类。
@@ -341,18 +394,30 @@ pub enum SubMenuCategory {
 /// 右键上下文菜单分类。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextMenuKind {
-    Editor { in_table: bool, has_selection: bool },
-    SidebarFile { path: PathBuf },
-    SidebarDir { path: PathBuf },
-    Tab { index: usize },
+    Editor {
+        in_table: bool,
+        has_selection: bool,
+        math_latex: Option<String>,
+        in_code_block: Option<usize>,
+        image_block: Option<(String, String, String)>,
+    },
+    SidebarFile {
+        path: PathBuf,
+    },
+    SidebarDir {
+        path: PathBuf,
+    },
+    Tab {
+        index: usize,
+    },
 }
 
-/// 外部注入的数学公式光栅化器：`(latex, dark_mode, base_font_size) -> Option<(RenderImage, width_px, height_px)>`。
+/// 外部注入的数学公式光栅化器：`(latex, dark_mode, base_font_size, is_inline) -> Option<(RenderImage, width_px, height_px)>`。
 pub type MathRenderer =
-    Arc<dyn Fn(&str, bool, f32) -> Option<(Arc<gpui::RenderImage>, u32, u32)> + Send + Sync>;
+    Arc<dyn Fn(&str, bool, f32, bool) -> Option<(Arc<gpui::RenderImage>, u32, u32)> + Send + Sync>;
 
-/// 数学公式渲染缓存：`(latex_body, dark_mode) -> Option<(RenderImage, w, h)>`。
-pub type MathCache = HashMap<(String, bool), Option<(Arc<gpui::RenderImage>, u32, u32)>>;
+/// 数学公式渲染缓存：`(latex_body, dark_mode, is_inline) -> Option<(RenderImage, w, h)>`。
+pub type MathCache = HashMap<(String, bool, bool), Option<(Arc<gpui::RenderImage>, u32, u32)>>;
 
 pub struct BlockPrototype {
     doc: Document,
@@ -378,7 +443,7 @@ pub struct BlockPrototype {
     /// 数学公式渲染缓存：(公式正文, 暗色主题) → 光栅结果。
     math_cache: MathCache,
     /// 数学公式后台渲染去重集合。
-    math_loading: RefCell<HashSet<(String, bool)>>,
+    math_loading: RefCell<HashSet<(String, bool, bool)>>,
     /// 图片/公式缓存版本：异步加载完成 +1，触发行高表重建。
     image_version: u64,
     /// 代码块高亮缓存：(起止偏移, revision, 暗色) → 逐行 runs。
@@ -406,8 +471,19 @@ pub struct BlockPrototype {
     editor_width: f32,
     /// 滚动控制（虚拟化视口读取与光标跟随）。
     scroll_handle: gpui::ScrollHandle,
+    editor_scrollbar: crate::scrollbar::ScrollbarState,
     /// 双栏预览滚动控制（跟随编辑区同步滚动，G9）。
     preview_scroll_handle: gpui::ScrollHandle,
+    preview_scrollbar: crate::scrollbar::ScrollbarState,
+    /// 侧边栏滚动控制。
+    sidebar_scroll_handle: gpui::ScrollHandle,
+    sidebar_scrollbar: crate::scrollbar::ScrollbarState,
+    /// 顶部标签栏横向滚动控制。
+    tabs_scroll_handle: gpui::ScrollHandle,
+    tabs_scrollbar: crate::scrollbar::ScrollbarState,
+    /// 浮层列表通用滚动控制（QuickOpen / CommandPalette / SlashMenu / WikiMenu）。
+    popup_scroll_handle: gpui::ScrollHandle,
+    popup_scrollbar: crate::scrollbar::ScrollbarState,
     /// 光标变化 → 下帧渲染时滚入视口（Phase 2-G2）。
     scroll_caret: bool,
     /// 大纲等显式跳转时将目标行对齐到视口顶部，而非仅滚入可视范围边缘。
@@ -460,6 +536,24 @@ pub struct BlockPrototype {
     ai_cancel: Arc<AtomicBool>,
     /// 工作区文件名过滤输入框。
     workspace_filter_input: Entity<TextInput>,
+    /// 工作区全局正文搜索输入框。
+    workspace_search_input: Entity<TextInput>,
+    /// 工作区全局搜索是否区分大小写。
+    workspace_search_case: bool,
+    /// 工作区全局搜索命中条目缓存。
+    workspace_search_hits: Vec<WorkspaceSearchHit>,
+    /// 工作区全局搜索后台代次。
+    workspace_search_gen: u64,
+    /// 当前笔记的反向链接缓存。
+    backlinks: Vec<BacklinkHit>,
+    /// 反向链接后台扫描代次。
+    backlinks_gen: u64,
+    /// 侧边栏大纲被折叠的父标题 `block_start` 偏移集合。
+    collapsed_outline_headings: HashSet<usize>,
+    /// `[[Wiki 双链]]` 输入补全浮层状态。
+    wiki_menu: Option<WikiMenuState>,
+    /// 跨文件跳转待落地偏移 `(目标路径, 字节偏移)`。
+    pending_jump_offset: Option<(PathBuf, usize)>,
     /// 双栏预览模式：左编辑态全源码，右渲染态全文。
     preview_mode: bool,
     /// 纯源码编辑模式（Ctrl+E）：全部块以源码态呈现，不隐藏围栏或表格标记。
@@ -516,6 +610,22 @@ pub struct BlockPrototype {
     quick_open_input: Entity<TextInput>,
     /// Ctrl+K 候选高亮索引。
     quick_open_selected: usize,
+    /// `/` 斜杠命令浮层状态。
+    slash_menu: Option<SlashMenuState>,
+    /// 全局命令面板（F1 / Ctrl+Shift+Space）是否展开。
+    command_palette: bool,
+    /// 全局命令面板输入框。
+    command_palette_input: Entity<TextInput>,
+    /// 全局命令面板候选高亮索引。
+    command_palette_selected: usize,
+    /// AI 自定义指令弹窗开关。
+    ai_prompt_open: bool,
+    /// AI 自定义指令输入框。
+    ai_prompt_input: Entity<TextInput>,
+    /// 导出配置弹窗是否展开。
+    export_dialog_open: bool,
+    /// 导出配置参数状态。
+    export_dialog_state: ExportDialogState,
     /// 最近点击“复制”的代码块 `(块索引, 起始时间戳)`（用于弹出/回落动画反馈）。
     copied_code_block: Option<(usize, std::time::Instant)>,
     /// 复制提示动画任务代次（新点击自动作废旧定时器）。
@@ -524,6 +634,20 @@ pub struct BlockPrototype {
     hovered_copy_block: Option<usize>,
     /// 当前鼠标悬停的超链接或双链目标（用于手型指针与状态栏预览）。
     hovered_link: Option<String>,
+    /// 当前鼠标悬停的已渲染数学公式 LaTeX 源码（用于状态栏提示）。
+    hovered_math: Option<String>,
+    /// 格式菜单交互式表格行列选择器悬停行列 `(row, col)`。
+    table_grid_hover: Option<(usize, usize)>,
+    /// 表格悬浮工具栏是否整体折叠为紧凑徽标。
+    table_toolbar_collapsed: bool,
+    /// 表格悬浮工具栏是否展开「更多」抽屉面板。
+    table_toolbar_more: bool,
+    /// 代码块语言选择器浮层 `(块索引, 窗口锚点)`。
+    code_lang_picker: Option<(usize, Point<Pixels>)>,
+    /// 图片全屏 Lightbox 预览状态。
+    lightbox_image: Option<LightboxImage>,
+    /// 悬停链接的丰富预览摘要（用于编辑器右下角浮动提示卡片）。
+    hovered_link_preview: Option<String>,
 }
 
 /// 图片解码缓存：url 解析键 → (渲染图, 宽, 高)；None = 加载失败。
@@ -594,6 +718,14 @@ fn wrapped_row_ranges(wrapped: &WrappedLine) -> Vec<(usize, usize)> {
 struct TableCellHit {
     bounds: Bounds<Pixels>,
     offset: usize,
+    wrapped: Option<WrappedLine>,
+    text_origin: Point<Pixels>,
+    cell_line_h: Pixels,
+    cell_w: Pixels,
+    alignment: nmd_core::TableAlignment,
+    is_active: bool,
+    src_start: usize,
+    src_end: usize,
 }
 
 /// 命中测试与鼠标交互几何缓存（RefCell 包裹，paint 写入，命中时直读，不触发 cx.notify）。
@@ -604,6 +736,26 @@ struct HitTestCache {
     task_boxes: Vec<(gpui::Bounds<Pixels>, usize)>,
     table_cells: Vec<TableCellHit>,
     code_copy_boxes: Vec<(gpui::Bounds<Pixels>, usize)>,
+    code_lang_boxes: Vec<(gpui::Bounds<Pixels>, usize)>,
+    image_boxes: Vec<ImageHitBox>,
+    math_boxes: Vec<MathHitBox>,
+}
+
+/// Slash `/` 块命令菜单状态。
+#[derive(Debug, Clone, Copy)]
+struct SlashMenuState {
+    trigger_offset: usize,
+    selected: usize,
+}
+
+/// 图片全屏 Lightbox 预览数据。
+#[derive(Clone)]
+pub(super) struct LightboxImage {
+    pub(super) image: Arc<gpui::RenderImage>,
+    pub(super) url: String,
+    pub(super) alt: String,
+    pub(super) src_w: u32,
+    pub(super) src_h: u32,
 }
 
 /// 预览面板命中测试几何缓存（RefCell 包裹，预览 paint/prepaint 写入，不触发 cx.notify）。
@@ -619,7 +771,11 @@ impl BlockPrototype {
         let query_input = cx.new(|cx| TextInput::new("查找…", cx));
         let replace_input = cx.new(|cx| TextInput::new("替换为…", cx));
         let workspace_filter_input = cx.new(|cx| TextInput::new("筛选工作区文件…", cx));
+        let workspace_search_input = cx.new(|cx| TextInput::new("搜索工作区正文…", cx));
         let quick_open_input = cx.new(|cx| TextInput::new("输入文件名快速切换…", cx));
+        let command_palette_input = cx.new(|cx| TextInput::new("搜索命令或快捷键…", cx));
+        let ai_prompt_input = cx
+            .new(|cx| TextInput::new("输入指令（如：转为 LaTeX 公式 / 整理成表格 / 英译中）…", cx));
 
         cx.subscribe(&query_input, |this, _, _: &TextInputChanged, cx| {
             if this.search_open {
@@ -634,6 +790,15 @@ impl BlockPrototype {
         })
         .detach();
 
+        cx.subscribe(
+            &workspace_search_input,
+            |this, _, _: &TextInputChanged, cx| {
+                this.trigger_workspace_search(cx);
+                cx.notify();
+            },
+        )
+        .detach();
+
         cx.subscribe(&quick_open_input, |this, _, _: &TextInputChanged, cx| {
             this.quick_open_selected = 0;
             cx.notify();
@@ -642,6 +807,29 @@ impl BlockPrototype {
 
         cx.subscribe(&quick_open_input, |this, _, _: &TextInputSubmitted, cx| {
             this.confirm_quick_open(cx);
+        })
+        .detach();
+
+        cx.subscribe(
+            &command_palette_input,
+            |this, _, _: &TextInputChanged, cx| {
+                this.command_palette_selected = 0;
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &command_palette_input,
+            |this, _, _: &TextInputSubmitted, cx| {
+                this.confirm_command_palette_no_window(cx);
+            },
+        )
+        .detach();
+
+        cx.subscribe(&ai_prompt_input, |this, _, _: &TextInputSubmitted, cx| {
+            let instr = this.ai_prompt_input.read(cx).content();
+            this.submit_ai_custom_instruction(&instr, None, cx);
         })
         .detach();
 
@@ -676,7 +864,15 @@ impl BlockPrototype {
             settings_gen: 0,
             editor_width: 0.0,
             scroll_handle: gpui::ScrollHandle::new(),
+            editor_scrollbar: crate::scrollbar::ScrollbarState::new(),
             preview_scroll_handle: gpui::ScrollHandle::new(),
+            preview_scrollbar: crate::scrollbar::ScrollbarState::new(),
+            sidebar_scroll_handle: gpui::ScrollHandle::new(),
+            sidebar_scrollbar: crate::scrollbar::ScrollbarState::new(),
+            tabs_scroll_handle: gpui::ScrollHandle::new(),
+            tabs_scrollbar: crate::scrollbar::ScrollbarState::new(),
+            popup_scroll_handle: gpui::ScrollHandle::new(),
+            popup_scrollbar: crate::scrollbar::ScrollbarState::new(),
             scroll_caret: false,
             scroll_caret_align_top: false,
             viewport_h: Cell::new(600.0),
@@ -704,6 +900,15 @@ impl BlockPrototype {
             ai_ghost: None,
             ai_cancel: Arc::new(AtomicBool::new(false)),
             workspace_filter_input,
+            workspace_search_input,
+            workspace_search_case: false,
+            workspace_search_hits: Vec::new(),
+            workspace_search_gen: 0,
+            backlinks: Vec::new(),
+            backlinks_gen: 0,
+            collapsed_outline_headings: HashSet::new(),
+            wiki_menu: None,
+            pending_jump_offset: None,
             settings: UiSettings::default(),
             preview_mode: false,
             source_mode: false,
@@ -733,10 +938,25 @@ impl BlockPrototype {
             quick_open: false,
             quick_open_input,
             quick_open_selected: 0,
+            slash_menu: None,
+            command_palette: false,
+            command_palette_input,
+            command_palette_selected: 0,
+            ai_prompt_open: false,
+            ai_prompt_input,
+            export_dialog_open: false,
+            export_dialog_state: ExportDialogState::default(),
             copied_code_block: None,
             copied_anim_gen: 0,
             hovered_copy_block: None,
             hovered_link: None,
+            hovered_math: None,
+            table_grid_hover: None,
+            table_toolbar_collapsed: false,
+            table_toolbar_more: false,
+            code_lang_picker: None,
+            lightbox_image: None,
+            hovered_link_preview: None,
         }
     }
 
@@ -861,6 +1081,8 @@ impl BlockPrototype {
         self.counts_sig = (0.0, self.settings_gen);
         self.preview_counts_sig = (0.0, self.settings_gen);
         self.outline_epoch = u64::MAX;
+        self.collapsed_outline_headings.clear();
+        self.wiki_menu = None;
         self.hit_test.borrow_mut().entries.clear();
         self.hit_test.borrow_mut().task_boxes.clear();
         self.hit_test.borrow_mut().table_cells.clear();
@@ -868,18 +1090,30 @@ impl BlockPrototype {
         self.dirty = false;
         self.save_generation += 1; // 取消在途自动保存
         self.sync_col();
+        if let Some((target_path, jump_off)) = self.pending_jump_offset.take()
+            && self.path.as_deref() == Some(target_path.as_path())
+        {
+            let clamped = jump_off.min(self.doc.len_bytes());
+            self.sel = Selection::collapsed(clamped);
+            self.sync_col();
+            self.scroll_caret = true;
+            self.scroll_caret_align_top = true;
+        }
         if !self.tabs.is_empty() {
             let slot = self.active_tab.min(self.tabs.len() - 1);
             self.tabs[slot] = TabSnapshot {
                 path: path.map(std::path::PathBuf::from),
                 content: content.to_string(),
-                cursor: 0,
+                cursor: self.sel.head,
                 dirty: false,
                 history: History::new(),
                 scroll_y: 0.0,
                 disk_mtime: self.disk_mtime,
             };
             self.active_tab = slot;
+        }
+        if self.sidebar_tab == SidebarTab::Outline {
+            self.refresh_backlinks(cx);
         }
         cx.notify();
     }
@@ -908,10 +1142,12 @@ impl BlockPrototype {
 
         if sig != new_sig || log.overflow {
             // 全量快速算术重算
+            let code_wrap = !preview && self.settings.code_wrap;
             counts.clear();
             counts.reserve(self.doc.line_count());
             for line in 0..self.doc.line_count() {
-                let count = line_visual_count(&self.doc, line, base_size, width);
+                let count =
+                    line_visual_count_with_code_wrap(&self.doc, line, base_size, width, code_wrap);
                 counts.push(count);
             }
             if preview {
@@ -941,9 +1177,12 @@ impl BlockPrototype {
             let last = record
                 .last_line
                 .min(self.doc.line_count().saturating_sub(1));
+            let code_wrap = !preview && self.settings.code_wrap;
             for line in record.first_line..=last {
                 if line < counts.len() {
-                    counts[line] = line_visual_count(&self.doc, line, base_size, width);
+                    counts[line] = line_visual_count_with_code_wrap(
+                        &self.doc, line, base_size, width, code_wrap,
+                    );
                 }
             }
         }
@@ -1194,16 +1433,29 @@ impl BlockPrototype {
 
     // ---- 移动 ----
 
+    fn in_grid_table(&self) -> bool {
+        !self.source_mode
+            && matches!(
+                self.doc
+                    .block_kind_at(self.sel.head.min(self.doc.len_bytes())),
+                Some(BlockKind::Table { .. })
+            )
+    }
+
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        commands::move_left(&self.doc, &mut self.sel, false);
+        if !self.in_grid_table() || !commands::table_move_left(&self.doc, &mut self.sel, false) {
+            commands::move_left(&self.doc, &mut self.sel, false);
+        }
         self.sync_col();
         cx.notify();
     }
 
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        commands::move_right(&self.doc, &mut self.sel, false);
+        if !self.in_grid_table() || !commands::table_move_right(&self.doc, &mut self.sel, false) {
+            commands::move_right(&self.doc, &mut self.sel, false);
+        }
         self.sync_col();
         cx.notify();
     }
@@ -1214,6 +1466,56 @@ impl BlockPrototype {
         let head = self.sel.head.min(self.doc.len_bytes());
         let cur_line = self.doc.line_of(head);
         let cur_ls = self.doc.line_start(cur_line);
+
+        if self.in_grid_table() && !extend {
+            // 若单元格本身存在多视觉行折行且仍在单元格内部移动，则沿视觉 X 坐标折行上下移动；
+            // 跨出当前单元格边界时由引擎按逻辑列跳转相邻数据行/表头（跳过分隔行）。
+            let stay_in_wrapped_cell = {
+                let ht = self.hit_test.borrow();
+                ht.entries
+                    .get(cur_line.wrapping_sub(ht.entries_base))
+                    .and_then(|entry| {
+                        let wrapped = entry.wrapped.as_ref()?;
+                        let bounds = commands::table_cell_editable_bounds(&self.doc, head)?;
+                        let local = head.saturating_sub(bounds.0).min(wrapped.len());
+                        let pos = wrapped.position_for_index(local, px(entry.row_h))?;
+                        let rows = wrapped_row_ranges(wrapped).len() as isize;
+                        let cur_row = if entry.row_h > 0.0 {
+                            (f32::from(pos.y) / entry.row_h).round() as isize
+                        } else {
+                            0
+                        };
+                        let next_row = cur_row + delta;
+                        (next_row >= 0 && next_row < rows).then(|| {
+                            let target_x = self
+                                .desired_x
+                                .unwrap_or_else(|| f32::from(entry.origin.x + pos.x));
+                            let y = entry.origin.y + px((next_row as f32 + 0.5) * entry.row_h);
+                            let idx = wrapped
+                                .closest_index_for_position(
+                                    point(px(target_x) - entry.origin.x, y - entry.origin.y),
+                                    px(entry.row_h),
+                                )
+                                .unwrap_or_else(|i| i);
+                            (target_x, (bounds.0 + idx).min(bounds.1))
+                        })
+                    })
+            };
+            if let Some((target_x, new_head)) = stay_in_wrapped_cell {
+                self.desired_x = Some(target_x);
+                self.sel = Selection::collapsed(new_head);
+                self.desired_col = cursor::col_of(&self.doc, self.sel.head);
+                self.scroll_caret = true;
+                cx.notify();
+                return;
+            }
+            if commands::table_move_vertical_row(&self.doc, &mut self.sel, delta, false) {
+                self.sync_col();
+                self.scroll_caret = true;
+                cx.notify();
+                return;
+            }
+        }
 
         enum VerticalPlan {
             Hit(f32, usize, Point<Pixels>),
@@ -1298,54 +1600,201 @@ impl BlockPrototype {
                 }
             }
         }
+        // 所见即所得模式下：↑/↓ 若落入表格分隔行（第 1 行 `| --- |`），自动越过到对应数据行/表头
+        if !self.source_mode
+            && !self.preview_mode
+            && !extend
+            && let Some(b_idx) = self.doc.block_at(self.sel.head.min(self.doc.len_bytes()))
+            && matches!(self.doc.block(b_idx).kind, BlockKind::Table { .. })
+        {
+            let b = self.doc.block(b_idx);
+            let first_line = self.doc.line_of(b.start);
+            let last_line = self.doc.line_of(b.end.saturating_sub(1).max(b.start));
+            let cur_after = self.doc.line_of(self.sel.head.min(self.doc.len_bytes()));
+            if cur_after == first_line + 1 {
+                let col = commands::table_cell_col_at(
+                    &self
+                        .doc
+                        .text_slice(self.doc.line_start(cur_line)..self.doc.line_end(cur_line)),
+                    self.sel.head.saturating_sub(self.doc.line_start(cur_line)),
+                )
+                .unwrap_or(0);
+                let target_line = if delta < 0 {
+                    first_line
+                } else {
+                    (first_line + 2).min(last_line)
+                };
+                let tls = self.doc.line_start(target_line);
+                let tle = self.doc.line_end(target_line);
+                let ttext = self.doc.text_slice(tls..tle);
+                self.sel =
+                    Selection::collapsed(tls + commands::table_cell_caret_offset(&ttext, col));
+            }
+        }
+        self.scroll_caret = true;
+        cx.notify();
+    }
+
+    fn move_page(&mut self, dir: isize, extend: bool, cx: &mut Context<Self>) {
+        self.commit_mark();
+        let line_count = self.doc.line_count();
+        if line_count == 0 {
+            return;
+        }
+        let cur_line = self.doc.line_of(self.sel.head.min(self.doc.len_bytes()));
+        let jump_h = (self.viewport_h.get().max(240.0) * 0.85).max(120.0);
+        let target_line = if self.line_prefix.len() > line_count {
+            let cur_y = self.line_prefix[cur_line];
+            if dir < 0 {
+                let target_y = (cur_y - jump_h).max(0.0);
+                self.line_prefix
+                    .partition_point(|&p| p <= target_y)
+                    .saturating_sub(1)
+                    .min(cur_line.saturating_sub(1))
+            } else {
+                let target_y = (cur_y + jump_h).min(self.total_height);
+                self.line_prefix
+                    .partition_point(|&p| p < target_y)
+                    .max((cur_line + 1).min(line_count - 1))
+                    .min(line_count - 1)
+            }
+        } else {
+            let approx_lines = (jump_h / 28.0).round() as isize;
+            (cur_line as isize + dir * approx_lines).clamp(0, (line_count - 1) as isize) as usize
+        };
+        let target_offset = self.doc.offset_at_col(target_line, self.desired_col);
+        if extend {
+            self.sel.head = target_offset;
+        } else {
+            self.sel = Selection::collapsed(target_offset);
+        }
         self.scroll_caret = true;
         cx.notify();
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut state) = self.wiki_menu {
+            let count = self.wiki_candidates().len();
+            if count > 0 {
+                state.selected = if state.selected == 0 {
+                    count - 1
+                } else {
+                    state.selected - 1
+                };
+                self.wiki_menu = Some(state);
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(mut state) = self.slash_menu {
+            let count = self.slash_candidates().len();
+            if count > 0 {
+                state.selected = if state.selected == 0 {
+                    count - 1
+                } else {
+                    state.selected - 1
+                };
+                self.slash_menu = Some(state);
+                cx.notify();
+                return;
+            }
+        }
         self.move_vertical(-1, false, cx);
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut state) = self.wiki_menu {
+            let count = self.wiki_candidates().len();
+            if count > 0 {
+                state.selected = (state.selected + 1) % count;
+                self.wiki_menu = Some(state);
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(mut state) = self.slash_menu {
+            let count = self.slash_candidates().len();
+            if count > 0 {
+                state.selected = (state.selected + 1) % count;
+                self.slash_menu = Some(state);
+                cx.notify();
+                return;
+            }
+        }
         self.move_vertical(1, false, cx);
+    }
+
+    fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.slash_menu = None;
+        self.move_page(-1, false, cx);
+    }
+
+    fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.slash_menu = None;
+        self.move_page(1, false, cx);
+    }
+
+    fn select_page_up(&mut self, _: &SelectPageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.slash_menu = None;
+        self.move_page(-1, true, cx);
+    }
+
+    fn select_page_down(&mut self, _: &SelectPageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.slash_menu = None;
+        self.move_page(1, true, cx);
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        commands::move_home(&self.doc, &mut self.sel, false);
+        if !self.in_grid_table() || !commands::table_move_home(&self.doc, &mut self.sel, false) {
+            commands::move_home(&self.doc, &mut self.sel, false);
+        }
         self.sync_col();
         cx.notify();
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        commands::move_end(&self.doc, &mut self.sel, false);
+        if !self.in_grid_table() || !commands::table_move_end(&self.doc, &mut self.sel, false) {
+            commands::move_end(&self.doc, &mut self.sel, false);
+        }
         self.sync_col();
         cx.notify();
     }
 
     fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        commands::move_word_left(&self.doc, &mut self.sel, false);
+        if !self.in_grid_table() || !commands::table_move_word_left(&self.doc, &mut self.sel, false)
+        {
+            commands::move_word_left(&self.doc, &mut self.sel, false);
+        }
         self.sync_col();
         cx.notify();
     }
 
     fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
-        commands::move_word_right(&self.doc, &mut self.sel, false);
+        if !self.in_grid_table()
+            || !commands::table_move_word_right(&self.doc, &mut self.sel, false)
+        {
+            commands::move_word_right(&self.doc, &mut self.sel, false);
+        }
         self.sync_col();
         cx.notify();
     }
 
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
-        commands::move_left(&self.doc, &mut self.sel, true);
+        if !self.in_grid_table() || !commands::table_move_left(&self.doc, &mut self.sel, true) {
+            commands::move_left(&self.doc, &mut self.sel, true);
+        }
         self.sync_col();
         cx.notify();
     }
 
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
-        commands::move_right(&self.doc, &mut self.sel, true);
+        if !self.in_grid_table() || !commands::table_move_right(&self.doc, &mut self.sel, true) {
+            commands::move_right(&self.doc, &mut self.sel, true);
+        }
         self.sync_col();
         cx.notify();
     }
@@ -1359,31 +1808,43 @@ impl BlockPrototype {
     }
 
     fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
-        commands::move_home(&self.doc, &mut self.sel, true);
+        if !self.in_grid_table() || !commands::table_move_home(&self.doc, &mut self.sel, true) {
+            commands::move_home(&self.doc, &mut self.sel, true);
+        }
         self.sync_col();
         cx.notify();
     }
 
     fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
-        commands::move_end(&self.doc, &mut self.sel, true);
+        if !self.in_grid_table() || !commands::table_move_end(&self.doc, &mut self.sel, true) {
+            commands::move_end(&self.doc, &mut self.sel, true);
+        }
         self.sync_col();
         cx.notify();
     }
 
     fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        commands::move_word_left(&self.doc, &mut self.sel, true);
+        if !self.in_grid_table() || !commands::table_move_word_left(&self.doc, &mut self.sel, true)
+        {
+            commands::move_word_left(&self.doc, &mut self.sel, true);
+        }
         self.sync_col();
         cx.notify();
     }
 
     fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
-        commands::move_word_right(&self.doc, &mut self.sel, true);
+        if !self.in_grid_table() || !commands::table_move_word_right(&self.doc, &mut self.sel, true)
+        {
+            commands::move_word_right(&self.doc, &mut self.sel, true);
+        }
         self.sync_col();
         cx.notify();
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        commands::select_all(&self.doc, &mut self.sel);
+        if !self.in_grid_table() || !commands::table_select_all(&self.doc, &mut self.sel) {
+            commands::select_all(&self.doc, &mut self.sel);
+        }
         self.scroll_caret = true;
         cx.notify();
     }
@@ -1393,7 +1854,13 @@ impl BlockPrototype {
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
         let now = self.now();
-        commands::backspace(&mut self.doc, &mut self.sel, &mut self.history, now);
+        if !self.in_grid_table()
+            || !commands::table_backspace(&mut self.doc, &mut self.sel, &mut self.history, now)
+        {
+            commands::smart_backspace(&mut self.doc, &mut self.sel, &mut self.history, now);
+        }
+        self.sync_slash_menu();
+        self.sync_wiki_menu();
         self.mark_dirty(cx);
         self.schedule_autosave(cx);
         self.sync_col();
@@ -1404,7 +1871,13 @@ impl BlockPrototype {
     fn delete_forward(&mut self, _: &DeleteForward, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
         let now = self.now();
-        commands::delete_forward(&mut self.doc, &mut self.sel, &mut self.history, now);
+        if !self.in_grid_table()
+            || !commands::table_delete_forward(&mut self.doc, &mut self.sel, &mut self.history, now)
+        {
+            commands::delete_forward(&mut self.doc, &mut self.sel, &mut self.history, now);
+        }
+        self.sync_slash_menu();
+        self.sync_wiki_menu();
         self.mark_dirty(cx);
         self.schedule_autosave(cx);
         self.sync_col();
@@ -1413,6 +1886,12 @@ impl BlockPrototype {
     }
 
     fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_wiki_menu(Some(window), cx) {
+            return;
+        }
+        if self.confirm_slash_menu(Some(window), cx) {
+            return;
+        }
         self.commit_mark();
         let now = self.now();
         commands::enter(&mut self.doc, &mut self.sel, &mut self.history, now);
@@ -1449,39 +1928,183 @@ impl BlockPrototype {
         }
     }
 
-    // ---- 行内标记 ----
+    // ---- 行内标记与块格式快捷键 ----
 
-    fn toggle_bold(&mut self, _: &ToggleBold, _: &mut Window, cx: &mut Context<Self>) {
+    fn apply_inline_pair(
+        &mut self,
+        prefix: &str,
+        suffix: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_mark();
         let now = self.now();
-        commands::wrap_selection(
+        commands::wrap_or_insert_pair(
             &mut self.doc,
             &mut self.sel,
             &mut self.history,
-            "**",
-            "**",
+            prefix,
+            suffix,
             now,
         );
         self.mark_dirty(cx);
         self.schedule_autosave(cx);
         self.sync_col();
+        window.invalidate_character_coordinates();
         cx.notify();
     }
 
-    fn toggle_italic(&mut self, _: &ToggleItalic, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_bold(&mut self, _: &ToggleBold, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_inline_pair("**", "**", window, cx);
+    }
+
+    fn toggle_italic(&mut self, _: &ToggleItalic, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_inline_pair("*", "*", window, cx);
+    }
+
+    fn toggle_inline_code(
+        &mut self,
+        _: &ToggleInlineCode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_inline_pair("`", "`", window, cx);
+    }
+
+    fn toggle_strikethrough(
+        &mut self,
+        _: &ToggleStrikethrough,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_inline_pair("~~", "~~", window, cx);
+    }
+
+    fn toggle_highlight(
+        &mut self,
+        _: &ToggleHighlight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_inline_pair("==", "==", window, cx);
+    }
+
+    fn insert_link_action(&mut self, _: &InsertLink, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_mark();
         let now = self.now();
-        commands::wrap_selection(
-            &mut self.doc,
-            &mut self.sel,
-            &mut self.history,
-            "*",
-            "*",
-            now,
-        );
+        commands::insert_link(&mut self.doc, &mut self.sel, &mut self.history, now);
         self.mark_dirty(cx);
         self.schedule_autosave(cx);
         self.sync_col();
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    fn insert_code_block_action(
+        &mut self,
+        _: &InsertCodeBlock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_mark();
+        let now = self.now();
+        commands::insert_code_block(&mut self.doc, &mut self.sel, &mut self.history, now);
+        self.mark_dirty(cx);
+        self.schedule_autosave(cx);
+        self.sync_col();
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    fn apply_line_prefix(
+        &mut self,
+        mode: commands::LinePrefixMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_mark();
+        let now = self.now();
+        commands::toggle_line_prefix(&mut self.doc, &mut self.sel, &mut self.history, mode, now);
+        self.mark_dirty(cx);
+        self.schedule_autosave(cx);
+        self.sync_col();
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    fn toggle_bullet_list(
+        &mut self,
+        _: &ToggleBulletList,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_line_prefix(commands::LinePrefixMode::Bullet, window, cx);
+    }
+
+    fn toggle_ordered_list(
+        &mut self,
+        _: &ToggleOrderedList,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_line_prefix(commands::LinePrefixMode::Ordered, window, cx);
+    }
+
+    fn toggle_task_list(
+        &mut self,
+        _: &ToggleTaskList,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_line_prefix(commands::LinePrefixMode::Task, window, cx);
+    }
+
+    fn toggle_quote(&mut self, _: &ToggleQuote, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_line_prefix(commands::LinePrefixMode::Quote, window, cx);
+    }
+
+    fn move_line_up_action(&mut self, _: &MoveLineUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_mark();
+        let now = self.now();
+        if commands::move_lines_up(&mut self.doc, &mut self.sel, &mut self.history, now) {
+            self.mark_dirty(cx);
+            self.schedule_autosave(cx);
+            self.sync_col();
+            window.invalidate_character_coordinates();
+            cx.notify();
+        }
+    }
+
+    fn move_line_down_action(
+        &mut self,
+        _: &MoveLineDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_mark();
+        let now = self.now();
+        if commands::move_lines_down(&mut self.doc, &mut self.sel, &mut self.history, now) {
+            self.mark_dirty(cx);
+            self.schedule_autosave(cx);
+            self.sync_col();
+            window.invalidate_character_coordinates();
+            cx.notify();
+        }
+    }
+
+    fn duplicate_line_action(
+        &mut self,
+        _: &DuplicateLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_mark();
+        let now = self.now();
+        commands::duplicate_lines(&mut self.doc, &mut self.sel, &mut self.history, now);
+        self.mark_dirty(cx);
+        self.schedule_autosave(cx);
+        self.sync_col();
+        window.invalidate_character_coordinates();
         cx.notify();
     }
 
@@ -1514,7 +2137,7 @@ impl BlockPrototype {
     }
 
     fn ai_custom_action(&mut self, instruction: &str, use_selection: bool, cx: &mut Context<Self>) {
-        if self.ai_busy {
+        if self.ai_busy || instruction.trim().is_empty() {
             return;
         }
         let input = if use_selection {
@@ -1524,16 +2147,74 @@ impl BlockPrototype {
             }
             self.doc.text_slice(range)
         } else {
-            self.doc.to_markdown()
+            self.doc
+                .text_slice(0..self.sel.head.min(self.doc.len_bytes()))
         };
-        if input.trim().is_empty() {
-            return;
-        }
         self.ai_busy = true;
         cx.emit(EditorEvent::AiCustom {
             instruction: instruction.to_string(),
             input,
         });
+        cx.notify();
+    }
+
+    fn ai_custom_open_action(
+        &mut self,
+        _: &AiCustomOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlays();
+        self.quick_open = false;
+        self.command_palette = false;
+        self.ai_prompt_open = !self.ai_prompt_open;
+        if self.ai_prompt_open {
+            self.ai_prompt_input
+                .update(cx, |i, cx| i.set_content("", cx));
+            self.ai_prompt_input.read(cx).focus(window);
+        } else {
+            window.focus(&self.focus.clone());
+        }
+        cx.notify();
+    }
+
+    fn submit_ai_custom_instruction(
+        &mut self,
+        instruction: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = instruction.trim();
+        self.ai_prompt_open = false;
+        if !trimmed.is_empty() {
+            let has_sel = !self.sel.is_empty();
+            self.ai_custom_action(trimmed, has_sel, cx);
+        }
+        if let Some(w) = window {
+            w.focus(&self.focus.clone());
+        }
+        cx.notify();
+    }
+
+    fn confirm_export_dialog(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.export_dialog_open = false;
+        let st = self.export_dialog_state;
+        match st.format {
+            ExportFormat::Html => cx.emit(EditorEvent::ExportHtmlCustom {
+                include_toc: st.html_include_toc,
+                light_only: st.html_light_only,
+            }),
+            ExportFormat::Pdf => cx.emit(EditorEvent::ExportPdfCustom {
+                paper: st.pdf_paper,
+                margin_cm: st.pdf_margin_cm,
+                font_pt: st.pdf_font_pt,
+                page_numbers: st.pdf_page_numbers,
+            }),
+            ExportFormat::Docx => cx.emit(EditorEvent::ExportDocx),
+        }
+        if let Some(w) = window {
+            w.focus(&self.focus.clone());
+        }
         cx.notify();
     }
 
@@ -1758,6 +2439,11 @@ impl BlockPrototype {
         self.active_menu = None;
         self.active_submenu = None;
         self.active_context_menu = None;
+        self.slash_menu = None;
+        self.wiki_menu = None;
+        self.table_grid_hover = None;
+        self.table_toolbar_more = false;
+        self.code_lang_picker = None;
     }
 
     /// 跳转到指定块并将目标对齐到视口顶部。
@@ -2454,9 +3140,15 @@ impl BlockPrototype {
             .update(cx, |i, cx| i.set_theme_mode(mode, cx));
         self.workspace_filter_input
             .update(cx, |i, cx| i.set_theme_mode(mode, cx));
+        self.workspace_search_input
+            .update(cx, |i, cx| i.set_theme_mode(mode, cx));
         self.rename_input
             .update(cx, |i, cx| i.set_theme_mode(mode, cx));
         self.quick_open_input
+            .update(cx, |i, cx| i.set_theme_mode(mode, cx));
+        self.command_palette_input
+            .update(cx, |i, cx| i.set_theme_mode(mode, cx));
+        self.ai_prompt_input
             .update(cx, |i, cx| i.set_theme_mode(mode, cx));
     }
 
@@ -2579,6 +3271,688 @@ impl BlockPrototype {
         cx.notify();
     }
 
+    fn command_palette_action(
+        &mut self,
+        _: &CommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlays();
+        self.quick_open = false;
+        self.command_palette = !self.command_palette;
+        self.command_palette_selected = 0;
+        if self.command_palette {
+            self.command_palette_input
+                .update(cx, |i, cx| i.set_content("", cx));
+            self.command_palette_input.read(cx).focus(window);
+        } else {
+            window.focus(&self.focus.clone());
+        }
+        cx.notify();
+    }
+
+    fn command_palette_candidates(&self, cx: &App) -> Vec<&'static PaletteCommand> {
+        let query = self.command_palette_input.read(cx).content();
+        filter_palette_commands(&query)
+    }
+
+    fn confirm_command_palette_no_window(&mut self, cx: &mut Context<Self>) {
+        self.confirm_command_palette(None, cx);
+    }
+
+    fn confirm_command_palette(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let candidates = self.command_palette_candidates(cx);
+        let chosen = candidates
+            .get(self.command_palette_selected)
+            .or_else(|| candidates.first())
+            .map(|c| c.id);
+        self.command_palette = false;
+        if let Some(id) = chosen {
+            self.execute_palette_command(id, window, cx);
+        } else if let Some(w) = window {
+            w.focus(&self.focus.clone());
+        }
+        cx.notify();
+    }
+
+    fn execute_palette_command(
+        &mut self,
+        id: &str,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        match id {
+            "quick_open" => {
+                if let Some(w) = window.as_deref_mut() {
+                    self.quick_open_action(&QuickOpen, w, cx);
+                } else {
+                    self.quick_open = true;
+                    self.quick_open_selected = 0;
+                }
+            }
+            "search" => {
+                if let Some(w) = window.as_deref_mut() {
+                    self.search_open_action(&SearchOpen, w, cx);
+                } else {
+                    self.search_open = true;
+                }
+            }
+            "workspace_search" => {
+                if let Some(w) = window.as_deref_mut() {
+                    self.workspace_search_open_action(&WorkspaceSearchOpen, w, cx);
+                } else {
+                    self.sidebar_open = true;
+                    self.sidebar_tab = SidebarTab::Search;
+                    self.trigger_workspace_search(cx);
+                }
+            }
+            "toggle_preview" => {
+                self.preview_mode = !self.preview_mode;
+                self.sync_preview_heights(self.settings.base_font_size, self.editor_width);
+            }
+            "toggle_source" => {
+                self.source_mode = !self.source_mode;
+            }
+            "toggle_code_wrap" => {
+                self.toggle_code_wrap(cx);
+            }
+            "toggle_sidebar" => {
+                self.sidebar_open = !self.sidebar_open;
+            }
+            "open_settings" => cx.emit(EditorEvent::SettingsWindow),
+            "insert_math" => {
+                let now = self.now();
+                commands::insert_text(
+                    &mut self.doc,
+                    &mut self.sel,
+                    &mut self.history,
+                    "$$\n\n$$",
+                    now,
+                );
+                self.sel = Selection::collapsed(self.sel.head.saturating_sub(3));
+                self.mark_dirty(cx);
+                self.schedule_autosave(cx);
+                self.sync_col();
+            }
+            "insert_table" => {
+                let now = self.now();
+                let snippet = "| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|  |  |  |";
+                let start = self.sel.range().start;
+                commands::insert_text(
+                    &mut self.doc,
+                    &mut self.sel,
+                    &mut self.history,
+                    snippet,
+                    now,
+                );
+                self.sel = Selection::collapsed(start + 2);
+                self.mark_dirty(cx);
+                self.schedule_autosave(cx);
+                self.sync_col();
+            }
+            "table_insert_row_above"
+            | "table_insert_row_below"
+            | "table_insert_col_left"
+            | "table_insert_col_right"
+            | "table_move_row_up"
+            | "table_move_row_down"
+            | "table_move_col_left"
+            | "table_move_col_right"
+            | "table_duplicate_row"
+            | "table_clear_cell"
+            | "table_delete_row"
+            | "table_delete_col"
+            | "table_format"
+            | "table_delete" => {
+                let action: fn(
+                    &mut Document,
+                    &mut Selection,
+                    &mut History,
+                    std::time::Instant,
+                ) -> bool = match id {
+                    "table_insert_row_above" => commands::table_insert_row_above,
+                    "table_insert_row_below" => commands::table_insert_row_below,
+                    "table_insert_col_left" => commands::table_insert_col_left,
+                    "table_insert_col_right" => commands::table_insert_col_right,
+                    "table_move_row_up" => commands::table_move_row_up,
+                    "table_move_row_down" => commands::table_move_row_down,
+                    "table_move_col_left" => commands::table_move_col_left,
+                    "table_move_col_right" => commands::table_move_col_right,
+                    "table_duplicate_row" => commands::table_duplicate_row,
+                    "table_clear_cell" => commands::table_clear_cell,
+                    "table_delete_row" => commands::table_delete_current_row,
+                    "table_delete_col" => commands::table_delete_current_col,
+                    "table_format" => commands::table_format,
+                    _ => commands::table_delete_table,
+                };
+                let now = self.now();
+                if action(&mut self.doc, &mut self.sel, &mut self.history, now) {
+                    self.mark_dirty(cx);
+                    self.schedule_autosave(cx);
+                    self.sync_col();
+                }
+            }
+            "table_copy" => {
+                let head = self.sel.head.min(self.doc.len_bytes());
+                if let Some(range) = commands::table_block_range(&self.doc, head) {
+                    let md = self.doc.text_slice(range);
+                    if !md.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(md));
+                        self.set_note(Some("已复制整张表格 Markdown".into()), cx);
+                    }
+                }
+            }
+            "insert_code" => {
+                let now = self.now();
+                commands::insert_code_block(&mut self.doc, &mut self.sel, &mut self.history, now);
+                self.mark_dirty(cx);
+                self.schedule_autosave(cx);
+                self.sync_col();
+            }
+            "insert_link" => {
+                let now = self.now();
+                commands::insert_link(&mut self.doc, &mut self.sel, &mut self.history, now);
+                self.mark_dirty(cx);
+                self.schedule_autosave(cx);
+                self.sync_col();
+            }
+            "ai_continue" => {
+                if !self.ai_busy {
+                    self.ai_busy = true;
+                    let context = self
+                        .doc
+                        .text_slice(0..self.sel.head.min(self.doc.len_bytes()));
+                    cx.emit(EditorEvent::AiContinue(context));
+                }
+            }
+            "ai_polish" => {
+                let range = self.sel.range();
+                if !self.ai_busy && !range.is_empty() {
+                    self.ai_busy = true;
+                    let selected = self.doc.text_slice(range);
+                    cx.emit(EditorEvent::AiPolish(selected));
+                }
+            }
+            "ai_custom" => {
+                if let Some(w) = window.as_deref_mut() {
+                    self.ai_custom_open_action(&AiCustomOpen, w, cx);
+                } else {
+                    self.ai_prompt_open = true;
+                }
+            }
+            "export_html" => cx.emit(EditorEvent::ExportHtml),
+            "export_pdf" => cx.emit(EditorEvent::ExportPdf),
+            "export_docx" => cx.emit(EditorEvent::ExportDocx),
+            "export_options" => {
+                self.export_dialog_open = true;
+            }
+            "save" => cx.emit(EditorEvent::SaveRequested),
+            "new_doc" => cx.emit(EditorEvent::NewRequested),
+            "open_folder" => cx.emit(EditorEvent::OpenFolder),
+            _ => {}
+        }
+        if let Some(w) = window {
+            w.invalidate_character_coordinates();
+            if !self.search_open && !self.quick_open {
+                w.focus(&self.focus.clone());
+            }
+        }
+    }
+
+    fn can_trigger_slash_at(&self, offset: usize) -> bool {
+        if !self.sel.is_empty() {
+            return false;
+        }
+        let check_at = offset.min(self.doc.len_bytes());
+        if matches!(
+            self.doc.block_kind_at(check_at),
+            Some(BlockKind::CodeBlock { .. } | BlockKind::MathBlock)
+        ) {
+            return false;
+        }
+        if offset == 0 {
+            return true;
+        }
+        let prev = cursor::left(&self.doc, offset);
+        self.doc
+            .text_slice(prev..offset)
+            .chars()
+            .next()
+            .is_some_and(|c| c == '\n' || c.is_whitespace())
+    }
+
+    fn slash_query(&self) -> Option<String> {
+        let state = self.slash_menu?;
+        let head = self.sel.head;
+        if !self.sel.is_empty()
+            || state.trigger_offset >= self.doc.len_bytes()
+            || head <= state.trigger_offset
+            || self.doc.line_of(head) != self.doc.line_of(state.trigger_offset)
+        {
+            return None;
+        }
+        if self
+            .doc
+            .text_slice(state.trigger_offset..state.trigger_offset + 1)
+            != "/"
+        {
+            return None;
+        }
+        let q = self.doc.text_slice(state.trigger_offset + 1..head);
+        if q.contains('\n') || q.len() > 32 || q.contains(' ') {
+            return None;
+        }
+        Some(q)
+    }
+
+    fn sync_slash_menu(&mut self) {
+        if self.slash_menu.is_some() && self.slash_query().is_none() {
+            self.slash_menu = None;
+        } else if let Some(mut state) = self.slash_menu {
+            let count = self.slash_candidates().len();
+            if count == 0 {
+                state.selected = 0;
+            } else {
+                state.selected = state.selected.min(count - 1);
+            }
+            self.slash_menu = Some(state);
+        }
+    }
+
+    fn slash_candidates(&self) -> Vec<&'static SlashItem> {
+        let Some(query) = self.slash_query() else {
+            return Vec::new();
+        };
+        filter_slash_items(&query)
+    }
+
+    fn confirm_slash_menu(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
+        let candidates = self.slash_candidates();
+        let Some(state) = self.slash_menu else {
+            return false;
+        };
+        let Some(item) = candidates
+            .get(state.selected)
+            .or_else(|| candidates.first())
+        else {
+            self.slash_menu = None;
+            return false;
+        };
+        self.apply_slash_item_inner(item.id, window, cx);
+        true
+    }
+
+    fn apply_slash_item(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_slash_item_inner(id, Some(window), cx);
+    }
+
+    fn apply_slash_item_inner(
+        &mut self,
+        id: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.slash_menu.take() else {
+            return;
+        };
+        let replace_end = self
+            .sel
+            .head
+            .max(state.trigger_offset + 1)
+            .min(self.doc.len_bytes());
+        let (snippet, rel_cursor) = slash_snippet(id);
+        self.commit_mark();
+        let now = self.now();
+        commands::replace_range(
+            &mut self.doc,
+            &mut self.sel,
+            &mut self.history,
+            state.trigger_offset..replace_end,
+            snippet,
+            now,
+        );
+        let new_head = (state.trigger_offset + rel_cursor).min(self.doc.len_bytes());
+        self.sel = Selection::collapsed(new_head);
+        self.mark_dirty(cx);
+        self.schedule_autosave(cx);
+        self.sync_col();
+        if let Some(w) = window {
+            w.invalidate_character_coordinates();
+            w.focus(&self.focus.clone());
+        }
+        cx.notify();
+    }
+
+    fn slash_anchor_point(&self) -> Point<Pixels> {
+        let Some(state) = self.slash_menu else {
+            return point(px(120.), px(120.));
+        };
+        let line = self
+            .doc
+            .line_of(state.trigger_offset.min(self.doc.len_bytes()));
+        let ls = self.doc.line_start(line);
+        let ht = self.hit_test.borrow();
+        if let Some(entry) = line
+            .checked_sub(ht.entries_base)
+            .and_then(|idx| ht.entries.get(idx))
+            && let Some(wrapped) = &entry.wrapped
+            && let Some(pos) =
+                wrapped.position_for_index(state.trigger_offset.saturating_sub(ls), px(entry.row_h))
+        {
+            let x = f32::from(entry.origin.x + pos.x).max(24.0);
+            let y = f32::from(entry.origin.y + pos.y + px(entry.row_h))
+                .clamp(48.0, (self.viewport_h.get() - 220.0).max(80.0));
+            return point(px(x), px(y));
+        }
+        point(px(120.), px(120.))
+    }
+
+    fn workspace_search_open_action(
+        &mut self,
+        _: &WorkspaceSearchOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlays();
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Search;
+        self.workspace_search_input.read(cx).focus(window);
+        self.trigger_workspace_search(cx);
+        cx.notify();
+    }
+
+    fn trigger_workspace_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.workspace_search_input.read(cx).content();
+        let trimmed = query.trim().to_string();
+        if trimmed.is_empty() {
+            self.workspace_search_gen = self.workspace_search_gen.wrapping_add(1);
+            self.workspace_search_hits.clear();
+            return;
+        }
+        self.workspace_search_gen = self.workspace_search_gen.wrapping_add(1);
+        let gen_id = self.workspace_search_gen;
+        let files = self.workspace_files.clone();
+        let case_sensitive = self.workspace_search_case;
+        let current_override = self.path.clone().map(|p| (p, self.doc.to_markdown()));
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            let hits = bg
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    for path in files {
+                        if out.len() >= 200 {
+                            break;
+                        }
+                        let text = if let Some((ref cur_p, ref cur_txt)) = current_override
+                            && cur_p == &path
+                        {
+                            cur_txt.clone()
+                        } else {
+                            match std::fs::read_to_string(&path) {
+                                Ok(s) => s,
+                                Err(_) => continue,
+                            }
+                        };
+                        search_text_lines_into(
+                            &path,
+                            &text,
+                            &trimmed,
+                            case_sensitive,
+                            200 - out.len(),
+                            &mut out,
+                        );
+                    }
+                    out
+                })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.workspace_search_gen == gen_id {
+                    this.workspace_search_hits = hits;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_backlinks(&mut self, cx: &mut Context<Self>) {
+        let Some(cur_path) = self.path.clone() else {
+            self.backlinks.clear();
+            return;
+        };
+        let Some(target_stem) = cur_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+        else {
+            self.backlinks.clear();
+            return;
+        };
+        self.backlinks_gen = self.backlinks_gen.wrapping_add(1);
+        let gen_id = self.backlinks_gen;
+        let files = self.workspace_files.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            let hits = bg
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    for path in files {
+                        if path == cur_path {
+                            continue;
+                        }
+                        let Ok(text) = std::fs::read_to_string(&path) else {
+                            continue;
+                        };
+                        collect_backlinks_in_text(&path, &text, &target_stem, &mut out);
+                    }
+                    out
+                })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.backlinks_gen == gen_id {
+                    this.backlinks = hits;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_file_at_offset(&mut self, path: PathBuf, offset: usize, cx: &mut Context<Self>) {
+        if self.path.as_deref() == Some(path.as_path()) {
+            self.jump_to_offset(offset, cx);
+            return;
+        }
+        if let Some(tab_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_deref() == Some(path.as_path()))
+        {
+            self.switch_tab(tab_idx, cx);
+            self.jump_to_offset(offset, cx);
+            return;
+        }
+        self.pending_jump_offset = Some((path.clone(), offset));
+        cx.emit(EditorEvent::OpenPath(path));
+    }
+
+    /// 大纲 ScrollSpy 锚点：若当前光标处于可视范围内，优先跟随光标章节；
+    /// 否则自动跟随当前视口顶部所在章节。
+    fn outline_scroll_anchor_offset(&self) -> usize {
+        let len = self.doc.len_bytes();
+        let head = self.sel.head.min(len);
+        let line_count = self.doc.line_count();
+        if line_count == 0 || self.line_prefix.len() <= line_count {
+            return head;
+        }
+        let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
+        let viewport_h = self.viewport_h.get().max(120.0);
+        let first_vis = first_visible_line(&self.line_prefix, scroll_top).min(line_count - 1);
+        let end_vis = end_visible_line(&self.line_prefix, scroll_top + viewport_h);
+        let cur_line = self.doc.line_of(head);
+        if cur_line >= first_vis && cur_line < end_vis {
+            head
+        } else {
+            self.doc.line_start(first_vis)
+        }
+    }
+
+    fn can_trigger_wiki_at(&self, offset: usize) -> bool {
+        if !self.sel.is_empty() || offset == 0 {
+            return false;
+        }
+        let check_at = offset.min(self.doc.len_bytes());
+        if matches!(
+            self.doc.block_kind_at(check_at),
+            Some(BlockKind::CodeBlock { .. } | BlockKind::MathBlock)
+        ) {
+            return false;
+        }
+        let prev = cursor::left(&self.doc, offset);
+        self.doc.text_slice(prev..offset) == "["
+    }
+
+    fn wiki_query(&self) -> Option<String> {
+        let state = self.wiki_menu?;
+        let head = self.sel.head;
+        if !self.sel.is_empty()
+            || state.trigger_offset + 2 > self.doc.len_bytes()
+            || head < state.trigger_offset + 2
+            || self.doc.line_of(head) != self.doc.line_of(state.trigger_offset)
+        {
+            return None;
+        }
+        if self
+            .doc
+            .text_slice(state.trigger_offset..state.trigger_offset + 2)
+            != "[["
+        {
+            return None;
+        }
+        let q = self.doc.text_slice(state.trigger_offset + 2..head);
+        if q.contains('\n') || q.contains(']') || q.len() > 64 {
+            return None;
+        }
+        Some(q)
+    }
+
+    fn wiki_candidates(&self) -> Vec<String> {
+        let Some(query) = self.wiki_query() else {
+            return Vec::new();
+        };
+        let q = query.trim().to_lowercase();
+        let mut out = Vec::new();
+        for p in &self.workspace_files {
+            if self.path.as_ref() == Some(p) {
+                continue;
+            }
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                && (q.is_empty() || stem.to_lowercase().contains(&q))
+                && !out.iter().any(|existing: &String| existing == stem)
+            {
+                out.push(stem.to_string());
+                if out.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn sync_wiki_menu(&mut self) {
+        if self.wiki_menu.is_some() && self.wiki_query().is_none() {
+            self.wiki_menu = None;
+        } else if let Some(mut state) = self.wiki_menu {
+            let count = self.wiki_candidates().len();
+            state.selected = if count == 0 {
+                0
+            } else {
+                state.selected.min(count - 1)
+            };
+            self.wiki_menu = Some(state);
+        }
+    }
+
+    fn confirm_wiki_menu(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
+        let candidates = self.wiki_candidates();
+        let Some(state) = self.wiki_menu else {
+            return false;
+        };
+        let Some(chosen) = candidates
+            .get(state.selected)
+            .or_else(|| candidates.first())
+            .cloned()
+        else {
+            self.wiki_menu = None;
+            return false;
+        };
+        self.apply_wiki_item(&chosen, window, cx);
+        true
+    }
+
+    fn apply_wiki_item(&mut self, stem: &str, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(state) = self.wiki_menu.take() else {
+            return;
+        };
+        let mut replace_end = self
+            .sel
+            .head
+            .max(state.trigger_offset + 2)
+            .min(self.doc.len_bytes());
+        // 若智能配对已自动补全了尾部 `]]`，一并覆盖以避免生成 `[[note]]]]`
+        if replace_end + 2 <= self.doc.len_bytes()
+            && self.doc.text_slice(replace_end..replace_end + 2) == "]]"
+        {
+            replace_end += 2;
+        }
+        let replacement = format!("[[{stem}]]");
+        self.commit_mark();
+        let now = self.now();
+        commands::replace_range(
+            &mut self.doc,
+            &mut self.sel,
+            &mut self.history,
+            state.trigger_offset..replace_end,
+            &replacement,
+            now,
+        );
+        self.sel = Selection::collapsed(
+            (state.trigger_offset + replacement.len()).min(self.doc.len_bytes()),
+        );
+        self.mark_dirty(cx);
+        self.schedule_autosave(cx);
+        self.sync_col();
+        if let Some(w) = window {
+            w.invalidate_character_coordinates();
+            w.focus(&self.focus.clone());
+        }
+        cx.notify();
+    }
+
+    fn wiki_anchor_point(&self) -> Point<Pixels> {
+        let Some(state) = self.wiki_menu else {
+            return point(px(120.), px(120.));
+        };
+        let line = self
+            .doc
+            .line_of(state.trigger_offset.min(self.doc.len_bytes()));
+        let ls = self.doc.line_start(line);
+        let ht = self.hit_test.borrow();
+        if let Some(entry) = line
+            .checked_sub(ht.entries_base)
+            .and_then(|idx| ht.entries.get(idx))
+            && let Some(wrapped) = &entry.wrapped
+            && let Some(pos) =
+                wrapped.position_for_index(state.trigger_offset.saturating_sub(ls), px(entry.row_h))
+        {
+            let x = f32::from(entry.origin.x + pos.x).max(24.0);
+            let y = f32::from(entry.origin.y + pos.y + px(entry.row_h))
+                .clamp(48.0, (self.viewport_h.get() - 220.0).max(80.0));
+            return point(px(x), px(y));
+        }
+        point(px(120.), px(120.))
+    }
+
     fn apply_table_command(
         &mut self,
         action: fn(&mut Document, &mut Selection, &mut History, std::time::Instant) -> bool,
@@ -2603,7 +3977,7 @@ impl BlockPrototype {
         cx: &mut Context<Self>,
     ) {
         let now = self.now();
-        if commands::table_set_alignment(
+        if commands::table_toggle_alignment(
             &mut self.doc,
             &mut self.sel,
             &mut self.history,
@@ -2613,9 +3987,22 @@ impl BlockPrototype {
             self.mark_dirty(cx);
             self.schedule_autosave(cx);
             self.sync_col();
+            window.focus(&self.focus.clone());
             window.invalidate_character_coordinates();
             cx.notify();
         }
+    }
+
+    fn copy_current_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let head = self.sel.head.min(self.doc.len_bytes());
+        if let Some(range) = commands::table_block_range(&self.doc, head) {
+            let md = self.doc.text_slice(range);
+            if !md.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(md));
+                self.set_note(Some("已复制整张表格 Markdown".into()), cx);
+            }
+        }
+        window.focus(&self.focus.clone());
     }
 
     fn copy_code_block(&mut self, block_index: usize, cx: &mut Context<Self>) {
@@ -2724,6 +4111,12 @@ impl BlockPrototype {
     }
 
     fn indent_action(&mut self, _: &Indent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_wiki_menu(Some(window), cx) {
+            return;
+        }
+        if self.confirm_slash_menu(Some(window), cx) {
+            return;
+        }
         if self.accept_ai_ghost(window, cx) {
             return;
         }
@@ -2905,6 +4298,45 @@ impl BlockPrototype {
             self.cancel_rename(window, cx);
             return;
         }
+        if self.lightbox_image.take().is_some() {
+            let handle = self.focus_handle(cx);
+            window.focus(&handle);
+            cx.notify();
+            return;
+        }
+        if self.code_lang_picker.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.wiki_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.slash_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.command_palette {
+            self.command_palette = false;
+            let handle = self.focus_handle(cx);
+            window.focus(&handle);
+            cx.notify();
+            return;
+        }
+        if self.export_dialog_open {
+            self.export_dialog_open = false;
+            let handle = self.focus_handle(cx);
+            window.focus(&handle);
+            cx.notify();
+            return;
+        }
+        if self.ai_prompt_open {
+            self.ai_prompt_open = false;
+            let handle = self.focus_handle(cx);
+            window.focus(&handle);
+            cx.notify();
+            return;
+        }
         if self.quick_open {
             self.quick_open = false;
             let handle = self.focus_handle(cx);
@@ -2928,6 +4360,19 @@ impl BlockPrototype {
     }
 
     fn search_next(&mut self, _: &SearchNext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_dialog_open {
+            self.confirm_export_dialog(Some(window), cx);
+            return;
+        }
+        if self.ai_prompt_open {
+            let instr = self.ai_prompt_input.read(cx).content();
+            self.submit_ai_custom_instruction(&instr, Some(window), cx);
+            return;
+        }
+        if self.command_palette {
+            self.confirm_command_palette(Some(window), cx);
+            return;
+        }
         if self.quick_open {
             self.confirm_quick_open(cx);
             return;
@@ -3086,9 +4531,13 @@ impl BlockPrototype {
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.commit_mark();
-        let range = self.sel.range();
         let now = self.now();
-        commands::delete_range(&mut self.doc, &mut self.sel, &mut self.history, range, now);
+        if !self.in_grid_table()
+            || !commands::table_backspace(&mut self.doc, &mut self.sel, &mut self.history, now)
+        {
+            let range = self.sel.range();
+            commands::delete_range(&mut self.doc, &mut self.sel, &mut self.history, range, now);
+        }
         self.mark_dirty(cx);
         self.schedule_autosave(cx);
         self.sync_col();
@@ -3102,7 +4551,17 @@ impl BlockPrototype {
         if let Some(text) = item.text() {
             self.commit_mark();
             let now = self.now();
-            commands::paste(&mut self.doc, &mut self.sel, &mut self.history, &text, now);
+            if !self.in_grid_table()
+                || !commands::table_paste(
+                    &mut self.doc,
+                    &mut self.sel,
+                    &mut self.history,
+                    &text,
+                    now,
+                )
+            {
+                commands::paste(&mut self.doc, &mut self.sel, &mut self.history, &text, now);
+            }
             self.mark_dirty(cx);
             self.schedule_autosave(cx);
             self.clamp_sel();
@@ -3258,7 +4717,38 @@ impl BlockPrototype {
             return;
         }
         let now = self.now();
-        commands::insert_text(&mut self.doc, &mut self.sel, &mut self.history, &text, now);
+        let effective_text = if text == "|" && self.in_grid_table() {
+            "\\|".to_string()
+        } else {
+            text.clone()
+        };
+        let trigger_slash = text == "/" && self.can_trigger_slash_at(self.sel.head);
+        let slash_at = self.sel.head;
+        let trigger_wiki = text == "[" && self.can_trigger_wiki_at(self.sel.head);
+        let wiki_at = self.sel.head.saturating_sub(1);
+        commands::insert_smart_text(
+            &mut self.doc,
+            &mut self.sel,
+            &mut self.history,
+            &effective_text,
+            now,
+        );
+        if trigger_slash {
+            self.wiki_menu = None;
+            self.slash_menu = Some(SlashMenuState {
+                trigger_offset: slash_at,
+                selected: 0,
+            });
+        } else if trigger_wiki {
+            self.slash_menu = None;
+            self.wiki_menu = Some(WikiMenuState {
+                trigger_offset: wiki_at,
+                selected: 0,
+            });
+        } else {
+            self.sync_slash_menu();
+            self.sync_wiki_menu();
+        }
         self.mark_dirty(cx);
         self.schedule_autosave(cx);
         self.sync_col();
@@ -3269,14 +4759,91 @@ impl BlockPrototype {
 
     // ---- 鼠标 ----
 
-    fn table_cell_offset_at(&self, position: Point<Pixels>) -> Option<usize> {
-        self.hit_test
+    fn table_cell_hit_at(&self, position: Point<Pixels>) -> Option<(usize, usize, usize)> {
+        let hit = self
+            .hit_test
             .borrow()
             .table_cells
             .iter()
             .rev()
             .find(|hit| hit.bounds.contains(&position))
-            .map(|hit| hit.offset)
+            .cloned()?;
+        if let Some(wrapped) = &hit.wrapped
+            && hit.src_end > hit.src_start
+        {
+            let align_shift = if hit.is_active {
+                px(0.)
+            } else {
+                let slack = (hit.cell_w - wrapped.width()).max(px(0.));
+                match hit.alignment {
+                    nmd_core::TableAlignment::Center => slack * 0.5,
+                    nmd_core::TableAlignment::Right => slack,
+                    _ => px(0.),
+                }
+            };
+            let local = wrapped
+                .closest_index_for_position(
+                    point(
+                        position.x - hit.text_origin.x - align_shift,
+                        position.y - hit.text_origin.y,
+                    ),
+                    hit.cell_line_h,
+                )
+                .unwrap_or_else(|idx| idx);
+            let mapped = if !hit.is_active && local >= wrapped.len() {
+                hit.src_end
+            } else {
+                (hit.src_start + local).min(hit.src_end)
+            };
+            return Some((mapped, hit.src_start, hit.src_end));
+        }
+        Some((hit.offset, hit.src_start, hit.src_end))
+    }
+
+    fn table_cell_offset_at(&self, position: Point<Pixels>) -> Option<usize> {
+        self.table_cell_hit_at(position).map(|(off, _, _)| off)
+    }
+
+    fn math_hit_at(&self, position: Point<Pixels>) -> Option<(usize, String)> {
+        let hit = self
+            .hit_test
+            .borrow()
+            .math_boxes
+            .iter()
+            .rev()
+            .find(|hit| hit.bounds.contains(&position))
+            .cloned()?;
+        let start = hit.src_range.start.min(self.doc.len_bytes());
+        let end = hit.src_range.end.min(self.doc.len_bytes()).max(start);
+        if start == end {
+            return Some((start, hit.latex));
+        }
+        let w = f32::from(hit.bounds.size.width).max(1.0);
+        let ratio = ((f32::from(position.x - hit.bounds.origin.x)) / w).clamp(0.0, 1.0);
+        let text = self.doc.text_slice(start..end);
+        let approx = ((text.len() as f32) * ratio).round() as usize;
+        let snapped = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+            .min_by_key(|&i| i.abs_diff(approx))
+            .unwrap_or(0);
+        Some((start + snapped, hit.latex))
+    }
+
+    fn current_math_latex(&self) -> Option<String> {
+        let head = self.sel.head.min(self.doc.len_bytes());
+        let idx = self.doc.block_at(head)?;
+        let b = self.doc.block(idx);
+        let b_text = self.doc.block_text(idx);
+        match b.kind {
+            BlockKind::MathBlock => {
+                let f = extract_math_formula(&b_text);
+                (!f.trim().is_empty()).then_some(f)
+            }
+            _ => nmd_core::inline::inline_math_at(&b_text, head.saturating_sub(b.start))
+                .map(|(_, f)| f),
+        }
     }
 
     fn on_mouse_down(
@@ -3299,6 +4866,41 @@ impl BlockPrototype {
             window.focus(&self.focus.clone());
             return;
         }
+        // 代码块左上角语言标签：点击弹出语言切换菜单
+        let clicked_code_lang = self
+            .hit_test
+            .borrow()
+            .code_lang_boxes
+            .iter()
+            .rev()
+            .find(|(b, _)| b.contains(&event.position))
+            .map(|&(_, block_index)| block_index);
+        if let Some(block_index) = clicked_code_lang {
+            self.code_lang_picker = Some((block_index, event.position));
+            window.focus(&self.focus.clone());
+            cx.notify();
+            return;
+        }
+        // 图片块双击：打开 Lightbox 放大查看
+        if event.click_count == 2 {
+            let clicked_img = self
+                .hit_test
+                .borrow()
+                .image_boxes
+                .iter()
+                .rev()
+                .find(|hit| hit.bounds.contains(&event.position))
+                .cloned();
+            if let Some(img_hit) = clicked_img {
+                self.open_image_lightbox_by_key(
+                    &img_hit.resolved_key,
+                    &img_hit.alt,
+                    &img_hit.url,
+                    cx,
+                );
+                return;
+            }
+        }
         // 渲染态任务勾选框：点击即切换（Typora 行为，走事务可撤销）
         let clicked_task = self
             .hit_test
@@ -3313,12 +4915,43 @@ impl BlockPrototype {
             window.focus(&self.focus.clone());
             return;
         }
-        // 渲染态表格单元格点击：直接将光标落入点击的单元格内
+        // 渲染态数学公式点击：直接精准定位光标到对应的 LaTeX 源码位置
         if event.click_count == 1
-            && let Some(cell_offset) = self.table_cell_offset_at(event.position)
+            && !(event.modifiers.control || event.modifiers.platform)
+            && let Some((math_offset, _)) = self.math_hit_at(event.position)
         {
             self.commit_mark();
-            self.sel = Selection::collapsed(cell_offset);
+            self.sel = Selection::collapsed(math_offset);
+            self.sync_col();
+            window.focus(&self.focus.clone());
+            cx.notify();
+            return;
+        }
+        // 渲染态表格单元格点击：支持单击定位、拖拽选区、Shift 扩选、双击选词、三击选整格
+        if let Some((cell_offset, src_start, src_end)) = self.table_cell_hit_at(event.position) {
+            self.clear_stale_ghost();
+            self.commit_mark();
+            if event.click_count == 2 {
+                let start = cursor::word_left(&self.doc, cell_offset).max(src_start);
+                let end = cursor::word_right(&self.doc, start).min(src_end);
+                self.sel = Selection {
+                    anchor: start,
+                    head: end,
+                };
+            } else if event.click_count >= 3 {
+                self.sel = Selection {
+                    anchor: src_start,
+                    head: src_end,
+                };
+            } else if event.modifiers.shift
+                && self.sel.anchor >= src_start
+                && self.sel.anchor <= src_end
+            {
+                self.sel.head = cell_offset;
+            } else {
+                self.sel = Selection::collapsed(cell_offset);
+                self.is_selecting = true;
+            }
             self.sync_col();
             window.focus(&self.focus.clone());
             cx.notify();
@@ -3415,8 +5048,27 @@ impl BlockPrototype {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
+            if self.in_grid_table()
+                && let Some((cs, ce)) =
+                    commands::table_cell_editable_bounds(&self.doc, self.sel.anchor)
+                && let Some((cell_offset, hit_s, hit_e)) = self.table_cell_hit_at(event.position)
+                && hit_s == cs
+                && hit_e == ce
+            {
+                self.sel.head = cell_offset;
+                self.sync_col();
+                cx.notify();
+                return;
+            }
             if let Some(line) = self.hit_line(event.position) {
-                self.sel.head = self.offset_at_point_in_line(event.position, line);
+                let mut offset = self.offset_at_point_in_line(event.position, line);
+                if self.in_grid_table()
+                    && let Some((cs, ce)) =
+                        commands::table_cell_editable_bounds(&self.doc, self.sel.anchor)
+                {
+                    offset = offset.clamp(cs, ce);
+                }
+                self.sel.head = offset;
                 self.sync_col();
                 cx.notify();
             }
@@ -3444,9 +5096,138 @@ impl BlockPrototype {
         } else {
             self.hit_test_link_at(event.position)
         };
-        if self.hovered_copy_block != hovered || self.hovered_link != link {
+        let math = if hovered.is_some() || link.is_some() {
+            None
+        } else {
+            self.math_hit_at(event.position).map(|(_, latex)| latex)
+        };
+        if self.hovered_copy_block != hovered
+            || self.hovered_link != link
+            || self.hovered_math != math
+        {
             self.hovered_copy_block = hovered;
+            self.hovered_link_preview = link.as_deref().map(|l| self.build_link_preview(l));
             self.hovered_link = link;
+            self.hovered_math = math;
+            cx.notify();
+        }
+    }
+
+    fn build_link_preview(&self, link: &str) -> String {
+        if let Some(target) = link.strip_prefix("wiki:") {
+            let stem = target.trim().strip_suffix(".md").unwrap_or(target.trim());
+            if let Some(found) = self.workspace_files.iter().find(|p| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(stem) || s == stem)
+            }) {
+                let first_line = std::fs::read_to_string(found)
+                    .ok()
+                    .and_then(|content| {
+                        content
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(|l| {
+                                l.trim_start_matches('#')
+                                    .trim()
+                                    .chars()
+                                    .take(48)
+                                    .collect::<String>()
+                            })
+                    })
+                    .filter(|s| !s.is_empty());
+                return match first_line {
+                    Some(snippet) => format!("📄 [[{target}]] — {snippet} · Ctrl+点击打开"),
+                    None => format!("📄 [[{target}]] · Ctrl+点击打开"),
+                };
+            }
+            return format!("📄 [[{target}]]（新建笔记）· Ctrl+点击创建/打开");
+        }
+        format!("🔗 {link} · Ctrl+点击在浏览器打开")
+    }
+
+    fn toggle_code_wrap(&mut self, cx: &mut Context<Self>) {
+        self.settings.code_wrap = !self.settings.code_wrap;
+        self.settings_gen += 1;
+        let msg = if self.settings.code_wrap {
+            "代码块自动换行：已开启"
+        } else {
+            "代码块自动换行：已关闭"
+        };
+        self.set_note(Some(msg.into()), cx);
+        cx.emit(EditorEvent::SettingsChanged);
+        cx.notify();
+    }
+
+    fn set_code_block_lang(
+        &mut self,
+        block_index: usize,
+        lang: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_lang_picker = None;
+        if block_index >= self.doc.block_count() {
+            return;
+        }
+        let b = self.doc.block(block_index);
+        if !matches!(b.kind, BlockKind::CodeBlock { .. }) {
+            return;
+        }
+        let first_line = self.doc.line_of(b.start);
+        let ls = self.doc.line_start(first_line);
+        let le = self.doc.line_end(first_line);
+        let line_text = self.doc.text_slice(ls..le);
+        let trimmed = line_text.trim_start();
+        let indent_len = line_text.len() - trimmed.len();
+        let fence_ch = if trimmed.starts_with("~~~") { '~' } else { '`' };
+        let fence_len = trimmed
+            .bytes()
+            .take_while(|&c| c == fence_ch as u8)
+            .count()
+            .max(3);
+        let fence: String = std::iter::repeat_n(fence_ch, fence_len).collect();
+        let new_line = if lang == "text" {
+            format!("{}{fence}", &line_text[..indent_len])
+        } else {
+            format!("{}{fence}{lang}", &line_text[..indent_len])
+        };
+        if new_line != line_text {
+            self.commit_mark();
+            let now = self.now();
+            commands::replace_range(
+                &mut self.doc,
+                &mut self.sel,
+                &mut self.history,
+                ls..le,
+                &new_line,
+                now,
+            );
+            self.mark_dirty(cx);
+            self.schedule_autosave(cx);
+            self.sync_col();
+            window.invalidate_character_coordinates();
+        }
+        window.focus(&self.focus.clone());
+        cx.notify();
+    }
+
+    fn open_image_lightbox_by_key(
+        &mut self,
+        key: &str,
+        alt: &str,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Some((img, w, h))) = self.image_cache.get(key) {
+            self.lightbox_image = Some(LightboxImage {
+                image: img.clone(),
+                url: url.to_string(),
+                alt: alt.to_string(),
+                src_w: *w,
+                src_h: *h,
+            });
             cx.notify();
         }
     }
@@ -3492,16 +5273,32 @@ impl BlockPrototype {
                 self.sync_col();
             }
         }
+        let math_hit = self.math_hit_at(event.position).map(|(_, l)| l);
+        let img_hit = self
+            .hit_test
+            .borrow()
+            .image_boxes
+            .iter()
+            .rev()
+            .find(|hit| hit.bounds.contains(&event.position))
+            .map(|h| (h.resolved_key.clone(), h.alt.clone(), h.url.clone()));
+        let head = self.sel.head.min(self.doc.len_bytes());
+        let cur_blk = self.doc.block_at(head);
         let in_table = matches!(
-            self.doc
-                .block_kind_at(self.sel.head.min(self.doc.len_bytes())),
+            cur_blk.map(|i| &self.doc.block(i).kind),
             Some(BlockKind::Table { .. })
         );
+        let in_code_block =
+            cur_blk.filter(|&i| matches!(self.doc.block(i).kind, BlockKind::CodeBlock { .. }));
         let has_selection = !self.sel.is_collapsed();
+        let math_latex = math_hit.or_else(|| self.current_math_latex());
         self.active_context_menu = Some((
             ContextMenuKind::Editor {
                 in_table,
                 has_selection,
+                math_latex,
+                in_code_block,
+                image_block: img_hit,
             },
             event.position,
         ));
@@ -3611,11 +5408,14 @@ impl Render for BlockPrototype {
         let note = self.note.clone();
         let query_text = self.query_input.read(cx).content();
         let regex_invalid = self.search_regex && !nmd_engine::is_valid_regex(&query_text);
-        let in_table = matches!(
-            self.doc
-                .block_kind_at(self.sel.head.min(self.doc.len_bytes())),
-            Some(BlockKind::Table { .. })
-        );
+        let head = self.sel.head.min(self.doc.len_bytes());
+        let in_table = matches!(self.doc.block_kind_at(head), Some(BlockKind::Table { .. }));
+        let active_table_align = in_table
+            .then(|| commands::table_current_alignment(&self.doc, head))
+            .flatten();
+        let active_table_summary = in_table
+            .then(|| commands::table_cursor_summary(&self.doc, head))
+            .flatten();
         let match_count = self.matches.len();
         let match_label = if match_count == 0 {
             "无匹配".to_string()
@@ -3670,6 +5470,9 @@ impl Render for BlockPrototype {
             .on_action(cx.listener(Self::next_tab_action))
             .on_action(cx.listener(Self::prev_tab_action))
             .on_action(cx.listener(Self::quick_open_action))
+            .on_action(cx.listener(Self::command_palette_action))
+            .on_action(cx.listener(Self::ai_custom_open_action))
+            .on_action(cx.listener(Self::workspace_search_open_action))
             .on_action(cx.listener(Self::toggle_preview_action))
             .on_action(cx.listener(Self::toggle_source_mode_action))
             .on_action(cx.listener(Self::toggle_sidebar_action))
@@ -3745,6 +5548,7 @@ impl Render for BlockPrototype {
                                 self.active_menu,
                                 self.active_submenu,
                                 &self.recents,
+                                self.table_grid_hover,
                                 &theme,
                                 cx,
                             ))
@@ -3753,6 +5557,7 @@ impl Render for BlockPrototype {
                                 self.active_menu,
                                 self.active_submenu,
                                 &self.recents,
+                                self.table_grid_hover,
                                 &theme,
                                 cx,
                             ))
@@ -3761,6 +5566,7 @@ impl Render for BlockPrototype {
                                 self.active_menu,
                                 self.active_submenu,
                                 &self.recents,
+                                self.table_grid_hover,
                                 &theme,
                                 cx,
                             ))
@@ -3769,6 +5575,7 @@ impl Render for BlockPrototype {
                                 self.active_menu,
                                 self.active_submenu,
                                 &self.recents,
+                                self.table_grid_hover,
                                 &theme,
                                 cx,
                             )),
@@ -3818,8 +5625,26 @@ impl Render for BlockPrototype {
                                     .child(text)
                             })),
                     )
-                    // 右侧留空以保持标题视觉居中（预览/AI/设置入口已收口至菜单栏）
-                    .child(div().flex_1()),
+                    // 右侧：命令面板入口（F1）
+                    .child(
+                        div().flex_1().flex().justify_end().child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(theme.muted))
+                                .hover(|s| s.text_color(rgb(theme.fg)).bg(rgb(theme.body_bg)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.command_palette_action(&CommandPalette, window, cx);
+                                    }),
+                                )
+                                .child("⌘ 命令 (F1)"),
+                        ),
+                    ),
             )
             // 菜单或右键菜单展开时的外部点击遮罩（优先级 10，菜单 20，右键菜单 30）
             .children(
@@ -3879,6 +5704,8 @@ impl Render for BlockPrototype {
                         .justify_center()
                         .pt(px(72.))
                         .bg(rgba(theme.modal_backdrop))
+                        .occlude()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
@@ -3932,82 +5759,158 @@ impl Render for BlockPrototype {
                                 .child(self.quick_open_input.clone())
                                 .child(
                                     div()
+                                        .relative()
+                                        .w_full()
                                         .max_h(px(300.))
-                                        .overflow_y_hidden()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .children(if candidates.is_empty() {
-                                            vec![
-                                                div()
-                                                    .px_2()
-                                                    .py_2()
-                                                    .text_sm()
-                                                    .text_color(rgb(theme.muted))
-                                                    .child("没有匹配的工作区或最近文件")
-                                                    .into_any_element(),
-                                            ]
-                                        } else {
-                                            candidates
-                                                .into_iter()
-                                                .enumerate()
-                                                .map(|(idx, path)| {
-                                                    let active = idx == selected_idx;
-                                                    let name = path
-                                                        .file_name()
-                                                        .map(|n| n.to_string_lossy().into_owned())
-                                                        .unwrap_or_else(|| {
-                                                            path.to_string_lossy().into_owned()
-                                                        });
-                                                    let full = path.to_string_lossy().into_owned();
-                                                    div()
-                                                        .px_2()
-                                                        .py_1p5()
-                                                        .rounded_md()
-                                                        .cursor_pointer()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .bg(rgb(if active {
-                                                            theme.overlay
-                                                        } else {
-                                                            theme.surface
-                                                        }))
-                                                        .hover(|s| s.bg(rgb(theme.overlay)))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.quick_open = false;
-                                                                    window
-                                                                        .focus(&this.focus.clone());
-                                                                    cx.emit(EditorEvent::OpenPath(
-                                                                        path.clone(),
-                                                                    ));
-                                                                    cx.notify();
-                                                                },
-                                                            ),
-                                                        )
-                                                        .child(
+                                        .child(
+                                            div()
+                                                .id("quick-open-list-scroll")
+                                                .w_full()
+                                                .max_h(px(300.))
+                                                .overflow_y_scroll()
+                                                .track_scroll(&self.popup_scroll_handle)
+                                                .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .children(if candidates.is_empty() {
+                                                    vec![
+                                                        div()
+                                                            .px_2()
+                                                            .py_2()
+                                                            .text_sm()
+                                                            .text_color(rgb(theme.muted))
+                                                            .child("没有匹配的工作区或最近文件")
+                                                            .into_any_element(),
+                                                    ]
+                                                } else {
+                                                    candidates
+                                                        .into_iter()
+                                                        .enumerate()
+                                                        .map(|(idx, path)| {
+                                                            let active = idx == selected_idx;
+                                                            let name = path
+                                                                .file_name()
+                                                                .map(|n| {
+                                                                    n.to_string_lossy().into_owned()
+                                                                })
+                                                                .unwrap_or_else(|| {
+                                                                    path.to_string_lossy()
+                                                                        .into_owned()
+                                                                });
+                                                            let full =
+                                                                path.to_string_lossy().into_owned();
                                                             div()
-                                                                .text_sm()
-                                                                .text_color(rgb(theme.fg))
-                                                                .child(name),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(rgb(theme.muted))
-                                                                .child(full),
-                                                        )
-                                                        .into_any_element()
-                                                })
-                                                .collect()
-                                        }),
+                                                                .px_2()
+                                                                .py_1p5()
+                                                                .rounded_md()
+                                                                .cursor_pointer()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .bg(rgb(if active {
+                                                                    theme.overlay
+                                                                } else {
+                                                                    theme.surface
+                                                                }))
+                                                                .hover(|s| s.bg(rgb(theme.overlay)))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            this.quick_open = false;
+                                                                            window.focus(
+                                                                                &this.focus.clone(),
+                                                                            );
+                                                                            cx.emit(EditorEvent::OpenPath(
+                                                                                path.clone(),
+                                                                            ));
+                                                                            cx.notify();
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_sm()
+                                                                        .text_color(rgb(theme.fg))
+                                                                        .child(name),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(rgb(theme.muted))
+                                                                        .child(full),
+                                                                )
+                                                                .into_any_element()
+                                                        })
+                                                        .collect()
+                                                }),
+                                        )
+                                        .child(crate::scrollbar::Scrollbar::vertical(
+                                            self.popup_scroll_handle.clone(),
+                                            self.popup_scrollbar.clone(),
+                                            &theme,
+                                        )),
                                 ),
                         ),
                 )
                 .with_priority(55)
             }))
+            .children(self.slash_menu.map(|state| {
+                let items = self.slash_candidates();
+                let anchor = self.slash_anchor_point();
+                render_slash_menu(
+                    &theme,
+                    &items,
+                    state.selected,
+                    anchor,
+                    &self.popup_scroll_handle,
+                    &self.popup_scrollbar,
+                    cx,
+                )
+            }))
+            .children(self.wiki_menu.map(|state| {
+                let items = self.wiki_candidates();
+                let anchor = self.wiki_anchor_point();
+                render_wiki_menu(
+                    &theme,
+                    &items,
+                    state.selected,
+                    anchor,
+                    &self.popup_scroll_handle,
+                    &self.popup_scrollbar,
+                    cx,
+                )
+            }))
+            .children(self.code_lang_picker.map(|(block_index, anchor)| {
+                render_code_lang_picker(&theme, block_index, anchor, cx)
+            }))
+            .children(
+                self.lightbox_image
+                    .as_ref()
+                    .map(|lb| render_image_lightbox(&theme, lb, cx)),
+            )
+            .children(self.command_palette.then(|| {
+                let cmds = self.command_palette_candidates(cx);
+                render_command_palette(
+                    &theme,
+                    &self.command_palette_input,
+                    &cmds,
+                    self.command_palette_selected,
+                    &self.popup_scroll_handle,
+                    &self.popup_scrollbar,
+                    cx,
+                )
+            }))
+            .children(self.ai_prompt_open.then(|| {
+                render_ai_prompt_modal(&theme, &self.ai_prompt_input, !self.sel.is_empty(), cx)
+            }))
+            .children(
+                self.export_dialog_open
+                    .then(|| render_export_dialog(&theme, self.export_dialog_state, cx)),
+            )
             .children(self.pending_close.as_ref().map(|pending| {
                 let message = match pending {
                     PendingClose::Tab(idx) => {
@@ -4037,6 +5940,8 @@ impl Render for BlockPrototype {
                         .items_center()
                         .justify_center()
                         .bg(rgba(theme.modal_backdrop))
+                        .occlude()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -4133,6 +6038,7 @@ impl Render for BlockPrototype {
                     .flex_1()
                     .min_h_0()
                     .children(self.sidebar_open.then(|| {
+                        let outline_anchor = self.outline_scroll_anchor_offset();
                         sidebar_drawer(
                             &theme,
                             self.sidebar_tab,
@@ -4141,10 +6047,17 @@ impl Render for BlockPrototype {
                             &self.workspace_filter_input,
                             &self.expanded_folders,
                             &self.outline,
-                            self.sel.head.min(self.doc.len_bytes()),
+                            &self.collapsed_outline_headings,
+                            outline_anchor,
+                            &self.backlinks,
+                            &self.workspace_search_input,
+                            self.workspace_search_case,
+                            &self.workspace_search_hits,
                             self.path.as_deref(),
                             self.renaming_path.as_deref(),
                             &self.rename_input,
+                            &self.sidebar_scroll_handle,
+                            &self.sidebar_scrollbar,
                             cx,
                         )
                     }))
@@ -4155,10 +6068,16 @@ impl Render for BlockPrototype {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .children(
-                                (self.tabs.len() > 1)
-                                    .then(|| tabs_bar(&theme, &self.tabs, self.active_tab, cx)),
-                            )
+                            .children((self.tabs.len() > 1).then(|| {
+                                tabs_bar(
+                                    &theme,
+                                    &self.tabs,
+                                    self.active_tab,
+                                    &self.tabs_scroll_handle,
+                                    &self.tabs_scrollbar,
+                                    cx,
+                                )
+                            }))
                             .child(
                                 div()
                                     .flex()
@@ -4200,6 +6119,8 @@ impl Render for BlockPrototype {
                                                     .on_action(cx.listener(Self::down))
                                                     .on_action(cx.listener(Self::home))
                                                     .on_action(cx.listener(Self::end))
+                                                    .on_action(cx.listener(Self::page_up))
+                                                    .on_action(cx.listener(Self::page_down))
                                                     .on_action(cx.listener(Self::word_left))
                                                     .on_action(cx.listener(Self::word_right))
                                                     .on_action(cx.listener(Self::select_left))
@@ -4208,6 +6129,8 @@ impl Render for BlockPrototype {
                                                     .on_action(cx.listener(Self::select_down))
                                                     .on_action(cx.listener(Self::select_home))
                                                     .on_action(cx.listener(Self::select_end))
+                                                    .on_action(cx.listener(Self::select_page_up))
+                                                    .on_action(cx.listener(Self::select_page_down))
                                                     .on_action(cx.listener(Self::select_word_left))
                                                     .on_action(cx.listener(Self::select_word_right))
                                                     .on_action(cx.listener(Self::select_all))
@@ -4268,6 +6191,36 @@ impl Render for BlockPrototype {
                                                     .on_action(cx.listener(Self::toggle_bold))
                                                     .on_action(cx.listener(Self::toggle_italic))
                                                     .on_action(
+                                                        cx.listener(Self::toggle_inline_code),
+                                                    )
+                                                    .on_action(
+                                                        cx.listener(Self::toggle_strikethrough),
+                                                    )
+                                                    .on_action(cx.listener(Self::toggle_highlight))
+                                                    .on_action(
+                                                        cx.listener(Self::insert_link_action),
+                                                    )
+                                                    .on_action(
+                                                        cx.listener(Self::insert_code_block_action),
+                                                    )
+                                                    .on_action(
+                                                        cx.listener(Self::toggle_bullet_list),
+                                                    )
+                                                    .on_action(
+                                                        cx.listener(Self::toggle_ordered_list),
+                                                    )
+                                                    .on_action(cx.listener(Self::toggle_task_list))
+                                                    .on_action(cx.listener(Self::toggle_quote))
+                                                    .on_action(
+                                                        cx.listener(Self::move_line_up_action),
+                                                    )
+                                                    .on_action(
+                                                        cx.listener(Self::move_line_down_action),
+                                                    )
+                                                    .on_action(
+                                                        cx.listener(Self::duplicate_line_action),
+                                                    )
+                                                    .on_action(
                                                         cx.listener(Self::ai_continue_action),
                                                     )
                                                     .on_action(cx.listener(Self::ai_polish_action))
@@ -4319,46 +6272,98 @@ impl Render for BlockPrototype {
                                                             ),
                                                     ),
                                             )
+                                            .child(crate::scrollbar::Scrollbar::vertical(
+                                                self.scroll_handle.clone(),
+                                                self.editor_scrollbar.clone(),
+                                                &theme,
+                                            ))
                                             .children(in_table.then(|| {
-                                                panels::table_floating_toolbar(&theme, cx)
-                                            })),
+                                                panels::table_floating_toolbar(
+                                                    &theme,
+                                                    active_table_align,
+                                                    active_table_summary,
+                                                    self.table_toolbar_collapsed,
+                                                    self.table_toolbar_more,
+                                                    cx,
+                                                )
+                                            }))
+                                            .children(self.hovered_link_preview.as_ref().map(
+                                                |preview| {
+                                                    div()
+                                                        .absolute()
+                                                        .bottom_2()
+                                                        .right_4()
+                                                        .max_w(px(420.))
+                                                        .px_2p5()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .bg(rgb(theme.surface))
+                                                        .border_1()
+                                                        .border_color(rgb(theme.overlay))
+                                                        .shadow_md()
+                                                        .text_xs()
+                                                        .text_color(rgb(theme.fg))
+                                                        .truncate()
+                                                        .child(preview.clone())
+                                                },
+                                            )),
                                     )
                                     .children(self.preview_mode.then(|| {
                                         div()
-                                            .id("preview-scroll")
-                                            .track_scroll(&self.preview_scroll_handle)
-                                            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+                                            .relative()
                                             .flex_1()
                                             .min_h_0()
                                             .min_w_0()
-                                            .overflow_y_scroll()
                                             .bg(rgb(theme.surface))
                                             .border_l_1()
                                             .border_color(rgb(theme.overlay))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(Self::jump_from_preview),
-                                            )
-                                            .on_mouse_move(cx.listener(Self::on_mouse_move))
-                                            .cursor(if self.hovered_copy_block.is_some() {
-                                                CursorStyle::PointingHand
-                                            } else {
-                                                CursorStyle::Arrow
-                                            })
                                             .child(
-                                                div().w_full().flex().justify_center().child(
-                                                    div()
-                                                        .w_full()
-                                                        .max_w(px(self
-                                                            .settings
-                                                            .editor_max_width
-                                                            .min(820.0)))
-                                                        .px_8()
-                                                        .py_6()
-                                                        .text_size(px(self.settings.base_font_size))
-                                                        .child(PreviewPane { view: cx.entity() }),
-                                                ),
+                                                div()
+                                                    .id("preview-scroll")
+                                                    .track_scroll(&self.preview_scroll_handle)
+                                                    .on_scroll_wheel(
+                                                        cx.listener(|_, _, _, cx| cx.notify()),
+                                                    )
+                                                    .size_full()
+                                                    .overflow_y_scroll()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(Self::jump_from_preview),
+                                                    )
+                                                    .on_mouse_move(cx.listener(Self::on_mouse_move))
+                                                    .cursor(if self.hovered_copy_block.is_some() {
+                                                        CursorStyle::PointingHand
+                                                    } else {
+                                                        CursorStyle::Arrow
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .flex()
+                                                            .justify_center()
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .max_w(px(self
+                                                                        .settings
+                                                                        .editor_max_width
+                                                                        .min(820.0)))
+                                                                    .px_8()
+                                                                    .py_6()
+                                                                    .text_size(px(self
+                                                                        .settings
+                                                                        .base_font_size))
+                                                                    .child(PreviewPane {
+                                                                        view: cx.entity(),
+                                                                    }),
+                                                            ),
+                                                    ),
                                             )
+                                            .child(crate::scrollbar::Scrollbar::vertical(
+                                                self.preview_scroll_handle.clone(),
+                                                self.preview_scrollbar.clone(),
+                                                &theme,
+                                            ))
                                     })),
                             ),
                     ),
@@ -4395,6 +6400,19 @@ impl Render for BlockPrototype {
                                     .text_color(rgb(theme.blue))
                                     .child(display)
                             }))
+                            .children(
+                                self.hovered_link
+                                    .is_none()
+                                    .then_some(self.hovered_math.as_ref())
+                                    .flatten()
+                                    .map(|latex| {
+                                        div()
+                                            .max_w(px(320.))
+                                            .truncate()
+                                            .text_color(rgb(theme.blue))
+                                            .child(format!("∑ 点击编辑公式：{latex}"))
+                                    }),
+                            )
                             .child(div().child(ime_backend()))
                             .child(div().child("UTF-8")),
                     ),
@@ -4405,27 +6423,39 @@ impl Render for BlockPrototype {
 mod editor_element;
 mod ime;
 mod menu;
+mod palette;
 mod panels;
 mod preview;
 mod render_helpers;
 
 pub use editor_element::block_vertical_margins;
+#[cfg(test)]
+use editor_element::line_visual_count;
 use editor_element::{
     BlocksElement, RenderedBlock, RenderedRowInfo, TableRowPaint, build_rendered_block,
-    decode_image_bytes, end_visible_line, first_visible_line, line_height_of, line_visual_count,
+    decode_image_bytes, end_visible_line, first_visible_line, line_visual_count_with_code_wrap,
     rebuild_heights,
 };
 use menu::{render_context_menu, render_menu_button};
+use palette::{
+    ExportDialogState, ExportFormat, PaletteCommand, SlashItem, filter_palette_commands,
+    filter_slash_items, render_ai_prompt_modal, render_code_lang_picker, render_command_palette,
+    render_export_dialog, render_image_lightbox, render_slash_menu, render_wiki_menu,
+    slash_snippet,
+};
 pub use panels::scan_markdown_files;
 use panels::{search_bar, sidebar_drawer, tabs_bar};
 use preview::{PreviewPane, resolve_image_url, split_table_cells, table_alignments};
 use render_helpers::{
-    CodeCopyBadge, PaintedImage, apply_mark_underline, block_font_size, block_indent,
-    build_code_block_card, build_math_block_card, build_quote_card, build_thematic_break_quads,
-    extract_math_formula, highlight_code_block, image_block_display_height, is_fence_line,
-    item_prefix, line_visual, paint_clipped_entry, paint_code_copy_badge, paint_images,
-    paint_table_row, paint_task_checkmarks, prepaint_image_block, prepaint_math_block_line,
-    runs_from_spans, shape_plain_styled_line, spans_for_line, spawn_math_requests, theme_of_window,
+    CodeCopyBadge, ImageHitBox, MathHitBox, MathPreviewCard, PaintedImage, apply_mark_underline,
+    block_font_size, block_indent, build_code_block_card, build_math_block_card,
+    build_math_preview_card, build_quote_card, build_thematic_break_quads, centered_line_band,
+    ensure_italic_fallback, extract_math_formula, highlight_code_block, image_block_display_height,
+    is_fence_line, item_prefix, line_visual, paint_clipped_entry, paint_clipped_entry_opt,
+    paint_code_copy_badge, paint_code_copy_badge_with_lang, paint_images, paint_math_preview_card,
+    paint_table_row, paint_task_checkmarks, place_inline_math_images, prepaint_image_block,
+    prepaint_math_block_line, prepare_rendered_line_with_inline_math, runs_from_spans,
+    shape_plain_styled_line, spans_for_line, spawn_math_requests, theme_of_window,
 };
 
 /// 按滚动比例将一侧面板滚动位置映射为另一侧面板目标偏移（`max_*` 为正滚动范围）。
@@ -4435,6 +6465,68 @@ fn sync_scroll_offset(changed_offset: f32, max_a: f32, max_b: f32) -> f32 {
     }
     let ratio = (-changed_offset / max_a).clamp(0.0, 1.0);
     -ratio * max_b
+}
+
+fn search_text_lines_into(
+    path: &Path,
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    limit: usize,
+    out: &mut Vec<WorkspaceSearchHit>,
+) {
+    if query.is_empty() || limit == 0 {
+        return;
+    }
+    let needle_lower = (!case_sensitive).then(|| query.to_lowercase());
+    let mut byte_offset = 0usize;
+    for (line_idx, raw_line) in text.split('\n').enumerate() {
+        let matched = if let Some(ref nl) = needle_lower {
+            raw_line.to_lowercase().contains(nl.as_str())
+        } else {
+            raw_line.contains(query)
+        };
+        if matched {
+            let preview = raw_line.trim().chars().take(100).collect::<String>();
+            out.push(WorkspaceSearchHit {
+                path: path.to_path_buf(),
+                line: line_idx,
+                preview: if preview.is_empty() {
+                    "(空行)".into()
+                } else {
+                    preview
+                },
+                offset: byte_offset,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        byte_offset += raw_line.len() + 1;
+    }
+}
+
+fn collect_backlinks_in_text(
+    path: &Path,
+    text: &str,
+    target_stem: &str,
+    out: &mut Vec<BacklinkHit>,
+) {
+    for (range, target) in nmd_core::inline::scan_wiki_links(text) {
+        let link_stem = target.trim().strip_suffix(".md").unwrap_or(target.trim());
+        if link_stem.eq_ignore_ascii_case(target_stem) || link_stem == target_stem {
+            let line_start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = text[range.end..]
+                .find('\n')
+                .map_or(text.len(), |i| range.end + i);
+            out.push(BacklinkHit {
+                path: path.to_path_buf(),
+                offset: range.start,
+                snippet: text[line_start..line_end].trim().to_string(),
+            });
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4626,5 +6718,174 @@ mod tests {
         let doc = Document::from_markdown(&md);
         assert!(line_visual_count(&doc, 0, 18.0, 400.0) > 1);
         assert_eq!(line_visual_count(&doc, 3, 18.0, 400.0), 1);
+    }
+
+    #[test]
+    fn test_inline_math_spans_and_block_line_extraction() {
+        let (_, rendered) = parse_inline("第一行 $a^2$\n第二行 $b^2 + c^2$");
+        let rb = build_rendered_block(0, &rendered.text, &rendered.spans, &rendered.inline_maths);
+        assert_eq!(rb.lines.len(), 2);
+        assert_eq!(rb.lines[0].3.len(), 1);
+        assert_eq!(rb.lines[0].3[0].1, "a^2");
+        assert_eq!(rb.lines[1].3.len(), 1);
+        assert_eq!(rb.lines[1].3[0].1, "b^2 + c^2");
+
+        let theme = crate::theme::theme_for_mode(
+            crate::theme::ThemeMode::Light,
+            gpui::WindowAppearance::Light,
+        );
+        let spans = vec![InlineSpan {
+            range: 0..3,
+            style: InlineStyle {
+                math: true,
+                ..Default::default()
+            },
+        }];
+        let runs = runs_from_spans(
+            &theme,
+            "a^2",
+            &spans,
+            gpui::font("sans"),
+            rgb(theme.fg).into(),
+            0,
+            "mono",
+        );
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].font.style, gpui::FontStyle::Italic);
+        assert_eq!(runs[0].color, rgb(theme.blue).into());
+        assert_eq!(runs[0].background_color, None);
+    }
+
+    #[test]
+    fn test_centered_band_aligns_with_row_center() {
+        let row_h = 16.0 * 1.45 + LINE_GAP;
+        let (y_off, band_h) = render_helpers::centered_band_for_glyphs(19.0, px(16.0), 1.45, row_h);
+        assert!((band_h - 21.0).abs() < 1e-4);
+        assert!(((y_off + band_h * 0.5) - row_h * 0.5).abs() < 1e-4);
+
+        // Fallback when glyph ascent+descent is zero (e.g. empty/unshaped metrics)
+        let (y_fb, h_fb) = render_helpers::centered_band_for_glyphs(0.0, px(16.0), 1.45, row_h);
+        assert!((h_fb - 16.0 * 1.45).abs() < 1e-4);
+        assert!((y_fb - LINE_GAP * 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_slash_and_palette_filtering() {
+        let math_items = filter_slash_items("math");
+        assert!(math_items.iter().any(|i| i.id == "math_block"));
+        let (snippet, cursor) = slash_snippet("math_block");
+        assert_eq!(snippet, "$$\n\n$$");
+        assert_eq!(cursor, 3);
+
+        let pdf_cmds = filter_palette_commands("pdf");
+        assert!(pdf_cmds.iter().any(|c| c.id == "export_pdf"));
+    }
+
+    #[test]
+    fn test_workspace_search_and_backlinks() {
+        let mut hits = Vec::new();
+        search_text_lines_into(
+            Path::new("notes/a.md"),
+            "# 标题\n这是 NextMD 笔记\n另一行 nextmd 测试",
+            "NextMD",
+            false,
+            10,
+            &mut hits,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].line, 1);
+        assert_eq!(hits[1].line, 2);
+
+        let mut bls = Vec::new();
+        collect_backlinks_in_text(
+            Path::new("notes/b.md"),
+            "参考 [[项目计划]] 的详细说明",
+            "项目计划",
+            &mut bls,
+        );
+        assert_eq!(bls.len(), 1);
+        assert!(bls[0].snippet.contains("[[项目计划]]"));
+    }
+
+    #[test]
+    fn test_italic_fallback_resolution_for_cjk_and_serif_fonts() {
+        let fb = render_helpers::pick_italic_fallback_with_probe(
+            "Noto Sans CJK SC",
+            "Maple Mono NF CN",
+            |family, require_cjk| {
+                matches!(
+                    (family, require_cjk),
+                    ("Noto Sans", false) | ("Maple Mono NF CN", _)
+                )
+            },
+        );
+        assert_eq!(fb.latin_family, "Noto Sans");
+        assert_eq!(fb.cjk_family, "Maple Mono NF CN");
+        assert_eq!(fb.mono_family, "Maple Mono NF CN");
+
+        let serif_fb = render_helpers::pick_italic_fallback_with_probe(
+            "Noto Serif CJK SC",
+            "Maple Mono NF CN",
+            |family, require_cjk| {
+                matches!(
+                    (family, require_cjk),
+                    ("Noto Serif", false) | ("Noto Sans", false) | ("Maple Mono NF CN", _)
+                )
+            },
+        );
+        assert_eq!(serif_fb.latin_family, "Noto Serif");
+        assert_eq!(serif_fb.cjk_family, "Maple Mono NF CN");
+
+        let native_fb = render_helpers::pick_italic_fallback_with_probe(
+            "Maple Mono NF CN",
+            "Maple Mono NF CN",
+            |family, _| family == "Maple Mono NF CN",
+        );
+        assert_eq!(native_fb.latin_family, "Maple Mono NF CN");
+        assert_eq!(native_fb.cjk_family, "Maple Mono NF CN");
+    }
+
+    #[test]
+    fn test_push_runs_with_italic_fallback_splits_latin_and_cjk_cleanly() {
+        let theme = crate::theme::theme_for_mode(
+            crate::theme::ThemeMode::Light,
+            gpui::WindowAppearance::Light,
+        );
+        let fb = render_helpers::ItalicFontFallback {
+            latin_family: "Noto Sans".into(),
+            cjk_family: "Maple Mono NF CN".into(),
+            mono_family: "Maple Mono NF CN".into(),
+        };
+        let mut font = gpui::font("Noto Sans CJK SC");
+        font.weight = gpui::FontWeight(700.);
+        font.style = gpui::FontStyle::Italic;
+
+        let text = "Hello 世界!";
+        let mut runs = Vec::new();
+        render_helpers::push_runs_with_italic_fallback(
+            &mut runs,
+            text,
+            font,
+            rgb(theme.fg).into(),
+            None,
+            None,
+            None,
+            false,
+            Some(&fb),
+        );
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].len, "Hello ".len());
+        assert_eq!(runs[0].font.family.as_ref(), "Noto Sans");
+        assert_eq!(runs[0].font.style, gpui::FontStyle::Italic);
+        assert_eq!(runs[0].font.weight, gpui::FontWeight(700.));
+
+        assert_eq!(runs[1].len, "世界".len());
+        assert_eq!(runs[1].font.family.as_ref(), "Maple Mono NF CN");
+        assert_eq!(runs[1].font.style, gpui::FontStyle::Italic);
+        assert_eq!(runs[1].font.weight, gpui::FontWeight(700.));
+
+        assert_eq!(runs[2].len, 1);
+        assert_eq!(runs[2].font.family.as_ref(), "Noto Sans");
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
     }
 }

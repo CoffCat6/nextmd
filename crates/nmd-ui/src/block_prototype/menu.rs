@@ -251,6 +251,17 @@ pub(super) fn render_export_submenu(
             |_, _, cx| cx.emit(EditorEvent::ExportDocx),
             cx,
         ),
+        render_menu_separator(theme),
+        render_menu_item(
+            "导出设置与定制…",
+            None,
+            theme,
+            |this, _, cx| {
+                this.export_dialog_open = true;
+                cx.notify();
+            },
+            cx,
+        ),
     ];
 
     div()
@@ -274,6 +285,7 @@ pub(super) fn render_menu_dropdown(
     category: MenuCategory,
     active_submenu: Option<SubMenuCategory>,
     recents: &[std::path::PathBuf],
+    table_grid_hover: Option<(usize, usize)>,
     theme: &Theme,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
@@ -402,63 +414,21 @@ pub(super) fn render_menu_dropdown(
                 "剪切",
                 Some("Ctrl+X"),
                 theme,
-                |this, _, cx| {
-                    let text = commands::selection_text(&this.doc, &this.sel);
-                    if !text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        this.commit_mark();
-                        let range = this.sel.range();
-                        let now = this.now();
-                        commands::delete_range(
-                            &mut this.doc,
-                            &mut this.sel,
-                            &mut this.history,
-                            range,
-                            now,
-                        );
-                        this.mark_dirty(cx);
-                        this.schedule_autosave(cx);
-                        this.sync_col();
-                        cx.notify();
-                    }
-                },
+                |this, window, cx| this.cut(&Cut, window, cx),
                 cx,
             ),
             render_menu_item(
                 "复制",
                 Some("Ctrl+C"),
                 theme,
-                |this, _, cx| {
-                    let text = commands::selection_text(&this.doc, &this.sel);
-                    if !text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    }
-                },
+                |this, window, cx| this.copy(&Copy, window, cx),
                 cx,
             ),
             render_menu_item(
                 "粘贴",
                 Some("Ctrl+V"),
                 theme,
-                |this, window, cx| {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        this.commit_mark();
-                        let now = this.now();
-                        commands::paste(
-                            &mut this.doc,
-                            &mut this.sel,
-                            &mut this.history,
-                            &text,
-                            now,
-                        );
-                        this.mark_dirty(cx);
-                        this.schedule_autosave(cx);
-                        this.clamp_sel();
-                        this.sync_col();
-                        window.invalidate_character_coordinates();
-                        cx.notify();
-                    }
-                },
+                |this, window, cx| this.paste(&Paste, window, cx),
                 cx,
             ),
             render_menu_item(
@@ -519,6 +489,15 @@ pub(super) fn render_menu_dropdown(
                 },
                 cx,
             ),
+            render_menu_item(
+                "AI 自定义指令…",
+                Some("Ctrl+Shift+I"),
+                theme,
+                |this, window, cx| {
+                    this.ai_custom_open_action(&AiCustomOpen, window, cx);
+                },
+                cx,
+            ),
         ],
         MenuCategory::Format => vec![
             render_menu_item(
@@ -561,44 +540,78 @@ pub(super) fn render_menu_dropdown(
                 "加粗",
                 Some("Ctrl+B"),
                 theme,
-                |this, _, cx| {
-                    this.commit_mark();
-                    let now = this.now();
-                    commands::wrap_selection(
-                        &mut this.doc,
-                        &mut this.sel,
-                        &mut this.history,
-                        "**",
-                        "**",
-                        now,
-                    );
-                    this.mark_dirty(cx);
-                    this.schedule_autosave(cx);
-                    this.sync_col();
-                    cx.notify();
-                },
+                |this, window, cx| this.toggle_bold(&ToggleBold, window, cx),
                 cx,
             ),
             render_menu_item(
                 "斜体",
                 Some("Ctrl+I"),
                 theme,
-                |this, _, cx| {
-                    this.commit_mark();
-                    let now = this.now();
-                    commands::wrap_selection(
-                        &mut this.doc,
-                        &mut this.sel,
-                        &mut this.history,
-                        "*",
-                        "*",
-                        now,
-                    );
-                    this.mark_dirty(cx);
-                    this.schedule_autosave(cx);
-                    this.sync_col();
-                    cx.notify();
-                },
+                |this, window, cx| this.toggle_italic(&ToggleItalic, window, cx),
+                cx,
+            ),
+            render_menu_item(
+                "行内代码",
+                Some("Ctrl+`"),
+                theme,
+                |this, window, cx| this.toggle_inline_code(&ToggleInlineCode, window, cx),
+                cx,
+            ),
+            render_menu_item(
+                "删除线",
+                Some("Ctrl+Shift+X"),
+                theme,
+                |this, window, cx| this.toggle_strikethrough(&ToggleStrikethrough, window, cx),
+                cx,
+            ),
+            render_menu_item(
+                "高亮文本",
+                Some("Ctrl+Shift+H"),
+                theme,
+                |this, window, cx| this.toggle_highlight(&ToggleHighlight, window, cx),
+                cx,
+            ),
+            render_menu_item(
+                "插入链接",
+                Some("Ctrl+L"),
+                theme,
+                |this, window, cx| this.insert_link_action(&InsertLink, window, cx),
+                cx,
+            ),
+            render_menu_separator(theme),
+            render_menu_item(
+                "无序列表",
+                Some("Ctrl+Shift+8"),
+                theme,
+                |this, window, cx| this.toggle_bullet_list(&ToggleBulletList, window, cx),
+                cx,
+            ),
+            render_menu_item(
+                "有序列表",
+                Some("Ctrl+Shift+7"),
+                theme,
+                |this, window, cx| this.toggle_ordered_list(&ToggleOrderedList, window, cx),
+                cx,
+            ),
+            render_menu_item(
+                "任务列表",
+                Some("Ctrl+Shift+9"),
+                theme,
+                |this, window, cx| this.toggle_task_list(&ToggleTaskList, window, cx),
+                cx,
+            ),
+            render_menu_item(
+                "引用块",
+                Some("Ctrl+Shift+Q"),
+                theme,
+                |this, window, cx| this.toggle_quote(&ToggleQuote, window, cx),
+                cx,
+            ),
+            render_menu_item(
+                "代码块",
+                Some("Ctrl+Shift+C"),
+                theme,
+                |this, window, cx| this.insert_code_block_action(&InsertCodeBlock, window, cx),
                 cx,
             ),
             render_menu_separator(theme),
@@ -633,25 +646,132 @@ pub(super) fn render_menu_dropdown(
                 cx,
             ),
             render_menu_separator(theme),
+            {
+                let (hover_r, hover_c) = table_grid_hover.unwrap_or((1, 2));
+                let title = format!("插入 {}×{} 表格", hover_r + 1, hover_c + 1);
+                let mut rows_el = Vec::with_capacity(4);
+                for r in 0..4usize {
+                    let mut cells_el = Vec::with_capacity(5);
+                    for c in 0..5usize {
+                        let lit = r <= hover_r && c <= hover_c;
+                        cells_el.push(
+                            div()
+                                .w(px(18.))
+                                .h(px(14.))
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(if lit {
+                                    rgb(theme.blue)
+                                } else {
+                                    rgb(theme.overlay)
+                                })
+                                .bg(if lit {
+                                    rgba(theme.selection)
+                                } else {
+                                    rgb(theme.body_bg)
+                                })
+                                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                    if this.table_grid_hover != Some((r, c)) {
+                                        this.table_grid_hover = Some((r, c));
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.dismiss_overlays();
+                                        this.commit_mark();
+                                        let now = this.now();
+                                        commands::table_insert_grid(
+                                            &mut this.doc,
+                                            &mut this.sel,
+                                            &mut this.history,
+                                            r + 1,
+                                            c + 1,
+                                            now,
+                                        );
+                                        this.mark_dirty(cx);
+                                        this.schedule_autosave(cx);
+                                        this.sync_col();
+                                        window.invalidate_character_coordinates();
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    rows_el.push(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .children(cells_el)
+                            .into_any_element(),
+                    );
+                }
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().text_color(rgb(theme.fg)).child(title))
+                    .child(div().flex().flex_col().gap_1().children(rows_el))
+                    .into_any_element()
+            },
+            render_menu_separator(theme),
             render_menu_item(
-                "插入表格",
+                "表格：上方插入行",
                 None,
                 theme,
                 |this, window, cx| {
-                    this.commit_mark();
-                    let now = this.now();
-                    commands::insert_text(
-                        &mut this.doc,
-                        &mut this.sel,
-                        &mut this.history,
-                        "| 标题 1 | 标题 2 | 标题 3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n",
-                        now,
-                    );
-                    this.mark_dirty(cx);
-                    this.schedule_autosave(cx);
-                    this.sync_col();
-                    window.invalidate_character_coordinates();
-                    cx.notify();
+                    this.apply_table_command(commands::table_insert_row_above, window, cx);
+                },
+                cx,
+            ),
+            render_menu_item(
+                "表格：下方插入行",
+                Some("Enter"),
+                theme,
+                |this, window, cx| {
+                    this.apply_table_command(commands::table_insert_row_below, window, cx);
+                },
+                cx,
+            ),
+            render_menu_item(
+                "表格：左侧插入列",
+                None,
+                theme,
+                |this, window, cx| {
+                    this.apply_table_command(commands::table_insert_col_left, window, cx);
+                },
+                cx,
+            ),
+            render_menu_item(
+                "表格：右侧插入列",
+                None,
+                theme,
+                |this, window, cx| {
+                    this.apply_table_command(commands::table_insert_col_right, window, cx);
+                },
+                cx,
+            ),
+            render_menu_item(
+                "表格：对齐整理表格",
+                None,
+                theme,
+                |this, window, cx| {
+                    this.apply_table_command(commands::table_format, window, cx);
+                },
+                cx,
+            ),
+            render_menu_item(
+                "表格：删除整张表格",
+                None,
+                theme,
+                |this, window, cx| {
+                    this.apply_table_command(commands::table_delete_table, window, cx);
                 },
                 cx,
             ),
@@ -716,6 +836,15 @@ pub(super) fn render_menu_dropdown(
                 cx,
             ),
             render_menu_item(
+                "开关代码块自动换行",
+                None,
+                theme,
+                |this, _, cx| {
+                    this.toggle_code_wrap(cx);
+                },
+                cx,
+            ),
+            render_menu_item(
                 "切换外观主题（系统/亮/暗）",
                 None,
                 theme,
@@ -772,6 +901,9 @@ pub(super) fn render_context_menu(
         ContextMenuKind::Editor {
             in_table,
             has_selection,
+            math_latex,
+            in_code_block,
+            image_block,
         } => {
             let mut v = vec![
                 render_menu_item(
@@ -821,25 +953,24 @@ pub(super) fn render_context_menu(
                     cx,
                 ),
                 render_menu_item(
-                    "插入代码块",
-                    None,
+                    "行内代码",
+                    Some("Ctrl+`"),
                     theme,
-                    |this, window, cx| {
-                        this.commit_mark();
-                        let now = this.now();
-                        commands::insert_text(
-                            &mut this.doc,
-                            &mut this.sel,
-                            &mut this.history,
-                            "```rust\n\n```\n",
-                            now,
-                        );
-                        this.mark_dirty(cx);
-                        this.schedule_autosave(cx);
-                        this.sync_col();
-                        window.invalidate_character_coordinates();
-                        cx.notify();
-                    },
+                    |this, window, cx| this.toggle_inline_code(&ToggleInlineCode, window, cx),
+                    cx,
+                ),
+                render_menu_item(
+                    "插入链接",
+                    Some("Ctrl+L"),
+                    theme,
+                    |this, window, cx| this.insert_link_action(&InsertLink, window, cx),
+                    cx,
+                ),
+                render_menu_item(
+                    "插入代码块",
+                    Some("Ctrl+Shift+C"),
+                    theme,
+                    |this, window, cx| this.insert_code_block_action(&InsertCodeBlock, window, cx),
                     cx,
                 ),
                 render_menu_item(
@@ -865,26 +996,91 @@ pub(super) fn render_context_menu(
                     cx,
                 ),
             ];
+            if let Some(latex) = math_latex {
+                let latex = latex.clone();
+                v.push(render_menu_item(
+                    "复制 LaTeX 源码",
+                    None,
+                    theme,
+                    move |this, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(latex.clone()));
+                        this.set_note(Some("已复制 LaTeX 公式源码".into()), cx);
+                    },
+                    cx,
+                ));
+            }
+            if let Some(code_idx) = *in_code_block {
+                v.push(render_menu_separator(theme));
+                v.push(render_menu_item(
+                    "切换代码块语言…",
+                    None,
+                    theme,
+                    move |this, _, cx| {
+                        this.code_lang_picker = Some((code_idx, point(px(160.), px(140.))));
+                        cx.notify();
+                    },
+                    cx,
+                ));
+                v.push(render_menu_item(
+                    "开关代码块自动换行",
+                    None,
+                    theme,
+                    |this, _, cx| {
+                        this.toggle_code_wrap(cx);
+                    },
+                    cx,
+                ));
+            }
+            if let Some((img_key, alt, url)) = image_block {
+                let key = img_key.clone();
+                let alt = alt.clone();
+                let url = url.clone();
+                v.push(render_menu_separator(theme));
+                v.push(render_menu_item(
+                    "放大预览图片",
+                    None,
+                    theme,
+                    move |this, _, cx| {
+                        this.open_image_lightbox_by_key(&key, &alt, &url, cx);
+                    },
+                    cx,
+                ));
+            }
             if *in_table {
                 v.push(render_menu_separator(theme));
+                v.push(render_menu_item(
+                    "对齐整理表格",
+                    None,
+                    theme,
+                    |this, window, cx| {
+                        this.apply_table_command(commands::table_format, window, cx);
+                    },
+                    cx,
+                ));
+                v.push(render_menu_item(
+                    "表格：上方插入行",
+                    None,
+                    theme,
+                    |this, window, cx| {
+                        this.apply_table_command(commands::table_insert_row_above, window, cx);
+                    },
+                    cx,
+                ));
                 v.push(render_menu_item(
                     "表格：下方插入行",
                     Some("Enter"),
                     theme,
                     |this, window, cx| {
-                        let now = this.now();
-                        if commands::table_insert_row_below(
-                            &mut this.doc,
-                            &mut this.sel,
-                            &mut this.history,
-                            now,
-                        ) {
-                            this.mark_dirty(cx);
-                            this.schedule_autosave(cx);
-                            this.sync_col();
-                            window.invalidate_character_coordinates();
-                            cx.notify();
-                        }
+                        this.apply_table_command(commands::table_insert_row_below, window, cx);
+                    },
+                    cx,
+                ));
+                v.push(render_menu_item(
+                    "表格：左侧插入列",
+                    None,
+                    theme,
+                    |this, window, cx| {
+                        this.apply_table_command(commands::table_insert_col_left, window, cx);
                     },
                     cx,
                 ));
@@ -893,19 +1089,61 @@ pub(super) fn render_context_menu(
                     None,
                     theme,
                     |this, window, cx| {
-                        let now = this.now();
-                        if commands::table_insert_col_right(
-                            &mut this.doc,
-                            &mut this.sel,
-                            &mut this.history,
-                            now,
-                        ) {
-                            this.mark_dirty(cx);
-                            this.schedule_autosave(cx);
-                            this.sync_col();
-                            window.invalidate_character_coordinates();
-                            cx.notify();
-                        }
+                        this.apply_table_command(commands::table_insert_col_right, window, cx);
+                    },
+                    cx,
+                ));
+                v.push(render_menu_item(
+                    "表格：上移当前行",
+                    Some("Alt+↑"),
+                    theme,
+                    |this, window, cx| {
+                        this.apply_table_command(commands::table_move_row_up, window, cx);
+                    },
+                    cx,
+                ));
+                v.push(render_menu_item(
+                    "表格：下移当前行",
+                    Some("Alt+↓"),
+                    theme,
+                    |this, window, cx| {
+                        this.apply_table_command(commands::table_move_row_down, window, cx);
+                    },
+                    cx,
+                ));
+                v.push(render_menu_item(
+                    "表格：左移当前列",
+                    None,
+                    theme,
+                    |this, window, cx| {
+                        this.apply_table_command(commands::table_move_col_left, window, cx);
+                    },
+                    cx,
+                ));
+                v.push(render_menu_item(
+                    "表格：右移当前列",
+                    None,
+                    theme,
+                    |this, window, cx| {
+                        this.apply_table_command(commands::table_move_col_right, window, cx);
+                    },
+                    cx,
+                ));
+                v.push(render_menu_item(
+                    "表格：复制当前行",
+                    None,
+                    theme,
+                    |this, window, cx| {
+                        this.apply_table_command(commands::table_duplicate_row, window, cx);
+                    },
+                    cx,
+                ));
+                v.push(render_menu_item(
+                    "表格：清空当前单元格",
+                    None,
+                    theme,
+                    |this, window, cx| {
+                        this.apply_table_command(commands::table_clear_cell, window, cx);
                     },
                     cx,
                 ));
@@ -914,19 +1152,7 @@ pub(super) fn render_context_menu(
                     None,
                     theme,
                     |this, window, cx| {
-                        let now = this.now();
-                        if commands::table_delete_current_row(
-                            &mut this.doc,
-                            &mut this.sel,
-                            &mut this.history,
-                            now,
-                        ) {
-                            this.mark_dirty(cx);
-                            this.schedule_autosave(cx);
-                            this.sync_col();
-                            window.invalidate_character_coordinates();
-                            cx.notify();
-                        }
+                        this.apply_table_command(commands::table_delete_current_row, window, cx);
                     },
                     cx,
                 ));
@@ -935,19 +1161,7 @@ pub(super) fn render_context_menu(
                     None,
                     theme,
                     |this, window, cx| {
-                        let now = this.now();
-                        if commands::table_delete_current_col(
-                            &mut this.doc,
-                            &mut this.sel,
-                            &mut this.history,
-                            now,
-                        ) {
-                            this.mark_dirty(cx);
-                            this.schedule_autosave(cx);
-                            this.sync_col();
-                            window.invalidate_character_coordinates();
-                            cx.notify();
-                        }
+                        this.apply_table_command(commands::table_delete_current_col, window, cx);
                     },
                     cx,
                 ));
@@ -956,6 +1170,7 @@ pub(super) fn render_context_menu(
                     ("表格：列左对齐", commands::TableAlignment::Left),
                     ("表格：列居中对齐", commands::TableAlignment::Center),
                     ("表格：列右对齐", commands::TableAlignment::Right),
+                    ("表格：列默认对齐", commands::TableAlignment::None),
                 ] {
                     v.push(render_menu_item(
                         label,
@@ -967,6 +1182,25 @@ pub(super) fn render_context_menu(
                         cx,
                     ));
                 }
+                v.push(render_menu_separator(theme));
+                v.push(render_menu_item(
+                    "表格：复制整张表格",
+                    None,
+                    theme,
+                    |this, window, cx| {
+                        this.copy_current_table(window, cx);
+                    },
+                    cx,
+                ));
+                v.push(render_menu_item(
+                    "表格：删除整张表格",
+                    None,
+                    theme,
+                    |this, window, cx| {
+                        this.apply_table_command(commands::table_delete_table, window, cx);
+                    },
+                    cx,
+                ));
             }
             v.push(render_menu_separator(theme));
             v.push(render_menu_item(
@@ -976,12 +1210,45 @@ pub(super) fn render_context_menu(
                 |this, window, cx| this.ai_continue_action(&AiContinue, window, cx),
                 cx,
             ));
+            v.push(render_menu_item(
+                "AI 自定义指令…",
+                Some("Ctrl+Shift+I"),
+                theme,
+                |this, window, cx| this.ai_custom_open_action(&AiCustomOpen, window, cx),
+                cx,
+            ));
             if *has_selection {
                 v.push(render_menu_item(
                     "AI 润色",
                     Some("Ctrl+Shift+J"),
                     theme,
                     |this, window, cx| this.ai_polish_action(&AiPolish, window, cx),
+                    cx,
+                ));
+                v.push(render_menu_item(
+                    "AI 转为 LaTeX 公式",
+                    None,
+                    theme,
+                    |this, _, cx| {
+                        this.ai_custom_action(
+                            "将选中内容转换为规范的 Markdown LaTeX 公式（$...$ 或 $$...$$）。",
+                            true,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                v.push(render_menu_item(
+                    "AI 转为 Markdown 表格",
+                    None,
+                    theme,
+                    |this, _, cx| {
+                        this.ai_custom_action(
+                            "将选中内容整理成结构清晰的 GFM Markdown 表格。",
+                            true,
+                            cx,
+                        );
+                    },
                     cx,
                 ));
                 v.push(render_menu_item(
@@ -1137,6 +1404,7 @@ pub(super) fn render_menu_button(
     active_menu: Option<MenuCategory>,
     active_submenu: Option<SubMenuCategory>,
     recents: &[std::path::PathBuf],
+    table_grid_hover: Option<(usize, usize)>,
     theme: &Theme,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
@@ -1196,6 +1464,7 @@ pub(super) fn render_menu_button(
                         category,
                         active_submenu,
                         &recents_clone,
+                        table_grid_hover,
                         &theme_clone,
                         cx,
                     )),

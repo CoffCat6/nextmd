@@ -9,5 +9,8 @@ pub mod export;
 pub mod pdf;
 
 pub use docx::markdown_to_docx_with_base;
-pub use export::markdown_to_html_with_base;
-pub use pdf::{latex_to_typst_math, markdown_to_pdf, render_math_block_bgra};
+pub use export::{HtmlExportOptions, markdown_to_html_with_base, markdown_to_html_with_options};
+pub use pdf::{
+    PdfExportOptions, latex_to_typst_math, markdown_to_pdf, markdown_to_pdf_with_options,
+    render_math_block_bgra,
+};

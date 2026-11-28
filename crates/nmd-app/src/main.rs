@@ -23,26 +23,35 @@ use nmd_ai::{
     ai_continue_cancellable_with, ai_custom_cancellable_with, ai_polish_cancellable_with,
 };
 use nmd_ui::block_prototype::{
-    AiContinue as BlockAiContinue, AiPolish as BlockAiPolish, Backspace as BlockBackspace,
-    BlockPrototype, BodyText as BlockBodyText, CloseTab as BlockCloseTab, Copy as BlockCopy,
-    Cut as BlockCut, DeleteForward as BlockDelete, Down as BlockDown, EditorEvent, End as BlockEnd,
-    Enter, ExportDocx as BlockExportDocx, ExportHtml as BlockExportHtml,
-    ExportPdf as BlockExportPdf, Heading1 as BlockHeading1, Heading2 as BlockHeading2,
-    Heading3 as BlockHeading3, Heading4 as BlockHeading4, Heading5 as BlockHeading5,
-    Heading6 as BlockHeading6, Home as BlockHome, Indent as BlockIndent, Left as BlockLeft,
-    New as BlockNew, NextTab as BlockNextTab, Open as BlockOpen, OpenFolder as BlockOpenFolder,
-    OpenSettings as BlockOpenSettings, Outdent as BlockOutdent, Paste as BlockPaste,
-    PrevTab as BlockPrevTab, QuickOpen as BlockQuickOpen, Redo as BlockRedo, Right as BlockRight,
-    Save as BlockSave, SaveAs as BlockSaveAs, SearchClose as BlockSearchClose,
-    SearchNext as BlockSearchNext, SearchOpen as BlockSearchOpen, SearchPrev as BlockSearchPrev,
-    SelectAll as BlockSelectAll, SelectDown as BlockSelectDown, SelectEnd as BlockSelectEnd,
-    SelectHome as BlockSelectHome, SelectLeft as BlockSelectLeft, SelectRight as BlockSelectRight,
-    SelectUp as BlockSelectUp, SelectWordLeft as BlockSelectWordLeft,
-    SelectWordRight as BlockSelectWordRight, SidebarTab, ToggleBold as BlockToggleBold,
-    ToggleItalic as BlockToggleItalic, TogglePerf as BlockTogglePerf,
-    TogglePreview as BlockTogglePreview, ToggleSidebar as BlockToggleSidebar,
-    ToggleSourceMode as BlockToggleSourceMode, UiSessionSnapshot, UiSessionTab, Undo as BlockUndo,
+    AiContinue as BlockAiContinue, AiCustomOpen as BlockAiCustomOpen, AiPolish as BlockAiPolish,
+    Backspace as BlockBackspace, BlockPrototype, BodyText as BlockBodyText,
+    CloseTab as BlockCloseTab, CommandPalette as BlockCommandPalette, Copy as BlockCopy,
+    Cut as BlockCut, DeleteForward as BlockDelete, Down as BlockDown,
+    DuplicateLine as BlockDuplicateLine, EditorEvent, End as BlockEnd, Enter,
+    ExportDocx as BlockExportDocx, ExportHtml as BlockExportHtml, ExportPdf as BlockExportPdf,
+    Heading1 as BlockHeading1, Heading2 as BlockHeading2, Heading3 as BlockHeading3,
+    Heading4 as BlockHeading4, Heading5 as BlockHeading5, Heading6 as BlockHeading6,
+    Home as BlockHome, Indent as BlockIndent, InsertCodeBlock as BlockInsertCodeBlock,
+    InsertLink as BlockInsertLink, Left as BlockLeft, MoveLineDown as BlockMoveLineDown,
+    MoveLineUp as BlockMoveLineUp, New as BlockNew, NextTab as BlockNextTab, Open as BlockOpen,
+    OpenFolder as BlockOpenFolder, OpenSettings as BlockOpenSettings, Outdent as BlockOutdent,
+    PageDown as BlockPageDown, PageUp as BlockPageUp, Paste as BlockPaste, PrevTab as BlockPrevTab,
+    QuickOpen as BlockQuickOpen, Redo as BlockRedo, Right as BlockRight, Save as BlockSave,
+    SaveAs as BlockSaveAs, SearchClose as BlockSearchClose, SearchNext as BlockSearchNext,
+    SearchOpen as BlockSearchOpen, SearchPrev as BlockSearchPrev, SelectAll as BlockSelectAll,
+    SelectDown as BlockSelectDown, SelectEnd as BlockSelectEnd, SelectHome as BlockSelectHome,
+    SelectLeft as BlockSelectLeft, SelectPageDown as BlockSelectPageDown,
+    SelectPageUp as BlockSelectPageUp, SelectRight as BlockSelectRight, SelectUp as BlockSelectUp,
+    SelectWordLeft as BlockSelectWordLeft, SelectWordRight as BlockSelectWordRight, SidebarTab,
+    ToggleBold as BlockToggleBold, ToggleBulletList as BlockToggleBulletList,
+    ToggleHighlight as BlockToggleHighlight, ToggleInlineCode as BlockToggleInlineCode,
+    ToggleItalic as BlockToggleItalic, ToggleOrderedList as BlockToggleOrderedList,
+    TogglePerf as BlockTogglePerf, TogglePreview as BlockTogglePreview,
+    ToggleQuote as BlockToggleQuote, ToggleSidebar as BlockToggleSidebar,
+    ToggleSourceMode as BlockToggleSourceMode, ToggleStrikethrough as BlockToggleStrikethrough,
+    ToggleTaskList as BlockToggleTaskList, UiSessionSnapshot, UiSessionTab, Undo as BlockUndo,
     Up as BlockUp, WordLeft as BlockWordLeft, WordRight as BlockWordRight,
+    WorkspaceSearchOpen as BlockWorkspaceSearchOpen,
 };
 use nmd_ui::settings_window;
 use std::path::{Path, PathBuf};
@@ -64,6 +73,10 @@ fn main() {
             KeyBinding::new("shift-down", BlockSelectDown, Some("BlockEditor")),
             KeyBinding::new("shift-home", BlockSelectHome, Some("BlockEditor")),
             KeyBinding::new("shift-end", BlockSelectEnd, Some("BlockEditor")),
+            KeyBinding::new("pageup", BlockPageUp, Some("BlockEditor")),
+            KeyBinding::new("pagedown", BlockPageDown, Some("BlockEditor")),
+            KeyBinding::new("shift-pageup", BlockSelectPageUp, Some("BlockEditor")),
+            KeyBinding::new("shift-pagedown", BlockSelectPageDown, Some("BlockEditor")),
             KeyBinding::new("ctrl-a", ime_sandbox::SelectAll, Some("TextInput")),
             KeyBinding::new("ctrl-v", ime_sandbox::Paste, Some("TextInput")),
             KeyBinding::new("ctrl-c", ime_sandbox::Copy, Some("TextInput")),
@@ -97,12 +110,30 @@ fn main() {
             KeyBinding::new("ctrl-v", BlockPaste, Some("BlockEditor")),
             KeyBinding::new("ctrl-b", BlockToggleBold, Some("BlockEditor")),
             KeyBinding::new("ctrl-i", BlockToggleItalic, Some("BlockEditor")),
+            KeyBinding::new("ctrl-`", BlockToggleInlineCode, Some("BlockEditor")),
+            KeyBinding::new(
+                "ctrl-shift-x",
+                BlockToggleStrikethrough,
+                Some("BlockEditor"),
+            ),
+            KeyBinding::new("ctrl-shift-h", BlockToggleHighlight, Some("BlockEditor")),
+            KeyBinding::new("ctrl-l", BlockInsertLink, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-c", BlockInsertCodeBlock, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-8", BlockToggleBulletList, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-7", BlockToggleOrderedList, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-9", BlockToggleTaskList, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-q", BlockToggleQuote, Some("BlockEditor")),
+            KeyBinding::new("alt-up", BlockMoveLineUp, Some("BlockEditor")),
+            KeyBinding::new("alt-down", BlockMoveLineDown, Some("BlockEditor")),
+            KeyBinding::new("ctrl-d", BlockDuplicateLine, Some("BlockEditor")),
             KeyBinding::new("ctrl-shift-e", BlockExportHtml, None),
             KeyBinding::new("ctrl-shift-o", BlockOpenFolder, None),
             KeyBinding::new("ctrl-w", BlockCloseTab, None),
             KeyBinding::new("ctrl-tab", BlockNextTab, None),
             KeyBinding::new("ctrl-shift-tab", BlockPrevTab, None),
             KeyBinding::new("ctrl-k", BlockQuickOpen, None),
+            KeyBinding::new("f1", BlockCommandPalette, None),
+            KeyBinding::new("ctrl-shift-space", BlockCommandPalette, None),
             KeyBinding::new("ctrl-shift-d", BlockExportDocx, None),
             KeyBinding::new("ctrl-shift-p", BlockExportPdf, None),
             KeyBinding::new("ctrl-p", BlockTogglePreview, None),
@@ -112,9 +143,11 @@ fn main() {
             KeyBinding::new("ctrl-,", BlockOpenSettings, None),
             KeyBinding::new("ctrl-j", BlockAiContinue, Some("BlockEditor")),
             KeyBinding::new("ctrl-shift-j", BlockAiPolish, Some("BlockEditor")),
+            KeyBinding::new("ctrl-shift-i", BlockAiCustomOpen, None),
             KeyBinding::new("ctrl-shift-a", BlockAiContinue, Some("BlockEditor")),
             KeyBinding::new("ctrl-shift-r", BlockAiPolish, Some("BlockEditor")),
             KeyBinding::new("ctrl-f", BlockSearchOpen, None),
+            KeyBinding::new("ctrl-shift-f", BlockWorkspaceSearchOpen, None),
             KeyBinding::new("escape", BlockSearchClose, Some("BlockEditor")),
             KeyBinding::new("escape", BlockSearchClose, Some("TextInput")),
             KeyBinding::new("enter", BlockSearchNext, Some("TextInput")),
@@ -371,8 +404,36 @@ fn main() {
                     refresh_recents(&root, cx);
                 }
                 EditorEvent::OpenFolder => open_folder(&root, cx),
-                EditorEvent::ExportHtml => export_html(&root, cx),
-                EditorEvent::ExportPdf => export_pdf(&root, cx),
+                EditorEvent::ExportHtml => {
+                    export_html(&root, cx, export::HtmlExportOptions::default())
+                }
+                EditorEvent::ExportHtmlCustom {
+                    include_toc,
+                    light_only,
+                } => export_html(
+                    &root,
+                    cx,
+                    export::HtmlExportOptions {
+                        include_toc: *include_toc,
+                        light_only: *light_only,
+                    },
+                ),
+                EditorEvent::ExportPdf => export_pdf(&root, cx, pdf::PdfExportOptions::default()),
+                EditorEvent::ExportPdfCustom {
+                    paper,
+                    margin_cm,
+                    font_pt,
+                    page_numbers,
+                } => export_pdf(
+                    &root,
+                    cx,
+                    pdf::PdfExportOptions {
+                        paper,
+                        margin_cm: *margin_cm,
+                        font_pt: *font_pt,
+                        page_numbers: *page_numbers,
+                    },
+                ),
                 EditorEvent::ExportDocx => export_docx(&root, cx),
                 EditorEvent::AiContinue(context) => ai_continue_handler(&root, cx, context.clone()),
                 EditorEvent::AiPolish(selected) => ai_polish_handler(&root, cx, selected.clone()),
@@ -399,8 +460,12 @@ fn main() {
             refresh_recents(&root, cx);
             root.update(cx, |view, cx| {
                 view.set_settings(startup_settings.to_ui(), cx);
-                view.set_math_renderer(std::sync::Arc::new(|latex, dark, size| {
-                    let (bgra, w, h) = pdf::render_math_block_bgra(latex, dark, size)?;
+                view.set_math_renderer(std::sync::Arc::new(|latex, dark, size, inline| {
+                    let (bgra, w, h) = if inline {
+                        pdf::render_inline_math_bgra(latex, dark, size)?
+                    } else {
+                        pdf::render_math_block_bgra(latex, dark, size)?
+                    };
                     let rgba = image::RgbaImage::from_raw(w, h, bgra)?;
                     let frame = image::Frame::new(rgba);
                     Some((
@@ -744,9 +809,45 @@ fn open_wiki_link(root: &Entity<BlockPrototype>, target: &str, cx: &mut App) {
 
     if let Some(path) = found {
         open_paths_async(root, vec![path], true, cx);
-    } else {
+    } else if !raw.contains("..") {
+        // 目标笔记不存在时，自动在当前文档目录或工作区根目录创建并打开
+        let base_dir = root.update(cx, |view, _| {
+            view.path()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .or_else(|| view.workspace_dir_path().map(Path::to_path_buf))
+        });
+        if let Some(dir) = base_dir {
+            let rel = normalized.trim_start_matches('/');
+            let new_path = dir.join(rel);
+            let title = Path::new(raw)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw.to_string());
+            let initial = format!("# {title}\n\n");
+            let write_ok = new_path
+                .parent()
+                .map(std::fs::create_dir_all)
+                .transpose()
+                .is_ok()
+                && storage::save_atomic(&new_path, &initial).is_ok();
+            if write_ok {
+                let _ = storage::push_recent(&new_path);
+                let recents = storage::load_recents();
+                let opened = new_path.clone();
+                root.update(cx, |view, cx| {
+                    view.new_tab_with(Some(&opened), &initial, cx);
+                    view.set_recents(recents, cx);
+                    view.set_note(Some(format!("已创建双链笔记：[[{raw}]]")), cx);
+                });
+                return;
+            }
+        }
         root.update(cx, |view, cx| {
             view.set_note(Some(format!("未找到双链笔记：[[{raw}]]")), cx);
+        });
+    } else {
+        root.update(cx, |view, cx| {
+            view.set_note(Some(format!("无效的双链路径：[[{raw}]]")), cx);
         });
     }
 }
@@ -892,7 +993,7 @@ fn default_export_dir() -> PathBuf {
 }
 
 /// 导出 HTML：与文档同目录同名 .html（未命名走另存为）。
-fn export_html(root: &Entity<BlockPrototype>, cx: &mut App) {
+fn export_html(root: &Entity<BlockPrototype>, cx: &mut App, opts: export::HtmlExportOptions) {
     let (title, markdown, doc_path) = root.update(cx, |view, _| {
         (
             view.path()
@@ -903,7 +1004,7 @@ fn export_html(root: &Entity<BlockPrototype>, cx: &mut App) {
         )
     });
     let image_base = doc_path.as_deref().and_then(|p| p.parent());
-    let html = export::markdown_to_html_with_base(&title, &markdown, image_base);
+    let html = export::markdown_to_html_with_options(&title, &markdown, image_base, opts);
 
     match doc_path {
         Some(doc) => {
@@ -962,7 +1063,7 @@ fn write_export(
 }
 
 /// 导出 PDF：typst 编译（含字体收集，后台线程执行；未命名弹保存框，完成回主线程提示）。
-fn export_pdf(root: &Entity<BlockPrototype>, cx: &mut App) {
+fn export_pdf(root: &Entity<BlockPrototype>, cx: &mut App, opts: pdf::PdfExportOptions) {
     let (markdown, doc_path) = root.update(cx, |view, _| {
         (view.content(), view.path().map(|p| p.to_path_buf()))
     });
@@ -978,7 +1079,7 @@ fn export_pdf(root: &Entity<BlockPrototype>, cx: &mut App) {
         });
         let root_clone = root.clone();
         cx.spawn(async move |cx| {
-            run_pdf_compile_and_notify(root_clone, markdown, doc_dir, target, cx).await;
+            run_pdf_compile_and_notify(root_clone, markdown, doc_dir, target, opts, cx).await;
         })
         .detach();
     } else {
@@ -990,7 +1091,7 @@ fn export_pdf(root: &Entity<BlockPrototype>, cx: &mut App) {
                 let _ = root_clone.update(cx, |view, cx| {
                     view.set_note(Some("正在导出 PDF…".into()), cx);
                 });
-                run_pdf_compile_and_notify(root_clone, markdown, doc_dir, target, cx).await;
+                run_pdf_compile_and_notify(root_clone, markdown, doc_dir, target, opts, cx).await;
             }
         })
         .detach();
@@ -1002,13 +1103,14 @@ async fn run_pdf_compile_and_notify(
     markdown: String,
     doc_dir: Option<PathBuf>,
     target: PathBuf,
+    opts: pdf::PdfExportOptions,
     cx: &mut gpui::AsyncApp,
 ) {
     let target_bg = target.clone();
     let result = cx
         .background_executor()
         .spawn(async move {
-            let bytes = pdf::markdown_to_pdf(&markdown, doc_dir.as_deref())?;
+            let bytes = pdf::markdown_to_pdf_with_options(&markdown, doc_dir.as_deref(), opts)?;
             std::fs::write(&target_bg, &bytes).map_err(|e| e.to_string())
         })
         .await;
@@ -1230,6 +1332,7 @@ fn build_session_state(
         sidebar_open: snap.sidebar_open,
         sidebar_tab: match snap.sidebar_tab {
             SidebarTab::Files => "files".to_string(),
+            SidebarTab::Search => "search".to_string(),
             SidebarTab::Outline => "outline".to_string(),
         },
         preview_mode: snap.preview_mode,
@@ -1301,10 +1404,10 @@ fn restore_session_async(
                     active_tab,
                     workspace_dir: session.workspace_dir,
                     sidebar_open: session.sidebar_open,
-                    sidebar_tab: if session.sidebar_tab == "outline" {
-                        SidebarTab::Outline
-                    } else {
-                        SidebarTab::Files
+                    sidebar_tab: match session.sidebar_tab.as_str() {
+                        "outline" => SidebarTab::Outline,
+                        "search" => SidebarTab::Search,
+                        _ => SidebarTab::Files,
                     },
                     preview_mode: session.preview_mode,
                     expanded_folders: session.expanded_folders,

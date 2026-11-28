@@ -194,11 +194,8 @@ fn is_table_delimiter(trimmed: &str) -> bool {
         .collect();
     !segments.is_empty()
         && segments.iter().all(|seg| {
-            let body = seg
-                .strip_prefix(':')
-                .unwrap_or(seg)
-                .strip_suffix(':')
-                .unwrap_or(seg);
+            let after_prefix = seg.strip_prefix(':').unwrap_or(seg);
+            let body = after_prefix.strip_suffix(':').unwrap_or(after_prefix);
             !body.is_empty() && body.bytes().all(|b| b == b'-')
         })
 }
