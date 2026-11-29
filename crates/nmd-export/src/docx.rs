@@ -12,8 +12,8 @@ use std::io::Cursor;
 use std::path::Path;
 
 use docx_rs::{
-    BreakType, Docx, Hyperlink, HyperlinkType, Paragraph, Pic, Run, RunFonts, Shading, Table,
-    TableCell, TableRow,
+    BreakType, Docx, Footnote, Hyperlink, HyperlinkType, Paragraph, Pic, Run, RunFonts, Shading,
+    Table, TableCell, TableRow,
 };
 use image::{GenericImageView, ImageFormat};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -51,6 +51,8 @@ struct ParaBuilder {
     indent_twips: i32,
     default_style: InlineStyle,
     items: Vec<ParaItem>,
+    /// Word 内置段落样式 id（如 "Heading1"）：导航窗格/自动目录/交叉引用依赖它。
+    style_id: Option<&'static str>,
 }
 
 impl ParaBuilder {
@@ -59,6 +61,7 @@ impl ParaBuilder {
             indent_twips,
             default_style,
             items: Vec::new(),
+            style_id: None,
         }
     }
 
@@ -68,6 +71,9 @@ impl ParaBuilder {
 
     fn build(self) -> Paragraph {
         let mut p = Paragraph::new();
+        if let Some(style_id) = self.style_id {
+            p = p.style(style_id);
+        }
         if self.indent_twips > 0 {
             p = p.indent(Some(self.indent_twips), None, None, None);
         }
@@ -149,6 +155,10 @@ struct DocxExportState<'a> {
     in_code_block: bool,
     code_buf: String,
     table: Option<TableBuilder>,
+    /// 脚注定义（预扫收集）：引用处据此构造 Word 脚注。
+    footnote_defs: Vec<(String, String)>,
+    /// 当前事件是否在脚注定义块内（正文不再重复渲染定义）。
+    footnote_def_depth: usize,
 }
 
 impl<'a> DocxExportState<'a> {
@@ -169,6 +179,8 @@ impl<'a> DocxExportState<'a> {
             in_code_block: false,
             code_buf: String::new(),
             table: None,
+            footnote_defs: Vec::new(),
+            footnote_def_depth: 0,
         }
     }
 
@@ -379,6 +391,43 @@ pub fn markdown_to_docx(markdown: &str) -> Result<Vec<u8>, String> {
     markdown_to_docx_with_base(markdown, None)
 }
 
+/// 预扫脚注定义：`(标签, 纯文本内容)`——脚注引用在正文先于定义出现，
+/// 两遍处理以便引用处直接构造完整的 Word 脚注对象。
+fn collect_footnote_defs(markdown: &str) -> Vec<(String, String)> {
+    let mut opts = Options::empty();
+    opts.insert(
+        Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_MATH
+            | Options::ENABLE_FOOTNOTES,
+    );
+    let mut out = Vec::new();
+    let mut in_def: Option<String> = None;
+    let mut buf = String::new();
+    for event in Parser::new_ext(markdown, opts) {
+        match event {
+            Event::Start(Tag::FootnoteDefinition(name)) => {
+                in_def = Some(name.to_string());
+                buf.clear();
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                if let Some(label) = in_def.take() {
+                    out.push((label, buf.trim().to_string()));
+                }
+            }
+            Event::Text(t) | Event::Code(t) => {
+                if in_def.is_some() {
+                    buf.push_str(&t);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak if in_def.is_some() => buf.push(' '),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// 将 Markdown 文本转换为 OOXML `.docx` 字节流，支持按 `image_base` 解析相对路径本地图片。
 pub fn markdown_to_docx_with_base(
     markdown: &str,
@@ -389,13 +438,44 @@ pub fn markdown_to_docx_with_base(
         Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_TABLES
             | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_MATH,
+            | Options::ENABLE_MATH
+            | Options::ENABLE_FOOTNOTES,
     );
 
     let parser = Parser::new_ext(markdown, opts);
     let mut state = DocxExportState::new(image_base);
+    state.footnote_defs = collect_footnote_defs(markdown);
 
     for event in parser {
+        // 脚注定义块整体跳过：内容由引用处的 Word 原生脚注承载，正文不重复渲染
+        match event {
+            Event::Start(Tag::FootnoteDefinition(_)) => {
+                state.footnote_def_depth += 1;
+                continue;
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                state.footnote_def_depth = state.footnote_def_depth.saturating_sub(1);
+                continue;
+            }
+            _ if state.footnote_def_depth > 0 => continue,
+            Event::FootnoteReference(label) => {
+                let content = state
+                    .footnote_defs
+                    .iter()
+                    .find(|(l, _)| l == label.as_ref())
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_default();
+                let mut footnote = Footnote::new();
+                if !content.is_empty() {
+                    footnote.add_content(
+                        Paragraph::new().add_run(Run::new().add_text(content).size(18)),
+                    );
+                }
+                state.push_run(Run::new().add_footnote_reference(footnote));
+                continue;
+            }
+            _ => {}
+        }
         match event {
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => {
@@ -405,7 +485,17 @@ pub fn markdown_to_docx_with_base(
                         size_half_pt: heading_half_pt(level),
                         ..InlineStyle::default()
                     };
-                    state.current_para = Some(ParaBuilder::new(state.effective_indent(), style));
+                    let mut pb = ParaBuilder::new(state.effective_indent(), style);
+                    // Word 内置标题样式：导航窗格 / 自动目录 / 交叉引用可识别
+                    pb.style_id = Some(match level {
+                        HeadingLevel::H1 => "Heading1",
+                        HeadingLevel::H2 => "Heading2",
+                        HeadingLevel::H3 => "Heading3",
+                        HeadingLevel::H4 => "Heading4",
+                        HeadingLevel::H5 => "Heading5",
+                        HeadingLevel::H6 => "Heading6",
+                    });
+                    state.current_para = Some(pb);
                 }
                 Tag::Paragraph => {
                     state.flush_para(false);
@@ -646,6 +736,38 @@ mod tests {
         assert!(doc_xml.contains("行内代码"));
         assert!(doc_xml.contains("<w:b"));
         assert!(doc_xml.contains("<w:i"));
+        // Word 内置 Heading 样式：导航窗格 / 自动目录可识别
+        assert!(
+            doc_xml.contains("w:val=\"Heading1\""),
+            "标题应带 Heading1 样式"
+        );
+    }
+
+    #[test]
+    fn docx_exports_footnotes() {
+        let md = "正文有脚注[^1]。\n\n[^1]: 这是脚注的内容。\n";
+        let bytes = markdown_to_docx(md).expect("docx bytes");
+        let doc_xml = read_docx_xml(&bytes);
+        // 引用以 footnoteReference 呈现；定义不再以字面量重复出现
+        assert!(doc_xml.contains("footnoteReference"), "正文应含脚注引用");
+        assert!(!doc_xml.contains("[^1]"), "引用不应保留字面标记");
+        assert!(
+            !doc_xml.contains("这是脚注的内容"),
+            "定义不应重复出现在正文"
+        );
+
+        // 脚注内容进入 footnotes.xml
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("valid docx zip");
+        let mut fn_xml = String::new();
+        archive
+            .by_name("word/footnotes.xml")
+            .expect("footnotes.xml present")
+            .read_to_string(&mut fn_xml)
+            .expect("utf-8 footnotes.xml");
+        assert!(
+            fn_xml.contains("这是脚注的内容"),
+            "脚注内容应进入 footnotes.xml"
+        );
     }
 
     #[test]

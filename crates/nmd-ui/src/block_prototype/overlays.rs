@@ -288,10 +288,8 @@ impl BlockPrototype {
             "ai_continue" => {
                 if !self.ai_busy {
                     self.ai_busy = true;
-                    let context = self
-                        .doc
-                        .text_slice(0..self.sel.head.min(self.doc.len_bytes()));
-                    cx.emit(EditorEvent::AiContinue(context));
+                    let (before, after) = self.ai_continue_context();
+                    cx.emit(EditorEvent::AiContinue { before, after });
                 }
             }
             "ai_polish" => {

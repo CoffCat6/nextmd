@@ -36,14 +36,15 @@ pub(crate) fn export_html(
         Some(doc) => {
             let mut target = doc;
             target.set_extension("html");
-            root.update(cx, |view, cx| {
-                view.set_note(Some("正在导出 HTML…".into()), cx);
-            });
-            let root = root.clone();
-            cx.spawn(async move |cx| {
-                run_export_and_notify(
+            if target.exists() {
+                // 同名导出文件已存在：不静默覆盖，弹保存框由用户确认覆盖或另选位置
+                let default_name = file_name_of(&target, "未命名.html");
+                let prompt_dir = doc_dir.clone();
+                prompt_and_write_export(
                     root,
-                    target,
+                    cx,
+                    prompt_dir.as_deref(),
+                    &default_name,
                     "HTML",
                     move || {
                         Ok(export::markdown_to_html_with_options(
@@ -54,13 +55,34 @@ pub(crate) fn export_html(
                         )
                         .into_bytes())
                     },
-                    cx,
-                )
-                .await;
-            })
-            .detach();
+                );
+            } else {
+                root.update(cx, |view, cx| {
+                    view.set_note(Some("正在导出 HTML…".into()), cx);
+                });
+                let root = root.clone();
+                cx.spawn(async move |cx| {
+                    run_export_and_notify(
+                        root,
+                        target,
+                        "HTML",
+                        move || {
+                            Ok(export::markdown_to_html_with_options(
+                                &title,
+                                &markdown,
+                                doc_dir.as_deref(),
+                                opts,
+                            )
+                            .into_bytes())
+                        },
+                        cx,
+                    )
+                    .await;
+                })
+                .detach();
+            }
         }
-        None => prompt_and_write_export(root, cx, "未命名.html", "HTML", move || {
+        None => prompt_and_write_export(root, cx, None, "未命名.html", "HTML", move || {
             Ok(
                 export::markdown_to_html_with_options(&title, &markdown, doc_dir.as_deref(), opts)
                     .into_bytes(),
@@ -69,19 +91,29 @@ pub(crate) fn export_html(
     }
 }
 
+fn file_name_of(path: &Path, fallback: &'static str) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 /// 异步另存导出文件：弹保存框后在后台生成内容并落盘，顶栏展示结果反馈。
 fn prompt_and_write_export<F>(
     root: &Entity<BlockPrototype>,
     cx: &mut App,
-    default_name: &'static str,
+    dir: Option<&Path>,
+    default_name: &str,
     label: &'static str,
     generate: F,
 ) where
     F: FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
 {
     let root = root.clone();
-    let dir = default_export_dir();
-    let receiver = cx.prompt_for_new_path(&dir, Some(default_name));
+    let dir = dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_export_dir);
+    let suggested = default_name.to_string();
+    let receiver = cx.prompt_for_new_path(&dir, Some(suggested.as_str()));
     cx.spawn(async move |cx| {
         if let Ok(Ok(Some(target))) = receiver.await {
             let _ = root.update(cx, |view, cx| {
@@ -133,14 +165,28 @@ pub(crate) fn export_pdf(root: &Entity<BlockPrototype>, cx: &mut App, opts: pdf:
     if let Some(doc) = doc_path {
         let mut target = doc;
         target.set_extension("pdf");
-        root.update(cx, |view, cx| {
-            view.set_note(Some("正在导出 PDF…".into()), cx);
-        });
-        let root_clone = root.clone();
-        cx.spawn(async move |cx| {
-            run_pdf_compile_and_notify(root_clone, markdown, doc_dir, target, opts, cx).await;
-        })
-        .detach();
+        if target.exists() {
+            // 同名导出文件已存在：不静默覆盖，弹保存框由用户确认覆盖或另选位置
+            let default_name = file_name_of(&target, "未命名.pdf");
+            let prompt_dir = doc_dir.clone();
+            prompt_and_write_export(
+                root,
+                cx,
+                prompt_dir.as_deref(),
+                &default_name,
+                "PDF",
+                move || pdf::markdown_to_pdf_with_options(&markdown, doc_dir.as_deref(), opts),
+            );
+        } else {
+            root.update(cx, |view, cx| {
+                view.set_note(Some("正在导出 PDF…".into()), cx);
+            });
+            let root_clone = root.clone();
+            cx.spawn(async move |cx| {
+                run_pdf_compile_and_notify(root_clone, markdown, doc_dir, target, opts, cx).await;
+            })
+            .detach();
+        }
     } else {
         let root_clone = root.clone();
         let dir = default_export_dir();
@@ -192,6 +238,8 @@ pub(crate) fn export_docx(root: &Entity<BlockPrototype>, cx: &mut App) {
     let doc_dir = doc_path
         .as_ref()
         .and_then(|p| p.parent().map(Path::to_path_buf));
+    // generate 闭包按 move 捕获 doc_dir；覆盖确认的保存框需要目录，先克隆留底
+    let prompt_dir = doc_dir.clone();
     let generate = move || {
         docx::markdown_to_docx_with_base(&markdown, doc_dir.as_deref()).map_err(|e| e.to_string())
     };
@@ -199,16 +247,29 @@ pub(crate) fn export_docx(root: &Entity<BlockPrototype>, cx: &mut App) {
         Some(doc) => {
             let mut target = doc;
             target.set_extension("docx");
-            root.update(cx, |view, cx| {
-                view.set_note(Some("正在导出 DOCX…".into()), cx);
-            });
-            let root = root.clone();
-            cx.spawn(async move |cx| {
-                run_export_and_notify(root, target, "DOCX", generate, cx).await;
-            })
-            .detach();
+            if target.exists() {
+                // 同名导出文件已存在：不静默覆盖，弹保存框由用户确认覆盖或另选位置
+                let default_name = file_name_of(&target, "未命名.docx");
+                prompt_and_write_export(
+                    root,
+                    cx,
+                    prompt_dir.as_deref(),
+                    &default_name,
+                    "DOCX",
+                    generate,
+                );
+            } else {
+                root.update(cx, |view, cx| {
+                    view.set_note(Some("正在导出 DOCX…".into()), cx);
+                });
+                let root = root.clone();
+                cx.spawn(async move |cx| {
+                    run_export_and_notify(root, target, "DOCX", generate, cx).await;
+                })
+                .detach();
+            }
         }
-        None => prompt_and_write_export(root, cx, "未命名.docx", "DOCX", generate),
+        None => prompt_and_write_export(root, cx, None, "未命名.docx", "DOCX", generate),
     }
 }
 
@@ -219,8 +280,15 @@ enum AiStreamMsg {
 }
 
 /// 共享 AI 流式请求调度：后台线程拉取 SSE 分片并经 Ghost Text 实时预览（Tab 采纳 / Esc 取消底层请求）。
-fn run_ai_stream<F>(root: &Entity<BlockPrototype>, cx: &mut App, label: &'static str, runner: F)
-where
+/// 共享 AI 流式请求调度：后台线程拉取 SSE 分片并经 Ghost Text 实时预览（Tab 采纳 / Esc 取消底层请求）。
+/// `orig_selection` 为润色场景的原选区（完成后做词级 diff 差异高亮）。
+fn run_ai_stream<F>(
+    root: &Entity<BlockPrototype>,
+    cx: &mut App,
+    label: &'static str,
+    orig_selection: Option<String>,
+    runner: F,
+) where
     F: FnOnce(
             &nmd_ai::AiConfig,
             f64,
@@ -231,13 +299,20 @@ where
         + Send
         + 'static,
 {
-    let (config, temp, custom_sys, cancel) = root.update(cx, |view, cx| {
+    let (config, temp, custom_sys, cancel, generation) = root.update(cx, |view, cx| {
         let (at, replace_range) = view.ai_target_info();
-        view.start_ai_ghost(at, replace_range, cx);
+        view.start_ai_ghost(at, replace_range, orig_selection, cx);
         let ui = view.settings();
         let temp = f64::from(ui.ai_temperature);
         let custom_sys = ui.ai_custom_system.clone();
-        (view.ai_config(), temp, custom_sys, view.ai_cancel_token())
+        let generation = view.ai_generation();
+        (
+            view.ai_config(),
+            temp,
+            custom_sys,
+            view.ai_cancel_token(),
+            generation,
+        )
     });
 
     let (tx, rx) = std::sync::mpsc::channel::<AiStreamMsg>();
@@ -284,7 +359,12 @@ where
             }
 
             if !batch.is_empty() {
-                let _ = root.update(cx, |view, cx| view.append_ai_ghost(&batch, cx));
+                // 代号不匹配说明请求已被新请求取代：过期分片不得污染新 Ghost
+                let _ = root.update(cx, |view, cx| {
+                    if view.ai_generation() == generation {
+                        view.append_ai_ghost(&batch, cx);
+                    }
+                });
             }
             if let Some(err) = failed {
                 // 用户取消（Esc）不是失败：只放弃 Ghost，不提示
@@ -292,17 +372,25 @@ where
                 if !cancelled {
                     eprintln!("{label}失败：{err}");
                 }
+                // 迟到的错误（新请求已在途）不得取消新请求、不得清新 Ghost：
+                // 仅当代号仍匹配当前请求时才触碰视图状态
                 let _ = root.update(cx, |view, cx| {
-                    view.discard_ai_ghost(cx);
-                    view.set_ai_busy(false, cx);
-                    if !cancelled {
-                        view.set_note(Some(format!("{label}失败：{err}")), cx);
+                    if view.ai_generation() == generation {
+                        view.discard_ai_ghost(cx);
+                        view.set_ai_busy(false, cx);
+                        if !cancelled {
+                            view.set_note(Some(format!("{label}失败：{err}")), cx);
+                        }
                     }
                 });
                 break;
             }
             if finished {
-                let _ = root.update(cx, |view, cx| view.finish_ai_ghost(cx));
+                let _ = root.update(cx, |view, cx| {
+                    if view.ai_generation() == generation {
+                        view.finish_ai_ghost(cx);
+                    }
+                });
                 break;
             }
             cx.background_executor()
@@ -314,25 +402,45 @@ where
 }
 
 /// AI 续写：后台流式接收 SSE 文本，实时以 Ghost Text 呈现在光标处。
-pub(crate) fn ai_continue_handler(root: &Entity<BlockPrototype>, cx: &mut App, context: String) {
+pub(crate) fn ai_continue_handler(
+    root: &Entity<BlockPrototype>,
+    cx: &mut App,
+    before: String,
+    after: String,
+) {
+    let (limit, max_tokens) = root.update(cx, |view, _| {
+        let ui = view.settings();
+        (
+            nmd_ai::ContextLimit {
+                before_chars: ui.ai_context_before as usize,
+                after_chars: ui.ai_context_after as usize,
+            },
+            ui.ai_max_tokens,
+        )
+    });
     run_ai_stream(
         root,
         cx,
         "AI 续写",
+        None,
         move |config, temp, sys, cancel, on_chunk| {
-            ai_continue_cancellable_with(config, &context, temp, sys, cancel, on_chunk)
+            ai_continue_cancellable_with(
+                config, &before, &after, limit, max_tokens, temp, sys, cancel, on_chunk,
+            )
         },
     );
 }
 
 /// AI 润色：后台流式接收 SSE 文本，实时以 Ghost Text 呈现供替换选区。
 pub(crate) fn ai_polish_handler(root: &Entity<BlockPrototype>, cx: &mut App, selected: String) {
+    let max_tokens = root.update(cx, |view, _| view.settings().ai_max_tokens);
     run_ai_stream(
         root,
         cx,
         "AI 润色",
+        Some(selected.clone()),
         move |config, temp, sys, cancel, on_chunk| {
-            ai_polish_cancellable_with(config, &selected, temp, sys, cancel, on_chunk)
+            ai_polish_cancellable_with(config, &selected, temp, sys, max_tokens, cancel, on_chunk)
         },
     );
 }
@@ -344,12 +452,23 @@ pub(crate) fn ai_custom_handler(
     instruction: String,
     input: String,
 ) {
+    let max_tokens = root.update(cx, |view, _| view.settings().ai_max_tokens);
     run_ai_stream(
         root,
         cx,
         "AI 处理",
+        None,
         move |config, temp, sys, cancel, on_chunk| {
-            ai_custom_cancellable_with(config, &instruction, &input, temp, sys, cancel, on_chunk)
+            ai_custom_cancellable_with(
+                config,
+                &instruction,
+                &input,
+                temp,
+                sys,
+                max_tokens,
+                cancel,
+                on_chunk,
+            )
         },
     );
 }

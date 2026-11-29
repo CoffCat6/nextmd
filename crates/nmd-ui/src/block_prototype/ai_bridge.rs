@@ -3,6 +3,16 @@
 use super::*;
 
 impl BlockPrototype {
+    /// 构造续写上下文：光标前全文 + 光标后文（字符安全截取，仅供衔接参考）。
+    pub fn ai_continue_context(&self) -> (String, String) {
+        let head = self.sel.head.min(self.doc.len_bytes());
+        let before = self.doc.text_slice(0..head);
+        let after = self
+            .doc
+            .text_after(head, self.settings.ai_context_after as usize);
+        (before, after)
+    }
+
     pub(super) fn ai_continue_action(
         &mut self,
         _: &AiContinue,
@@ -13,10 +23,8 @@ impl BlockPrototype {
             return;
         }
         self.ai_busy = true;
-        let context = self
-            .doc
-            .text_slice(0..self.sel.head.min(self.doc.len_bytes()));
-        cx.emit(EditorEvent::AiContinue(context));
+        let (before, after) = self.ai_continue_context();
+        cx.emit(EditorEvent::AiContinue { before, after });
         cx.notify();
     }
 
@@ -122,9 +130,12 @@ impl BlockPrototype {
         &mut self,
         at: usize,
         replace_range: Option<Range<usize>>,
+        orig_selection: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        // 作废旧请求的取消令牌并递增代号：迟到回调将因代号不匹配被丢弃
         self.ai_cancel.store(true, Ordering::Relaxed);
+        self.ai_generation += 1;
         self.ai_cancel = Arc::new(AtomicBool::new(false));
         let at = at.min(self.doc.len_bytes());
         self.ai_busy = true;
@@ -133,6 +144,8 @@ impl BlockPrototype {
             text: String::new(),
             replace_range,
             streaming: true,
+            orig_selection,
+            changed_spans: Vec::new(),
         });
         self.note = Some("AI 生成中…（Tab 采纳 / Esc 放弃）".into());
         cx.notify();
@@ -155,7 +168,17 @@ impl BlockPrototype {
                 self.ai_ghost = None;
                 self.note = None;
             } else {
-                self.note = Some("AI 建议就绪：按 Tab 采纳 / Esc 放弃".into());
+                // 润色场景：与原选区做词级 diff，标记新文本中的变化段（差异高亮）
+                if let Some(orig) = ghost.orig_selection.take() {
+                    ghost.changed_spans = nmd_ai::changed_spans_in_new(&orig, &ghost.text);
+                    if ghost.changed_spans.is_empty() {
+                        self.note = Some("AI 认为选区已足够完善：Tab 保留原文 / Esc 关闭".into());
+                    } else {
+                        self.note = Some("AI 改写就绪（差异已高亮）：Tab 采纳 / Esc 放弃".into());
+                    }
+                } else {
+                    self.note = Some("AI 建议就绪：按 Tab 采纳 / Esc 放弃".into());
+                }
             }
         }
         cx.notify();

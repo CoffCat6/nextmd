@@ -654,11 +654,40 @@ pub fn markdown_to_typst_with_options(
         | Options::ENABLE_TABLES
         | Options::ENABLE_MATH
         | Options::ENABLE_FOOTNOTES;
+    // 预扫：标题文本 → typst label（页内锚点跳转目标）与脚注定义文本
+    let heading_labels = collect_heading_slugs(markdown, options);
+    let footnote_defs = collect_footnote_defs(markdown);
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut pending_item = false;
     let mut in_image = false;
+    // 当前标题原文缓冲（End 时追加 typst label）
+    let mut in_heading_raw: Option<String> = None;
+    // 脚注定义块深度（正文跳过，内容由 #footnote 承载）
+    let mut footnote_def_depth = 0usize;
 
     for event in Parser::new_ext(markdown, options) {
+        // 脚注定义块整体跳过 + 脚注引用 → typst 原生脚注
+        match event {
+            Event::Start(Tag::FootnoteDefinition(_)) => {
+                footnote_def_depth += 1;
+                continue;
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                footnote_def_depth = footnote_def_depth.saturating_sub(1);
+                continue;
+            }
+            _ if footnote_def_depth > 0 => continue,
+            Event::FootnoteReference(label) => {
+                let content = footnote_defs
+                    .iter()
+                    .find(|(l, _)| l == label.as_ref())
+                    .map(|(_, t)| t.as_str())
+                    .unwrap_or(label.as_ref());
+                out.push_str(&format!("#footnote[{}]", escape_typst(content)));
+                continue;
+            }
+            _ => {}
+        }
         if pending_item && !matches!(event, Event::TaskListMarker(_)) {
             pending_item = false;
             let ordered = list_stack.last().copied().flatten().is_some();
@@ -670,11 +699,20 @@ pub fn markdown_to_typst_with_options(
         }
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
+                in_heading_raw = Some(String::new());
                 let hashes = "=".repeat(level as usize);
                 out.push_str(&hashes);
                 out.push(' ');
             }
-            Event::End(TagEnd::Heading(_)) => out.push('\n'),
+            Event::End(TagEnd::Heading(_)) => {
+                // 追加 typst label（页内锚点目标）：`= 标题 <slug>`
+                if let Some(raw) = in_heading_raw.take() {
+                    let slug = crate::export::slugify_heading(raw.trim());
+                    out.push_str(&format!(" <{slug}>\n"));
+                } else {
+                    out.push('\n');
+                }
+            }
             Event::Start(Tag::Paragraph) => {}
             Event::End(TagEnd::Paragraph) => out.push('\n'),
             Event::Start(Tag::Strong) => out.push('*'),
@@ -684,7 +722,18 @@ pub fn markdown_to_typst_with_options(
             Event::Start(Tag::Strikethrough) => out.push_str("#strike["),
             Event::End(TagEnd::Strikethrough) => out.push(']'),
             Event::Start(Tag::Link { dest_url, .. }) => {
-                out.push_str(&format!("#link(\"{}\")[", escape_typst(&dest_url)));
+                if let Some(target) = dest_url.strip_prefix('#') {
+                    let slug = crate::export::slugify_heading(target);
+                    if heading_labels.contains(&slug) {
+                        // 页内锚点：typst label 引用（点击跳转到对应标题）
+                        out.push_str(&format!("#link(<{slug}>)["));
+                    } else {
+                        // 未命中的锚点退化为强调文本（typst 对不存在的 label 编译报错）
+                        out.push_str("#emph[");
+                    }
+                } else {
+                    out.push_str(&format!("#link(\"{}\")[", escape_typst(&dest_url)));
+                }
             }
             Event::End(TagEnd::Link) => out.push(']'),
             Event::Start(Tag::List(start)) => list_stack.push(start),
@@ -698,7 +747,7 @@ pub fn markdown_to_typst_with_options(
             Event::End(TagEnd::Item) => {}
             Event::TaskListMarker(checked) => {
                 pending_item = false;
-                let mark = if checked { "x" } else { " " };
+                let mark = if checked { "#sym.check" } else { " " };
                 out.push_str(&format!(
                     "{}#box(stroke: 1pt + black, inset: 3pt)[{mark}] ",
                     list_indent(list_stack.len())
@@ -745,8 +794,18 @@ pub fn markdown_to_typst_with_options(
                 in_image = false;
             }
             Event::Text(_) if in_image => {}
-            Event::Text(t) => out.push_str(&escape_typst(&t)),
-            Event::Code(t) => out.push_str(&format!("`{}`", escape_typst(&t))),
+            Event::Text(t) => {
+                if let Some(buf) = in_heading_raw.as_mut() {
+                    buf.push_str(&t);
+                }
+                out.push_str(&escape_typst(&t));
+            }
+            Event::Code(t) => {
+                if let Some(buf) = in_heading_raw.as_mut() {
+                    buf.push_str(&t);
+                }
+                out.push_str(&format!("`{}`", escape_typst(&t)));
+            }
             Event::InlineMath(latex) => {
                 out.push('$');
                 out.push_str(&latex_to_typst_math(&latex));
@@ -759,10 +818,63 @@ pub fn markdown_to_typst_with_options(
             }
             Event::SoftBreak => out.push('\n'),
             Event::HardBreak => out.push_str(" \\ \\\n"),
-            Event::FootnoteReference(label) => {
-                out.push_str(&format!("^\\[{}\\]", escape_typst(&label)));
-            }
             Event::Html(_) | Event::InlineHtml(_) => {}
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 预扫标题文本：返回 typst label 集合（页内锚点跳转目标）。
+fn collect_heading_slugs(markdown: &str, options: Options) -> std::collections::HashSet<String> {
+    let mut slugs = std::collections::HashSet::new();
+    let mut in_heading: Option<String> = None;
+    for event in Parser::new_ext(markdown, options) {
+        match event {
+            Event::Start(Tag::Heading { .. }) => in_heading = Some(String::new()),
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(raw) = in_heading.take() {
+                    slugs.insert(crate::export::slugify_heading(raw.trim()));
+                }
+            }
+            Event::Text(t) | Event::Code(t) => {
+                if let Some(buf) = in_heading.as_mut() {
+                    buf.push_str(&t);
+                }
+            }
+            _ => {}
+        }
+    }
+    slugs
+}
+
+/// 预扫脚注定义：`(标签, 纯文本)`——引用先于定义出现，两遍处理供 `#footnote` 使用。
+fn collect_footnote_defs(markdown: &str) -> Vec<(String, String)> {
+    let opts = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_MATH
+        | Options::ENABLE_FOOTNOTES;
+    let mut out = Vec::new();
+    let mut in_def: Option<String> = None;
+    let mut buf = String::new();
+    for event in Parser::new_ext(markdown, opts) {
+        match event {
+            Event::Start(Tag::FootnoteDefinition(name)) => {
+                in_def = Some(name.to_string());
+                buf.clear();
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                if let Some(label) = in_def.take() {
+                    out.push((label, buf.trim().to_string()));
+                }
+            }
+            Event::Text(t) | Event::Code(t) => {
+                if in_def.is_some() {
+                    buf.push_str(&t);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak if in_def.is_some() => buf.push(' '),
             _ => {}
         }
     }
@@ -1189,10 +1301,40 @@ mod tests {
         let first = src.find("#box").expect("缺勾选框");
         let second = src[first + 4..].find("#box").expect("缺第二个勾选框") + first + 4;
         assert!(
-            src[first..second].contains("[x]"),
-            "第一项应为已勾选：{src}"
+            src[first..second].contains("#sym.check"),
+            "第一项应为已勾选（sym.check 视觉勾）：{src}"
         );
-        assert!(src[second..].contains("[ ]"), "第二项应为未勾选：{src}");
+        assert!(
+            !src[second..].contains("#sym.check"),
+            "第二项应为未勾选：{src}"
+        );
+    }
+
+    #[test]
+    fn internal_anchors_and_footnotes_export() {
+        let src = markdown_to_typst(
+            "# 安装指南\n\n见 [故障排查](#故障排查) 一节。\n\n## 故障排查\n\n脚注说明[^1]。\n\n[^1]: 这是脚注正文。\n",
+            None,
+        );
+        // 标题带 typst label
+        assert!(src.contains("<安装指南>"), "标题应有 typst label：{src}");
+        // 命中的页内锚点 → label 引用
+        assert!(
+            src.contains("#link(<故障排查>)"),
+            "锚点应为 label 引用：{src}"
+        );
+        // 脚注 → typst 原生脚注，定义不再以字面量重复
+        assert!(
+            src.contains("#footnote[这是脚注正文。]"),
+            "脚注应为原生脚注：{src}"
+        );
+        assert!(!src.contains("[^1]"), "不应保留字面脚注标记：{src}");
+        // 未命中的锚点退化为强调文本（避免 typst 编译报错）
+        let src2 = markdown_to_typst("[死链](#不存在的节)\n\n## 真实标题", None);
+        assert!(
+            src2.contains("#emph[") && !src2.contains("#link(<不存在的节>)"),
+            "未命中锚点不应生成 label 引用：{src2}"
+        );
     }
 
     #[test]

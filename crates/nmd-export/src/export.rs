@@ -21,12 +21,14 @@ fn theme_set() -> &'static ThemeSet {
 }
 
 /// HTML 导出选项。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HtmlExportOptions {
     /// 是否在正文顶部生成目录（≥ 2 个标题时）。
     pub include_toc: bool,
     /// 是否强制使用亮色打印友好样式（忽略系统暗色模式）。
     pub light_only: bool,
+    /// 追加到内置样式之后的自定义 CSS（置于 `</style>` 前，可覆盖默认样式）。
+    pub custom_css: String,
 }
 
 impl Default for HtmlExportOptions {
@@ -34,7 +36,31 @@ impl Default for HtmlExportOptions {
         Self {
             include_toc: true,
             light_only: false,
+            custom_css: String::new(),
         }
+    }
+}
+
+/// GitHub 风格标题锚点：小写、空白转连字符、剔除标点（保留 CJK 与字母数字）。
+pub fn slugify_heading(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            last_dash = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "section".into()
+    } else {
+        trimmed
     }
 }
 
@@ -67,7 +93,8 @@ pub fn markdown_to_html_with_options(
         | Options::ENABLE_FOOTNOTES;
 
     let mut toc: Vec<(u8, String, String)> = Vec::new();
-    let mut heading_seq = 0usize;
+    let mut used_anchor_ids: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let mut in_heading: Option<(u8, String, String)> = None;
     let mut in_code: Option<(String, String)> = None;
     let mut mapped_events: Vec<Event<'_>> = Vec::new();
@@ -100,20 +127,28 @@ pub fn markdown_to_html_with_options(
                 in_code = Some((lang, String::new()));
             }
             Event::Start(Tag::Heading { level, .. }) => {
-                heading_seq += 1;
-                let id = format!("sec-{heading_seq}");
-                in_heading = Some((level as u8, id, String::new()));
+                in_heading = Some((level as u8, String::new(), String::new()));
             }
-            Event::End(TagEnd::Heading(level)) => {
-                if let Some((lvl, id, raw_text)) = in_heading.take() {
+            Event::End(TagEnd::Heading(_level)) => {
+                if let Some((lvl, _pending, raw_text)) = in_heading.take() {
                     let clean = raw_text.trim().to_string();
                     let lv = lvl.clamp(1, 6);
+                    // 锚点 id 基于标题文本 slug（GitHub 风格，外链稳定不漂移）；
+                    // 重复标题追加 -2/-3 序号
+                    let base = slugify_heading(&clean);
+                    let seq = used_anchor_ids
+                        .entry(base.clone())
+                        .and_modify(|c| *c += 1)
+                        .or_insert(1);
+                    let id = if *seq == 1 {
+                        base.clone()
+                    } else {
+                        format!("{base}-{}", seq)
+                    };
                     toc.push((lv, id.clone(), clean));
                     mapped_events.push(Event::Html(
                         format!("<h{lv} id=\"{id}\">{}</h{lv}>\n", html_escape(&raw_text)).into(),
                     ));
-                } else {
-                    let _ = level;
                 }
             }
             Event::Text(t) if in_heading.is_some() => {
@@ -253,6 +288,7 @@ pub fn markdown_to_html_with_options(
   }}
   img {{ max-width: 100%; border-radius: 6px; }}
   ul.task-list {{ list-style: none; padding-left: 1.2rem; }}
+{custom_css}
 </style>
 </head>
 <body>
@@ -263,6 +299,7 @@ pub fn markdown_to_html_with_options(
         title = html_escape(title),
         toc_html = toc_html,
         body = body,
+        custom_css = export_opts.custom_css,
     )
 }
 
@@ -359,8 +396,12 @@ mod tests {
             "# 第一章\n\n## 子节\n\n```rust\nlet x = 1;\n```\n\n![图](dot.png)\n\n$$a^2 + b^2$$\n";
         let html = markdown_to_html_with_base("笔记", md, Some(&dir));
         assert!(html.contains("class=\"toc\""), "应生成目录");
-        assert!(html.contains("href=\"#sec-1\""), "目录应锚点链接到标题");
-        assert!(html.contains("id=\"sec-2\""), "标题应带锚点 id");
+        // 锚点 id 基于标题文本 slug（GitHub 风格，外链稳定不漂移）
+        assert!(
+            html.contains("href=\"#第一章\""),
+            "目录应锚点链接到标题 slug"
+        );
+        assert!(html.contains("id=\"子节\""), "标题应带文本 slug 锚点 id");
         assert!(html.contains("background-color:"), "代码应经 syntect 高亮");
         assert!(
             html.contains("data:image/png;base64,"),
@@ -369,6 +410,13 @@ mod tests {
         assert!(html.contains("class=\"math-block"), "块级数学应带样式容器");
         assert!(html.contains("<svg"), "块级数学应内嵌 Typst 矢量 SVG");
 
+        // 重复标题锚点去重
+        let dup = "# 同名\n\n## 同名\n\n# 同名";
+        let html_dup = markdown_to_html("笔记", dup);
+        assert!(html_dup.contains("id=\"同名\""));
+        assert!(html_dup.contains("id=\"同名-2\""));
+        assert!(html_dup.contains("id=\"同名-3\""));
+
         let no_toc_light = markdown_to_html_with_options(
             "笔记",
             md,
@@ -376,10 +424,15 @@ mod tests {
             HtmlExportOptions {
                 include_toc: false,
                 light_only: true,
+                custom_css: "h1 { color: crimson; }".into(),
             },
         );
         assert!(!no_toc_light.contains("class=\"toc\""));
         assert!(!no_toc_light.contains("prefers-color-scheme: dark"));
+        assert!(
+            no_toc_light.contains("h1 { color: crimson; }"),
+            "自定义 CSS 应注入"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
