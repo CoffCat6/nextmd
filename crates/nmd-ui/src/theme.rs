@@ -1,4 +1,4 @@
-//! 主题系统（M1 W12：亮暗跟随系统；M3 提供深度定制）。
+//! 主题系统（M1 W12：亮暗跟随系统；M3 多主题注册表 + 深浅分别可选）。
 //!
 //! 主题 = 一组语义色 token（计划书 6.2），组件只引用 token 不硬编码。
 //! 分层原则：
@@ -13,7 +13,7 @@ use gpui::WindowAppearance;
 
 /// 语义色 token 集。
 /// - 纯色 token 为 `0x00RRGGBB`，经 `gpui::rgb()` 使用；
-/// - 半透明阴影/遮罩/高亮 token 为 `0xRRGGBBAA`，经 `gpui::rgba()` 使用。
+/// - 半透明阴影/遮罩/高亮 token 为 `0xRRGGBBAA`，经 `rgba()` 使用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     /// 主编辑画布与窗口底色（`rgb`）。
@@ -54,8 +54,21 @@ pub struct Theme {
     pub modal_backdrop: u32,
 }
 
-/// 暗色主题（Midnight Slate — 深邃柔和低对比刺眼感）。
-const MOCHA: Theme = Theme {
+/// 内置主题条目：`id` 供设置持久化，`dark` 标记亮暗族。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeEntry {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub dark: bool,
+    pub theme: Theme,
+}
+
+// ---------------------------------------------------------------------------
+// 暗色主题（7 套）
+// ---------------------------------------------------------------------------
+
+/// 暗色默认（Tokyo Night — 深邃靛蓝低对比刺眼感）。
+const TOKYO_NIGHT: Theme = Theme {
     bg: 0x1b1d26,
     surface: 0x14161d,
     body_bg: 0x252836,
@@ -76,8 +89,138 @@ const MOCHA: Theme = Theme {
     modal_backdrop: 0x00000070,
 };
 
-/// 亮色主题（Crisp Paper — Typora 风格纯净纸张与中性灰工作台）。
-const LATTE: Theme = Theme {
+const DRACULA: Theme = Theme {
+    bg: 0x282a36,
+    surface: 0x21222c,
+    body_bg: 0x343746,
+    fg: 0xf8f8f2,
+    muted: 0x9294b0,
+    blue: 0xbd93f9,
+    green: 0x50fa7b,
+    red: 0xff5555,
+    overlay: 0x44475a,
+    selection: 0xbd93f944,
+    search_match: 0xf1fa8c40,
+    search_match_active: 0xbd93f966,
+    code_bg: 0x1e1f29,
+    accent_bar: 0xbd93f999,
+    quote_bar: 0x6272a488,
+    highlight_bg: 0xf1fa8c55,
+    checkbox_unchecked: 0x6272a066,
+    modal_backdrop: 0x00000078,
+};
+
+const NORD: Theme = Theme {
+    bg: 0x2e3440,
+    surface: 0x292e39,
+    body_bg: 0x3b4252,
+    fg: 0xeceff4,
+    muted: 0xa7b1c2,
+    blue: 0x88c0d0,
+    green: 0xa3be8c,
+    red: 0xbf616a,
+    overlay: 0x434c5e,
+    selection: 0x88c0d040,
+    search_match: 0xebcb8b40,
+    search_match_active: 0x88c0d066,
+    code_bg: 0x272c36,
+    accent_bar: 0x88c0d099,
+    quote_bar: 0x7b88a188,
+    highlight_bg: 0xebcb8b4d,
+    checkbox_unchecked: 0x7b88a170,
+    modal_backdrop: 0x00000070,
+};
+
+const ONE_DARK: Theme = Theme {
+    bg: 0x282c34,
+    surface: 0x21252b,
+    body_bg: 0x3a3f4b,
+    fg: 0xd7dae0,
+    muted: 0x828997,
+    blue: 0x61afef,
+    green: 0x98c379,
+    red: 0xe06c75,
+    overlay: 0x3e4451,
+    selection: 0x61afef3d,
+    search_match: 0xe5c07b40,
+    search_match_active: 0x61afef66,
+    code_bg: 0x1e222a,
+    accent_bar: 0x61afef99,
+    quote_bar: 0x5c637088,
+    highlight_bg: 0xe5c07b4d,
+    checkbox_unchecked: 0x5c637066,
+    modal_backdrop: 0x00000070,
+};
+
+const GRUVBOX_DARK: Theme = Theme {
+    bg: 0x282828,
+    surface: 0x1d2021,
+    body_bg: 0x3c3836,
+    fg: 0xebdbb2,
+    muted: 0x928374,
+    blue: 0x83a598,
+    green: 0xb8bb26,
+    red: 0xfb4934,
+    overlay: 0x504945,
+    selection: 0x83a5983d,
+    search_match: 0xfe801940,
+    search_match_active: 0x83a59866,
+    code_bg: 0x1a1918,
+    accent_bar: 0x83a59899,
+    quote_bar: 0x92837488,
+    highlight_bg: 0xfabd2f55,
+    checkbox_unchecked: 0x92837470,
+    modal_backdrop: 0x00000070,
+};
+
+const ROSE_PINE: Theme = Theme {
+    bg: 0x191724,
+    surface: 0x16141e,
+    body_bg: 0x26233a,
+    fg: 0xe0def4,
+    muted: 0x908caa,
+    blue: 0xc4a7e7,
+    green: 0x9ccfd8,
+    red: 0xeb6f92,
+    overlay: 0x403d52,
+    selection: 0xc4a7e73d,
+    search_match: 0xf6c17740,
+    search_match_active: 0xc4a7e766,
+    code_bg: 0x121018,
+    accent_bar: 0xc4a7e799,
+    quote_bar: 0x908caa88,
+    highlight_bg: 0xf6c17750,
+    checkbox_unchecked: 0x908caa70,
+    modal_backdrop: 0x00000075,
+};
+
+const CATPPUCCIN_MOCHA: Theme = Theme {
+    bg: 0x1e1e2e,
+    surface: 0x181825,
+    body_bg: 0x313244,
+    fg: 0xcdd6f4,
+    muted: 0xa6adc8,
+    blue: 0x89b4fa,
+    green: 0xa6e3a1,
+    red: 0xf38ba8,
+    overlay: 0x45475a,
+    selection: 0x89b4fa3d,
+    search_match: 0xf9e2af40,
+    search_match_active: 0x89b4fa66,
+    code_bg: 0x11111b,
+    accent_bar: 0x89b4fa99,
+    quote_bar: 0x9399b288,
+    highlight_bg: 0xf9e2af55,
+    checkbox_unchecked: 0x9399b270,
+    modal_backdrop: 0x00000075,
+};
+
+// ---------------------------------------------------------------------------
+// 亮色主题（6 套）
+// ---------------------------------------------------------------------------
+
+/// 亮色默认（Crisp Paper — Typora 风格纯净纸张与中性灰工作台）。
+const CRISP_PAPER: Theme = Theme {
     bg: 0xffffff,
     surface: 0xf4f5f7,
     body_bg: 0xe6e8ee,
@@ -97,6 +240,211 @@ const LATTE: Theme = Theme {
     checkbox_unchecked: 0x8c959f66,
     modal_backdrop: 0x0f172a45,
 };
+
+const CATPPUCCIN_LATTE: Theme = Theme {
+    bg: 0xeff1f5,
+    surface: 0xe6e9ef,
+    body_bg: 0xdce0e8,
+    fg: 0x4c4f69,
+    muted: 0x7c7f93,
+    blue: 0x1e66f5,
+    green: 0x40a02b,
+    red: 0xd20f39,
+    overlay: 0xccd0da,
+    selection: 0x1e66f52e,
+    search_match: 0xdf8e1d40,
+    search_match_active: 0x1e66f555,
+    code_bg: 0xe6e9ef,
+    accent_bar: 0x1e66f599,
+    quote_bar: 0x8c8fa188,
+    highlight_bg: 0xdf8e1d59,
+    checkbox_unchecked: 0x8c8fa166,
+    modal_backdrop: 0x4c4f6940,
+};
+
+const SOLARIZED_LIGHT: Theme = Theme {
+    bg: 0xfdf6e3,
+    surface: 0xeee8d5,
+    body_bg: 0xe6e0cd,
+    fg: 0x586e75,
+    muted: 0x93a1a1,
+    blue: 0x268bd2,
+    green: 0x859900,
+    red: 0xdc322f,
+    overlay: 0xdcd7c1,
+    selection: 0x268bd233,
+    search_match: 0xb5890040,
+    search_match_active: 0x268bd255,
+    code_bg: 0xeee8d5,
+    accent_bar: 0x268bd299,
+    quote_bar: 0x93a1a188,
+    highlight_bg: 0xb5890055,
+    checkbox_unchecked: 0x93a1a166,
+    modal_backdrop: 0x07362940,
+};
+
+const ONE_LIGHT: Theme = Theme {
+    bg: 0xffffff,
+    surface: 0xf2f3f5,
+    body_bg: 0xe4e6eb,
+    fg: 0x383a42,
+    muted: 0xa0a1a7,
+    blue: 0x4078f2,
+    green: 0x50a14f,
+    red: 0xe45649,
+    overlay: 0xdcdfe4,
+    selection: 0x4078f233,
+    search_match: 0xc1840140,
+    search_match_active: 0x4078f255,
+    code_bg: 0xf2f2f2,
+    accent_bar: 0x4078f299,
+    quote_bar: 0xa0a1a788,
+    highlight_bg: 0xf5e6a88c,
+    checkbox_unchecked: 0xa0a1a766,
+    modal_backdrop: 0x383a4240,
+};
+
+const GRUVBOX_LIGHT: Theme = Theme {
+    bg: 0xfbf1c7,
+    surface: 0xf2e5bc,
+    body_bg: 0xe9dcab,
+    fg: 0x3c3836,
+    muted: 0x7c6f64,
+    blue: 0x076678,
+    green: 0x79740e,
+    red: 0x9d0006,
+    overlay: 0xd5c4a1,
+    selection: 0x07667833,
+    search_match: 0xb5761440,
+    search_match_active: 0x07667855,
+    code_bg: 0xebdbb2,
+    accent_bar: 0x07667899,
+    quote_bar: 0x7c6f6488,
+    highlight_bg: 0xfabd2f7a,
+    checkbox_unchecked: 0x7c6f6466,
+    modal_backdrop: 0x3c383640,
+};
+
+const ROSE_PINE_DAWN: Theme = Theme {
+    bg: 0xfffaf3,
+    surface: 0xfaf4ed,
+    body_bg: 0xf2e9e1,
+    fg: 0x575279,
+    muted: 0x625c80,
+    blue: 0x907aa9,
+    green: 0x286983,
+    red: 0xb4637a,
+    overlay: 0xe5dfcc,
+    selection: 0x907aa933,
+    search_match: 0xea9d3440,
+    search_match_active: 0x907aa955,
+    code_bg: 0xf2e9e1,
+    accent_bar: 0x907aa999,
+    quote_bar: 0x625c8088,
+    highlight_bg: 0xea9d3455,
+    checkbox_unchecked: 0x625c8066,
+    modal_backdrop: 0x57527940,
+};
+
+/// 内置主题注册表（设置窗口下拉的数据源；id 用于持久化，勿改已有 id）。
+pub const THEMES: &[ThemeEntry] = &[
+    // ---- 暗色族 ----
+    ThemeEntry {
+        id: "tokyo-night",
+        name: "Tokyo Night",
+        dark: true,
+        theme: TOKYO_NIGHT,
+    },
+    ThemeEntry {
+        id: "catppuccin-mocha",
+        name: "Catppuccin Mocha",
+        dark: true,
+        theme: CATPPUCCIN_MOCHA,
+    },
+    ThemeEntry {
+        id: "dracula",
+        name: "Dracula",
+        dark: true,
+        theme: DRACULA,
+    },
+    ThemeEntry {
+        id: "nord",
+        name: "Nord",
+        dark: true,
+        theme: NORD,
+    },
+    ThemeEntry {
+        id: "one-dark",
+        name: "One Dark",
+        dark: true,
+        theme: ONE_DARK,
+    },
+    ThemeEntry {
+        id: "gruvbox-dark",
+        name: "Gruvbox Dark",
+        dark: true,
+        theme: GRUVBOX_DARK,
+    },
+    ThemeEntry {
+        id: "rose-pine",
+        name: "Rosé Pine",
+        dark: true,
+        theme: ROSE_PINE,
+    },
+    // ---- 亮色族 ----
+    ThemeEntry {
+        id: "crisp-paper",
+        name: "Crisp Paper",
+        dark: false,
+        theme: CRISP_PAPER,
+    },
+    ThemeEntry {
+        id: "catppuccin-latte",
+        name: "Catppuccin Latte",
+        dark: false,
+        theme: CATPPUCCIN_LATTE,
+    },
+    ThemeEntry {
+        id: "solarized-light",
+        name: "Solarized Light",
+        dark: false,
+        theme: SOLARIZED_LIGHT,
+    },
+    ThemeEntry {
+        id: "one-light",
+        name: "One Light",
+        dark: false,
+        theme: ONE_LIGHT,
+    },
+    ThemeEntry {
+        id: "gruvbox-light",
+        name: "Gruvbox Light",
+        dark: false,
+        theme: GRUVBOX_LIGHT,
+    },
+    ThemeEntry {
+        id: "rose-pine-dawn",
+        name: "Rosé Pine Dawn",
+        dark: false,
+        theme: ROSE_PINE_DAWN,
+    },
+];
+
+/// 暗色/亮色族默认主题 id（设置缺省与未知 id 回退）。
+pub const DEFAULT_DARK_THEME_ID: &str = "tokyo-night";
+pub const DEFAULT_LIGHT_THEME_ID: &str = "crisp-paper";
+
+/// 按持久化 id 查找主题条目。
+pub fn theme_by_id(id: &str) -> Option<&'static ThemeEntry> {
+    THEMES.iter().find(|entry| entry.id == id)
+}
+
+/// 按持久化 id 取主题；未知 id 时按 `dark` 回退到对应族默认。
+pub fn theme_by_id_or_default(id: &str, dark: bool) -> Theme {
+    theme_by_id(id)
+        .map(|entry| entry.theme)
+        .unwrap_or(if dark { TOKYO_NIGHT } else { CRISP_PAPER })
+}
 
 /// 主题模式（设置面板可覆盖）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,24 +497,35 @@ impl ThemeMode {
     }
 }
 
-/// 按主题模式与窗口外观选择主题。
+/// 按设置（模式 + 深浅主题 id）与窗口外观解析实际主题。
+pub fn theme_for_settings(settings: &UiSettings, appearance: WindowAppearance) -> Theme {
+    let dark = settings.theme_mode.is_dark(appearance);
+    if dark {
+        theme_by_id_or_default(&settings.theme_dark_id, true)
+    } else {
+        theme_by_id_or_default(&settings.theme_light_id, false)
+    }
+}
+
+/// 旧接口（默认主题）：按窗口外观选择各族默认——`TextInput` 等仅持有
+/// 模式信息的轻量组件，以及未知设置回退时使用。
+pub fn theme_for(appearance: WindowAppearance) -> Theme {
+    match appearance {
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => TOKYO_NIGHT,
+        _ => CRISP_PAPER,
+    }
+}
+
+/// 兼容入口：仅以模式 + 外观选择默认主题（不感知自定义主题 id）。
 pub fn theme_for_mode(mode: ThemeMode, appearance: WindowAppearance) -> Theme {
     match mode {
         ThemeMode::System => theme_for(appearance),
-        ThemeMode::Light => LATTE,
-        ThemeMode::Dark => MOCHA,
+        ThemeMode::Light => CRISP_PAPER,
+        ThemeMode::Dark => TOKYO_NIGHT,
     }
 }
 
-/// 按窗口外观选择主题。
-pub fn theme_for(appearance: WindowAppearance) -> Theme {
-    match appearance {
-        WindowAppearance::Dark | WindowAppearance::VibrantDark => MOCHA,
-        _ => LATTE,
-    }
-}
-
-/// 正文字体候选（与 app 层 settings.rs 候选一致）。
+/// 正文字体候选（与 app 层 settings.rs 候选一致；设置窗口字体下拉内置置顶项）。
 pub const BODY_FONT_CANDIDATES: [&str; 4] = [
     "Noto Sans CJK SC",
     "LXGW WenKai Screen",
@@ -196,6 +555,10 @@ pub struct UiSettings {
     /// 编辑区最大版心宽度（px，如 760 / 920 / 1140）。
     pub editor_max_width: f32,
     pub theme_mode: ThemeMode,
+    /// 跟随系统/强制暗色时使用的主题 id（见 `THEMES`）。
+    pub theme_dark_id: String,
+    /// 亮色模式下使用的主题 id（见 `THEMES`）。
+    pub theme_light_id: String,
     /// 自动保存防抖毫秒（0 = 关闭自动保存，仅手动 Ctrl+S 落盘）。
     pub autosave_delay_ms: u64,
     /// Tab / Shift+Tab 缩进空格数（2 或 4）。
@@ -211,10 +574,26 @@ pub struct UiSettings {
     pub ai_endpoint: String,
     pub ai_model: String,
     pub ai_api_key: String,
-    /// AI 采样随机度（0.0 ~ 1.2）。
+    /// AI 采样随机度（0.0 ~ 1.5）。
     pub ai_temperature: f32,
     /// 附加 AI 系统写作要求。
     pub ai_custom_system: String,
+    /// 续写/生成 max_tokens（64 ~ 2048，润色按选区长度自适应放大）。
+    pub ai_max_tokens: u32,
+    /// 续写上下文截断（字符数）：光标前（200 ~ 8000）。
+    pub ai_context_before: u32,
+    /// 续写上下文截断（字符数）：光标后（0 ~ 2000，仅供衔接参考）。
+    pub ai_context_after: u32,
+    /// 用户保存的 AI 服务档案（endpoint + model 组合；密钥不在档案内）。
+    pub ai_profiles: Vec<AiProfile>,
+}
+
+/// AI 服务档案：endpoint + model 组合的命名快照（密钥沿用当前 secret）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiProfile {
+    pub name: String,
+    pub endpoint: String,
+    pub model: String,
 }
 
 impl Default for UiSettings {
@@ -226,6 +605,8 @@ impl Default for UiSettings {
             line_height: 1.45,
             editor_max_width: 920.0,
             theme_mode: ThemeMode::System,
+            theme_dark_id: DEFAULT_DARK_THEME_ID.into(),
+            theme_light_id: DEFAULT_LIGHT_THEME_ID.into(),
             autosave_delay_ms: 800,
             tab_spaces: 2,
             focus_mode: false,
@@ -237,6 +618,10 @@ impl Default for UiSettings {
             ai_api_key: String::new(),
             ai_temperature: 0.5,
             ai_custom_system: String::new(),
+            ai_max_tokens: 512,
+            ai_context_before: 2000,
+            ai_context_after: 400,
+            ai_profiles: Vec::new(),
         }
     }
 }
@@ -247,36 +632,89 @@ mod tests {
 
     #[test]
     fn dark_and_light_are_distinct() {
-        assert_eq!(theme_for(WindowAppearance::Dark).bg, MOCHA.bg);
-        assert_eq!(theme_for(WindowAppearance::Light).bg, LATTE.bg);
-        assert_ne!(MOCHA.bg, LATTE.bg);
-        assert_ne!(MOCHA.fg, LATTE.fg);
+        assert_eq!(theme_for(WindowAppearance::Dark).bg, TOKYO_NIGHT.bg);
+        assert_eq!(theme_for(WindowAppearance::Light).bg, CRISP_PAPER.bg);
+        assert_ne!(TOKYO_NIGHT.bg, CRISP_PAPER.bg);
+        assert_ne!(TOKYO_NIGHT.fg, CRISP_PAPER.fg);
     }
 
     #[test]
     fn alpha_tokens_keep_translucent_rgba_channels() {
-        for theme in [MOCHA, LATTE] {
+        for entry in THEMES {
+            let theme = entry.theme;
             let sel = gpui::rgba(theme.selection);
             assert!(
                 sel.a > 0.1 && sel.a < 0.45,
-                "selection 应为温和半透明：a={}",
+                "{} selection 应为温和半透明：a={}",
+                entry.name,
                 sel.a
-            );
-            assert!(
-                sel.b > sel.g,
-                "selection 主色调应为蓝靛色，而非错位绿色：{sel:?}"
             );
 
             let quote = gpui::rgba(theme.quote_bar);
-            assert!(quote.a > 0.3 && quote.a < 0.8);
+            assert!(quote.a > 0.3 && quote.a < 0.8, "{}", entry.name);
 
             let hl = gpui::rgba(theme.highlight_bg);
-            assert!(hl.a > 0.15 && hl.a < 0.75);
+            assert!(hl.a > 0.15 && sel.a < 0.75, "{}", entry.name);
 
             let accent = gpui::rgba(theme.accent_bar);
-            assert!(accent.a > 0.4 && accent.a < 0.9);
-            assert!(accent.b > accent.g);
+            assert!(accent.a > 0.4 && accent.a < 0.9, "{}", entry.name);
         }
+    }
+
+    #[test]
+    fn registry_ids_unique_and_families_complete() {
+        let mut ids: Vec<_> = THEMES.iter().map(|e| e.id).collect();
+        ids.sort_unstable();
+        let len = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), len, "主题 id 不得重复");
+        assert!(THEMES.iter().any(|e| e.dark), "缺暗色主题");
+        assert!(THEMES.iter().any(|e| !e.dark), "缺亮色主题");
+        // 默认 id 必须能命中
+        assert_eq!(
+            theme_by_id(DEFAULT_DARK_THEME_ID).unwrap().id,
+            DEFAULT_DARK_THEME_ID
+        );
+        assert_eq!(
+            theme_by_id(DEFAULT_LIGHT_THEME_ID).unwrap().id,
+            DEFAULT_LIGHT_THEME_ID
+        );
+    }
+
+    #[test]
+    fn theme_for_settings_respects_ids_and_mode() {
+        let mut settings = UiSettings::default();
+        settings.theme_dark_id = "dracula".into();
+        settings.theme_light_id = "solarized-light".into();
+
+        // 强制模式直接取对应族设置的主题
+        settings.theme_mode = ThemeMode::Dark;
+        assert_eq!(
+            theme_for_settings(&settings, WindowAppearance::Light).bg,
+            DRACULA.bg
+        );
+        settings.theme_mode = ThemeMode::Light;
+        assert_eq!(
+            theme_for_settings(&settings, WindowAppearance::Light).bg,
+            SOLARIZED_LIGHT.bg
+        );
+        // 跟随系统：按外观取对应族
+        settings.theme_mode = ThemeMode::System;
+        assert_eq!(
+            theme_for_settings(&settings, WindowAppearance::Dark).bg,
+            DRACULA.bg
+        );
+        assert_eq!(
+            theme_for_settings(&settings, WindowAppearance::Light).bg,
+            SOLARIZED_LIGHT.bg
+        );
+
+        // 未知 id 回退族默认
+        settings.theme_dark_id = "不存在的主题".into();
+        assert_eq!(
+            theme_for_settings(&settings, WindowAppearance::Dark).bg,
+            TOKYO_NIGHT.bg
+        );
     }
 
     #[test]
@@ -284,20 +722,33 @@ mod tests {
         // 亮色：纸张纯白 bg > 边栏 surface > 代码卡 code_bg > 控件 body_bg
         const {
             assert!(
-                LATTE.bg > LATTE.surface
-                    && LATTE.surface > LATTE.code_bg
-                    && LATTE.code_bg > LATTE.body_bg
+                CRISP_PAPER.bg > CRISP_PAPER.surface
+                    && CRISP_PAPER.surface > CRISP_PAPER.code_bg
+                    && CRISP_PAPER.code_bg > CRISP_PAPER.body_bg
             )
         };
         // 暗色：控件 body_bg > 纸张 bg > 凹陷边栏 surface > 代码卡 code_bg
         const {
             assert!(
-                MOCHA.body_bg > MOCHA.bg
-                    && MOCHA.bg > MOCHA.surface
-                    && MOCHA.surface > MOCHA.code_bg
+                TOKYO_NIGHT.body_bg > TOKYO_NIGHT.bg
+                    && TOKYO_NIGHT.bg > TOKYO_NIGHT.surface
+                    && TOKYO_NIGHT.surface > TOKYO_NIGHT.code_bg
             )
         };
         assert!(!ThemeMode::Light.is_dark(WindowAppearance::Dark));
         assert!(ThemeMode::Dark.is_dark(WindowAppearance::Light));
+        // 其余主题的层次合理性（运行时校验：暗色 body>bg>surface，亮色 bg>surface）
+        for entry in THEMES {
+            let t = entry.theme;
+            if entry.dark {
+                assert!(
+                    t.body_bg > t.bg && t.bg > t.surface,
+                    "{} 层次失序",
+                    entry.name
+                );
+            } else {
+                assert!(t.bg > t.surface, "{} 层次失序", entry.name);
+            }
+        }
     }
 }

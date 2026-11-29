@@ -56,7 +56,8 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     masked: bool,
-    theme_mode: crate::theme::ThemeMode,
+    /// 解析后的完整主题（多主题注册表；由持同步方按设置与系统外观注入）。
+    theme: crate::theme::Theme,
 }
 
 impl TextInput {
@@ -72,13 +73,14 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             masked: false,
-            theme_mode: crate::theme::ThemeMode::System,
+            theme: crate::theme::theme_for(gpui::WindowAppearance::Light),
         }
     }
 
-    pub fn set_theme_mode(&mut self, mode: crate::theme::ThemeMode, cx: &mut Context<Self>) {
-        if self.theme_mode != mode {
-            self.theme_mode = mode;
+    /// 注入解析后的主题（亮暗族按设置主题 id + 系统外观决定）。
+    pub fn set_theme(&mut self, theme: crate::theme::Theme, cx: &mut Context<Self>) {
+        if self.theme != theme {
+            self.theme = theme;
             cx.notify();
         }
     }
@@ -453,8 +455,8 @@ impl EventEmitter<TextInputSubmitted> for TextInput {}
 impl EventEmitter<TextInputTab> for TextInput {}
 
 impl Render for TextInput {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = crate::theme::theme_for_mode(self.theme_mode, window.appearance());
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let bg = rgb(theme.body_bg);
         let border = rgb(theme.overlay);
         let fg = rgb(theme.fg);

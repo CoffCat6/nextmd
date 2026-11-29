@@ -7,15 +7,24 @@
 //! - 快捷键与关于：常用快捷键速查表、配置路径复制与版本信息
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, MouseButton, MouseDownEvent, Render, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, rgba, size,
+    App, Context, Entity, FocusHandle, Focusable, MouseButton, MouseDownEvent, Render,
+    SharedString, Window, WindowBounds, WindowOptions, deferred, div, prelude::*, px, relative,
+    rgb, rgba, size,
 };
 
 use crate::text_input::{TabNext, TextInput};
 use crate::theme::{
-    BODY_FONT_CANDIDATES, FONT_SIZE_MAX_UI, FONT_SIZE_MIN_UI, MONO_FONT_CANDIDATES, Theme,
-    ThemeMode, UiSettings, theme_for_mode,
+    FONT_SIZE_MAX_UI, FONT_SIZE_MIN_UI, Theme, ThemeMode, UiSettings, theme_for_settings,
 };
+
+/// 下拉控件标识（同一时刻至多展开一个）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropdownId {
+    ThemeDark,
+    ThemeLight,
+    BodyFont,
+    MonoFont,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SettingsTab {
@@ -80,8 +89,12 @@ pub struct SettingsWindow {
     editor: Entity<crate::block_prototype::BlockPrototype>,
     focus: FocusHandle,
     active_tab: SettingsTab,
-    body_font_input: Entity<TextInput>,
-    mono_font_input: Entity<TextInput>,
+    /// 当前展开的下拉（主题深/浅、字体正文/等宽）。
+    open_dropdown: Option<DropdownId>,
+    /// 字体下拉共用的过滤输入框。
+    font_filter: Entity<TextInput>,
+    /// 系统字体族清单（打开设置窗口时枚举一次，排序去重）。
+    font_families: Vec<String>,
     endpoint_input: Entity<TextInput>,
     model_input: Entity<TextInput>,
     key_input: Entity<TextInput>,
@@ -98,9 +111,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = editor.read(cx).settings().clone();
-        let mode = settings.theme_mode;
-        let bf = settings.body_font.clone();
-        let mf = settings.mono_font.clone();
+        let resolved_theme = crate::theme::theme_for_settings(&settings, cx.window_appearance());
         let ep = settings.ai_endpoint.clone();
         let model = settings.ai_model.clone();
         let key = settings.ai_api_key.clone();
@@ -111,7 +122,7 @@ impl SettingsWindow {
                 cx.new(|cx| {
                     let mut input = TextInput::new(placeholder, cx);
                     input.set_content(value, cx);
-                    input.set_theme_mode(mode, cx);
+                    input.set_theme(resolved_theme, cx);
                     if masked {
                         input.set_masked(true, cx);
                     }
@@ -119,13 +130,26 @@ impl SettingsWindow {
                 })
             };
 
+        // 系统字体族枚举（一次；下拉展示，过滤输入实时筛选）
+        let mut font_families = cx.text_system().all_font_names();
+        // 保证当前设置值在清单中（未安装的自定义字体也能回显）
+        for current in [&settings.body_font, &settings.mono_font] {
+            if !font_families.iter().any(|f| f == current) {
+                font_families.push(current.clone());
+            }
+        }
+        font_families.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        font_families.dedup();
+        let font_filter = make_input("输入以过滤字体…", String::new(), false, cx);
+
         Self {
             settings,
             editor,
             focus: cx.focus_handle(),
             active_tab: SettingsTab::Appearance,
-            body_font_input: make_input("Noto Sans CJK SC", bf, false, cx),
-            mono_font_input: make_input("Maple Mono NF CN", mf, false, cx),
+            open_dropdown: None,
+            font_filter,
+            font_families,
             endpoint_input: make_input("https://api.openai.com/v1", ep, false, cx),
             model_input: make_input("gpt-4o-mini", model, false, cx),
             key_input: make_input("sk-…", key, true, cx),
@@ -140,11 +164,7 @@ impl SettingsWindow {
     fn cycle_input_focus(&mut self, _: &TabNext, window: &mut Window, cx: &mut Context<Self>) {
         match self.active_tab {
             SettingsTab::Appearance => {
-                if self.body_font_input.focus_handle(cx).is_focused(window) {
-                    self.mono_font_input.read(cx).focus(window);
-                } else {
-                    self.body_font_input.read(cx).focus(window);
-                }
+                self.font_filter.read(cx).focus(window);
             }
             SettingsTab::Ai => {
                 if self.endpoint_input.focus_handle(cx).is_focused(window) {
@@ -162,16 +182,15 @@ impl SettingsWindow {
     }
 
     fn sync_input_themes(&self, cx: &mut Context<Self>) {
-        let mode = self.settings.theme_mode;
+        let theme = crate::theme::theme_for_settings(&self.settings, cx.window_appearance());
         for input in [
-            &self.body_font_input,
-            &self.mono_font_input,
+            &self.font_filter,
             &self.endpoint_input,
             &self.model_input,
             &self.key_input,
             &self.system_prompt_input,
         ] {
-            input.update(cx, |i, cx| i.set_theme_mode(mode, cx));
+            input.update(cx, |i, cx| i.set_theme(theme, cx));
         }
     }
 
@@ -184,14 +203,6 @@ impl SettingsWindow {
     }
 
     fn sync_text_inputs_to_settings(&mut self, cx: &App) {
-        let body_font = self.body_font_input.read(cx).content().trim().to_string();
-        if !body_font.is_empty() {
-            self.settings.body_font = body_font;
-        }
-        let mono_font = self.mono_font_input.read(cx).content().trim().to_string();
-        if !mono_font.is_empty() {
-            self.settings.mono_font = mono_font;
-        }
         self.settings.ai_endpoint = self.endpoint_input.read(cx).content().trim().to_string();
         self.settings.ai_model = self.model_input.read(cx).content().trim().to_string();
         self.settings.ai_api_key = self.key_input.read(cx).content().trim().to_string();
@@ -217,17 +228,190 @@ impl SettingsWindow {
         self.settings.line_height = def.line_height;
         self.settings.editor_max_width = def.editor_max_width;
         self.settings.theme_mode = def.theme_mode;
+        self.settings.theme_dark_id = def.theme_dark_id.clone();
+        self.settings.theme_light_id = def.theme_light_id.clone();
         self.settings.autosave_delay_ms = def.autosave_delay_ms;
         self.settings.tab_spaces = def.tab_spaces;
         self.settings.focus_mode = def.focus_mode;
         self.settings.typewriter_scroll = def.typewriter_scroll;
         self.settings.restore_session = def.restore_session;
-        self.body_font_input
-            .update(cx, |i, cx| i.set_content(def.body_font, cx));
-        self.mono_font_input
-            .update(cx, |i, cx| i.set_content(def.mono_font, cx));
         self.test_status = Some((true, "已恢复默认排版与编辑偏好".into()));
         self.apply_settings(cx);
+    }
+
+    /// 展开/收起一个下拉（展开字体下拉时清空过滤输入）。
+    fn toggle_dropdown(&mut self, id: DropdownId, cx: &mut Context<Self>) {
+        if self.open_dropdown == Some(id) {
+            self.open_dropdown = None;
+        } else {
+            if matches!(id, DropdownId::BodyFont | DropdownId::MonoFont) {
+                self.font_filter.update(cx, |i, cx| i.set_content("", cx));
+            }
+            self.open_dropdown = Some(id);
+        }
+        cx.notify();
+    }
+
+    fn close_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.open_dropdown.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 下拉按钮（当前值 + 展开箭头；由调用方包进 relative 容器）。
+    fn dropdown_button(
+        &self,
+        id: DropdownId,
+        label: &str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let expanded = self.open_dropdown == Some(id);
+        div()
+            .min_w(px(230.))
+            .px_2p5()
+            .py_1p5()
+            .rounded_md()
+            .cursor_pointer()
+            .text_sm()
+            .bg(rgb(theme.body_bg))
+            .text_color(rgb(theme.fg))
+            .border_1()
+            .border_color(if expanded {
+                rgb(theme.blue)
+            } else {
+                rgb(theme.overlay)
+            })
+            .hover(|s| s.border_color(rgb(theme.blue)))
+            .flex()
+            .flex_row()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.toggle_dropdown(id, cx)),
+            )
+            .child(div().flex_1().truncate().child(label.to_string()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme.muted))
+                    .child(if expanded { "▲" } else { "▼" }),
+            )
+            .into_any_element()
+    }
+
+    /// 下拉弹出列表（滚动容器；由调用方包进 relative 容器并传入行元素）。
+    fn dropdown_popup(
+        &self,
+        id: DropdownId,
+        rows: Vec<gpui::AnyElement>,
+        list_id: &'static str,
+        width: f32,
+        max_h: f32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let open = self.open_dropdown == Some(id);
+        let _ = cx;
+        open.then(|| {
+            deferred(
+                div()
+                    .absolute()
+                    .top(relative(1.0))
+                    .left_0()
+                    .w(px(width))
+                    .rounded_md()
+                    .bg(rgb(theme.surface))
+                    .border_1()
+                    .border_color(rgb(theme.overlay))
+                    .shadow_lg()
+                    .p_1()
+                    .child(
+                        div()
+                            .id(list_id)
+                            .max_h(px(max_h))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(rows),
+                    ),
+            )
+            .with_priority(45)
+            .into_any_element()
+        })
+    }
+
+    /// 主题下拉的一行：名称 + bg/fg/强调色三色预览卡。
+    fn theme_row(
+        &self,
+        entry: &'static crate::theme::ThemeEntry,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let active = match entry.dark {
+            true => self.settings.theme_dark_id == entry.id,
+            false => self.settings.theme_light_id == entry.id,
+        };
+        div()
+            .id(SharedString::from(format!("theme-row-{}", entry.id)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_1p5()
+            .rounded_md()
+            .cursor_pointer()
+            .text_sm()
+            .bg(if active {
+                rgba(theme.selection)
+            } else {
+                rgb(theme.surface)
+            })
+            .text_color(rgb(theme.fg))
+            .hover(|s| s.bg(rgb(theme.body_bg)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if entry.dark {
+                        this.settings.theme_dark_id = entry.id.into();
+                    } else {
+                        this.settings.theme_light_id = entry.id.into();
+                    }
+                    this.open_dropdown = None;
+                    this.apply_settings(cx);
+                }),
+            )
+            .child(
+                // 三色预览：底色画布 + 文字色点 + 强调色点
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .rounded(px(3.))
+                            .bg(rgb(entry.theme.bg))
+                            .border_1()
+                            .border_color(rgb(theme.overlay)),
+                    )
+                    .child(div().size(px(14.)).rounded(px(3.)).bg(rgb(entry.theme.fg)))
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .rounded(px(3.))
+                            .bg(rgb(entry.theme.blue)),
+                    ),
+            )
+            .child(div().flex_1().truncate().child(entry.name))
+            .when(active, |row| {
+                row.child(div().text_xs().text_color(rgb(theme.blue)).child("✓"))
+            })
+            .into_any_element()
     }
 
     fn toggle_key_visibility(
@@ -252,6 +436,52 @@ impl SettingsWindow {
         self.model_input
             .update(cx, |i, cx| i.set_content(preset.model, cx));
         self.test_status = Some((true, format!("已填入 {} 默认端点与模型", preset.name)));
+        self.apply_settings(cx);
+    }
+
+    /// 应用已保存档案：一键切换 endpoint + 模型（密钥沿用当前 secret）。
+    fn apply_ai_profile(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(profile) = self.settings.ai_profiles.get(index).cloned() else {
+            return;
+        };
+        self.settings.ai_endpoint = profile.endpoint.clone();
+        self.settings.ai_model = profile.model.clone();
+        self.endpoint_input
+            .update(cx, |i, cx| i.set_content(profile.endpoint, cx));
+        self.model_input
+            .update(cx, |i, cx| i.set_content(profile.model, cx));
+        self.test_status = Some((true, format!("已切换到档案「{}」", profile.name)));
+        self.apply_settings(cx);
+    }
+
+    /// 把当前 endpoint + 模型保存为档案（同名/同组合覆盖，上限 8 个）。
+    fn save_ai_profile(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let endpoint = self.endpoint_input.read(cx).content().trim().to_string();
+        let model = self.model_input.read(cx).content().trim().to_string();
+        if endpoint.is_empty() || model.is_empty() {
+            self.test_status = Some((false, "端点与模型均不能为空，无法保存档案".into()));
+            cx.notify();
+            return;
+        }
+        let name = model.clone();
+        if let Some(existing) = self
+            .settings
+            .ai_profiles
+            .iter_mut()
+            .find(|p| p.name == name || (p.endpoint == endpoint && p.model == model))
+        {
+            existing.endpoint = endpoint;
+            existing.model = model;
+        } else {
+            if self.settings.ai_profiles.len() >= 8 {
+                self.settings.ai_profiles.remove(0);
+            }
+            self.settings.ai_profiles.push(crate::theme::AiProfile {
+                name,
+                endpoint,
+                model,
+            });
+        }
         self.apply_settings(cx);
     }
 
@@ -407,7 +637,7 @@ fn shortcut_row(keys: &str, desc: &str, theme: &Theme) -> gpui::Div {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = theme_for_mode(self.settings.theme_mode, window.appearance());
+        let theme = theme_for_settings(&self.settings, window.appearance());
         let bg = rgb(theme.bg);
         let surface = rgb(theme.surface);
         let body_bg = rgb(theme.body_bg);
@@ -469,33 +699,211 @@ impl Render for SettingsWindow {
                     }))
                     .into_any_element();
 
-                let body_font_chips = div().flex().flex_row().flex_wrap().gap_1p5().children(
-                    BODY_FONT_CANDIDATES.into_iter().map(|font| {
-                        chip_button(font, self.settings.body_font == font, &theme).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.settings.body_font = font.into();
-                                this.body_font_input
-                                    .update(cx, |i, cx| i.set_content(font, cx));
-                                this.apply_settings(cx);
-                            }),
-                        )
-                    }),
+                // 字体清单按过滤输入实时筛选（最多展示 200 行，滚动查看）
+                let font_query = self.font_filter.read(cx).content().to_lowercase();
+                let families: Vec<String> = self
+                    .font_families
+                    .iter()
+                    .filter(|f| f.to_lowercase().contains(&font_query))
+                    .take(200)
+                    .cloned()
+                    .collect();
+                let body_font_rows: Vec<gpui::AnyElement> = families
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, family)| {
+                        let family = family.clone();
+                        let family_for_listener = family.clone();
+                        let active = self.settings.body_font == family;
+                        div()
+                            .id(("font-row-body", idx))
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_sm()
+                            .bg(if active {
+                                rgba(theme.selection)
+                            } else {
+                                rgb(theme.surface)
+                            })
+                            .text_color(rgb(theme.fg))
+                            .hover(|s| s.bg(rgb(theme.body_bg)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.settings.body_font = family_for_listener.clone();
+                                    this.open_dropdown = None;
+                                    this.apply_settings(cx);
+                                }),
+                            )
+                            .child(div().flex_1().truncate().child(family))
+                            .when(active, |row| {
+                                row.child(div().text_xs().text_color(rgb(theme.blue)).child("✓"))
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+                let mono_font_rows: Vec<gpui::AnyElement> = families
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, family)| {
+                        let family = family.clone();
+                        let family_for_listener = family.clone();
+                        let active = self.settings.mono_font == family;
+                        div()
+                            .id(("font-row-mono", idx))
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_sm()
+                            .bg(if active {
+                                rgba(theme.selection)
+                            } else {
+                                rgb(theme.surface)
+                            })
+                            .text_color(rgb(theme.fg))
+                            .hover(|s| s.bg(rgb(theme.body_bg)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.settings.mono_font = family_for_listener.clone();
+                                    this.open_dropdown = None;
+                                    this.apply_settings(cx);
+                                }),
+                            )
+                            .child(div().flex_1().truncate().child(family))
+                            .when(active, |row| {
+                                row.child(div().text_xs().text_color(rgb(theme.blue)).child("✓"))
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+                let dark_theme_rows: Vec<gpui::AnyElement> = crate::theme::THEMES
+                    .iter()
+                    .filter(|entry| entry.dark)
+                    .map(|entry| self.theme_row(entry, &theme, cx))
+                    .collect();
+                let light_theme_rows: Vec<gpui::AnyElement> = crate::theme::THEMES
+                    .iter()
+                    .filter(|entry| !entry.dark)
+                    .map(|entry| self.theme_row(entry, &theme, cx))
+                    .collect();
+                let body_font_popup = self.dropdown_popup(
+                    DropdownId::BodyFont,
+                    body_font_rows,
+                    "font-list-body",
+                    300.,
+                    260.,
+                    &theme,
+                    cx,
+                );
+                let mono_font_popup = self.dropdown_popup(
+                    DropdownId::MonoFont,
+                    mono_font_rows,
+                    "font-list-mono",
+                    300.,
+                    260.,
+                    &theme,
+                    cx,
+                );
+                let dark_theme_popup = self.dropdown_popup(
+                    DropdownId::ThemeDark,
+                    dark_theme_rows,
+                    "theme-list-dark",
+                    280.,
+                    280.,
+                    &theme,
+                    cx,
+                );
+                let light_theme_popup = self.dropdown_popup(
+                    DropdownId::ThemeLight,
+                    light_theme_rows,
+                    "theme-list-light",
+                    280.,
+                    280.,
+                    &theme,
+                    cx,
                 );
 
-                let mono_font_chips = div().flex().flex_row().flex_wrap().gap_1p5().children(
-                    MONO_FONT_CANDIDATES.into_iter().map(|font| {
-                        chip_button(font, self.settings.mono_font == font, &theme).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.settings.mono_font = font.into();
-                                this.mono_font_input
-                                    .update(cx, |i, cx| i.set_content(font, cx));
-                                this.apply_settings(cx);
-                            }),
+                let body_font_dropdown = div()
+                    .relative()
+                    .child(self.dropdown_button(
+                        DropdownId::BodyFont,
+                        &self.settings.body_font,
+                        &theme,
+                        cx,
+                    ))
+                    .children(body_font_popup)
+                    .into_any_element();
+                let mono_font_dropdown = div()
+                    .relative()
+                    .child(self.dropdown_button(
+                        DropdownId::MonoFont,
+                        &self.settings.mono_font,
+                        &theme,
+                        cx,
+                    ))
+                    .children(mono_font_popup)
+                    .into_any_element();
+                let dark_theme_dropdown = div()
+                    .relative()
+                    .child(
+                        self.dropdown_button(
+                            DropdownId::ThemeDark,
+                            &crate::theme::theme_by_id(&self.settings.theme_dark_id)
+                                .map(|e| e.name)
+                                .unwrap_or(self.settings.theme_dark_id.as_str()),
+                            &theme,
+                            cx,
+                        ),
+                    )
+                    .children(dark_theme_popup)
+                    .into_any_element();
+                let light_theme_dropdown = div()
+                    .relative()
+                    .child(
+                        self.dropdown_button(
+                            DropdownId::ThemeLight,
+                            &crate::theme::theme_by_id(&self.settings.theme_light_id)
+                                .map(|e| e.name)
+                                .unwrap_or(self.settings.theme_light_id.as_str()),
+                            &theme,
+                            cx,
+                        ),
+                    )
+                    .children(light_theme_popup)
+                    .into_any_element();
+                // 字体过滤输入框仅在字体下拉展开时展示
+                let font_filter_box = div()
+                    .relative()
+                    .child(self.font_filter.clone())
+                    .children(
+                        matches!(
+                            self.open_dropdown,
+                            Some(DropdownId::BodyFont) | Some(DropdownId::MonoFont)
                         )
-                    }),
-                );
+                        .then(|| {
+                            div()
+                                .mt_1()
+                                .text_xs()
+                                .text_color(rgb(theme.muted))
+                                .child(format!(
+                                    "共 {} 个系统字体，输入实时过滤",
+                                    self.font_families.len()
+                                ))
+                        }),
+                    )
+                    .into_any_element();
 
                 let font_size_ctrl = div()
                     .flex()
@@ -582,9 +990,21 @@ impl Render for SettingsWindow {
                     .gap_3()
                     .child(setting_section_title("主题与文字排版", &theme))
                     .child(setting_row(
-                        "外观主题",
-                        Some("切换全局暗/亮色主题"),
+                        "模式",
+                        Some("跟随系统 / 强制亮色 / 强制暗色"),
                         theme_chips,
+                        &theme,
+                    ))
+                    .child(setting_row(
+                        "暗色主题",
+                        Some("暗色模式下使用的配色（含跟随系统时系统为深色的情形）"),
+                        dark_theme_dropdown,
+                        &theme,
+                    ))
+                    .child(setting_row(
+                        "亮色主题",
+                        Some("亮色模式下使用的配色"),
+                        light_theme_dropdown,
                         &theme,
                     ))
                     .child(setting_row(
@@ -605,7 +1025,7 @@ impl Render for SettingsWindow {
                         width_chips,
                         &theme,
                     ))
-                    .child(setting_section_title("正文字体与等宽字体", &theme))
+                    .child(setting_section_title("字体", &theme))
                     .child(
                         div()
                             .flex()
@@ -615,63 +1035,23 @@ impl Render for SettingsWindow {
                                 div()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("正文字体（点击预设或输入系统字体名）"),
+                                    .child("正文字体（系统全部字体，输入实时过滤）"),
                             )
-                            .child(body_font_chips)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(self.body_font_input.clone())
-                                    .child(chip_button("应用", false, &theme).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            let v = this
-                                                .body_font_input
-                                                .read(cx)
-                                                .content()
-                                                .trim()
-                                                .to_string();
-                                            if !v.is_empty() {
-                                                this.settings.body_font = v;
-                                                this.apply_settings(cx);
-                                            }
-                                        }),
-                                    )),
-                            ),
+                            .child(font_filter_box)
+                            .child(body_font_dropdown),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1p5()
-                            .child(div().text_xs().text_color(muted).child("代码与等宽字体"))
-                            .child(mono_font_chips)
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(self.mono_font_input.clone())
-                                    .child(chip_button("应用", false, &theme).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            let v = this
-                                                .mono_font_input
-                                                .read(cx)
-                                                .content()
-                                                .trim()
-                                                .to_string();
-                                            if !v.is_empty() {
-                                                this.settings.mono_font = v;
-                                                this.apply_settings(cx);
-                                            }
-                                        }),
-                                    )),
-                            ),
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("代码与等宽字体（同一过滤清单）"),
+                            )
+                            .child(mono_font_dropdown),
                     )
                     .into_any_element()
             }
@@ -811,6 +1191,86 @@ impl Render for SettingsWindow {
                     )
                     .into_any_element();
 
+                let token_chips = div()
+                    .flex()
+                    .flex_row()
+                    .gap_1p5()
+                    .children([256u32, 512, 1024, 2048].into_iter().map(|tokens| {
+                        let active = self.settings.ai_max_tokens == tokens;
+                        chip_button(tokens.to_string().as_str(), active, &theme).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.settings.ai_max_tokens = tokens;
+                                this.apply_settings(cx);
+                            }),
+                        )
+                    }))
+                    .into_any_element();
+
+                let ctx_before_chips = div()
+                    .flex()
+                    .flex_row()
+                    .gap_1p5()
+                    .children([1000u32, 2000, 4000, 8000].into_iter().map(|chars| {
+                        let active = self.settings.ai_context_before == chars;
+                        chip_button(chars.to_string().as_str(), active, &theme).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.settings.ai_context_before = chars;
+                                this.apply_settings(cx);
+                            }),
+                        )
+                    }))
+                    .into_any_element();
+
+                let ctx_after_chips = div()
+                    .flex()
+                    .flex_row()
+                    .gap_1p5()
+                    .children(
+                        [("关", 0u32), ("200", 200), ("400", 400), ("800", 800)]
+                            .into_iter()
+                            .map(|(label, chars)| {
+                                let active = self.settings.ai_context_after == chars;
+                                chip_button(label, active, &theme).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.settings.ai_context_after = chars;
+                                        this.apply_settings(cx);
+                                    }),
+                                )
+                            }),
+                    )
+                    .into_any_element();
+
+                let profiles_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .children(
+                        self.settings
+                            .ai_profiles
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, p)| {
+                                let label = format!("{} ({})", p.name, p.model);
+                                let active = self.settings.ai_endpoint == p.endpoint
+                                    && self.settings.ai_model == p.model;
+                                chip_button(&label, active, &theme).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.apply_ai_profile(idx, cx);
+                                    }),
+                                )
+                            }),
+                    )
+                    .child(
+                        chip_button("＋ 保存当前为档案", false, &theme)
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::save_ai_profile)),
+                    )
+                    .into_any_element();
+
                 div()
                     .flex()
                     .flex_col()
@@ -879,6 +1339,35 @@ impl Render for SettingsWindow {
                         temp_chips,
                         &theme,
                     ))
+                    .child(setting_row(
+                        "生成长度 max_tokens",
+                        Some("单次生成的 token 上限；润色会按选区长度自适应放大"),
+                        token_chips,
+                        &theme,
+                    ))
+                    .child(setting_row(
+                        "续写上下文（光标前）",
+                        Some("送入模型的光标前文本字符数上限"),
+                        ctx_before_chips,
+                        &theme,
+                    ))
+                    .child(setting_row(
+                        "续写上下文（光标后）",
+                        Some("附带的光标后文本字符数，帮助衔接且不重复"),
+                        ctx_after_chips,
+                        &theme,
+                    ))
+                    .child(setting_section_title("我的 AI 档案", &theme))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(muted).child(
+                                "保存常用 endpoint + 模型组合，点击一键切换；密钥沿用当前保存",
+                            ))
+                            .child(profiles_row),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1024,6 +1513,7 @@ impl Render for SettingsWindow {
         };
 
         div()
+            .relative()
             .size_full()
             .on_action(cx.listener(Self::cycle_input_focus))
             .flex()
@@ -1031,6 +1521,15 @@ impl Render for SettingsWindow {
             .bg(bg)
             .text_color(fg)
             .font_family(self.settings.body_font.clone())
+            // 下拉展开时的点击遮罩（priority 40 < 弹窗 45，弹窗保持可点）
+            .children(self.open_dropdown.is_some().then(|| {
+                deferred(div().absolute().inset_0().occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_dropdown(cx)),
+                ))
+                .with_priority(40)
+                .into_any_element()
+            }))
             // 左侧分类导航
             .child(
                 div()
