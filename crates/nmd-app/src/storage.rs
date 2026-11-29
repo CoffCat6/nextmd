@@ -300,11 +300,14 @@ fn migrate_temp_assets_with_temp_root(temp_root: &Path, doc_path: &Path, content
     let Some(doc_dir) = doc_path.parent() else {
         return content.to_string();
     };
-    let prefix = format!(
-        "{}/",
-        temp_assets_dir.to_string_lossy().trim_end_matches('/')
-    );
-    if !content.contains(&prefix) {
+    // Windows 路径分隔符两种写法都可能出现在正文链接里（Path::display
+    // 产生 `\`，而 Markdown 惯用 `/`），两种前缀都要匹配（跨平台 Batch 4）
+    let temp_str = temp_assets_dir
+        .to_string_lossy()
+        .trim_end_matches(['/', '\\'])
+        .to_string();
+    let prefixes = [format!("{temp_str}/"), format!("{temp_str}\\")];
+    if !prefixes.iter().any(|p| content.contains(p.as_str())) {
         return content.to_string();
     }
 
@@ -312,8 +315,20 @@ fn migrate_temp_assets_with_temp_root(temp_root: &Path, doc_path: &Path, content
     let mut out = String::with_capacity(content.len());
     let mut cursor = 0usize;
 
-    while let Some(rel) = content[cursor..].find(&prefix) {
-        let match_start = cursor + rel;
+    loop {
+        // 取最早出现的前缀匹配（两种分隔符混用时按位置取先者）
+        let mut best: Option<(usize, &String)> = None;
+        for p in &prefixes {
+            if let Some(rel) = content[cursor..].find(p.as_str()) {
+                let at = cursor + rel;
+                if best.is_none_or(|(known_at, _)| at < known_at) {
+                    best = Some((at, p));
+                }
+            }
+        }
+        let Some((match_start, prefix)) = best else {
+            break;
+        };
         out.push_str(&content[cursor..match_start]);
         let after_prefix = match_start + prefix.len();
         let name_end_rel = content[after_prefix..]
@@ -453,6 +468,28 @@ mod tests {
         assert_eq!(recents.last().unwrap(), &PathBuf::from("/tmp/文档2.md"));
         clear_recents_in(&dir);
         assert!(load_recents_in(&dir).is_empty());
+    }
+
+    #[test]
+    fn migrate_temp_assets_handles_backslash_separators() {
+        // Windows 形态的反斜杠分隔链接也要能匹配迁移（跨平台 Batch 4），
+        // 此用例在 Linux 上同样成立：前缀的 `\` 变体按字面匹配
+        let root = temp_dir("migrate-bs");
+        let temp_assets = root.join("nextmd-assets");
+        fs::create_dir_all(&temp_assets).unwrap();
+        fs::write(temp_assets.join("paste-9.png"), b"png").unwrap();
+
+        let doc_dir = root.join("notes");
+        fs::create_dir_all(&doc_dir).unwrap();
+        let doc_path = doc_dir.join("note.md");
+        let input = format!("# 标题\n\n![]({}\\paste-9.png)\n", temp_assets.display());
+
+        let migrated = migrate_temp_assets_with_temp_root(&root, &doc_path, &input);
+        assert_eq!(migrated, "# 标题\n\n![](assets/paste-9.png)\n");
+        assert!(
+            !temp_assets.join("paste-9.png").exists(),
+            "临时图片应当已移走"
+        );
     }
 
     #[test]
