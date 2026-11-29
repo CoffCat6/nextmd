@@ -464,6 +464,12 @@ pub(super) fn build_quote_card(
     } else {
         hsla_alpha(theme.overlay, if dark { 0.22 } else { 0.16 })
     };
+    // 嵌套引用：按最深层级逐级右移绘制竖条（同色不同位形成嵌套层次）
+    let max_depth = if callout.is_none() {
+        quote_block_depth(block_text).max(1)
+    } else {
+        1
+    };
     let card_bounds = Bounds::new(
         point(bounds.origin.x + px(4.), top),
         size((bounds.size.width - px(4.)).max(px(20.)), h),
@@ -482,12 +488,18 @@ pub(super) fn build_quote_card(
     } else {
         rgba(theme.quote_bar).into()
     };
-    let mut bar = fill(
-        Bounds::new(point(bounds.origin.x + px(6.), top), size(bar_w, h)),
-        bar_color,
-    );
-    bar.corner_radii = (2.0).into();
-    overlays.push(bar);
+    // 外层竖条先画，内层逐级右移 14px 形成嵌套层次
+    for level in 0..max_depth {
+        let mut bar = fill(
+            Bounds::new(
+                point(bounds.origin.x + px(6.) + px(level as f32 * 14.0), top),
+                size(bar_w, h),
+            ),
+            bar_color,
+        );
+        bar.corner_radii = (2.0).into();
+        overlays.push(bar);
+    }
 }
 
 /// 构建优雅分隔线（圆角细线 + 居中点缀微标，编辑器与预览栏共用）。
@@ -520,17 +532,51 @@ pub(super) fn build_thematic_break_quads(
 }
 
 /// 计算图片显示总高（含 Alt 图题预留高度），供 `rebuild_heights` 与 `prepaint_image_block` 严格一致。
+/// 按自然尺寸 + 可选尺寸标注计算显示尺寸：显式宽/高缺省侧按原图比例补齐，
+/// 显式值超出可用宽度时整体等比收缩（无标注时保持自适应缩放）。
+pub(super) fn image_display_size(
+    src_w: u32,
+    src_h: u32,
+    size: Option<ImageSize>,
+    avail_width: f32,
+) -> (f32, f32) {
+    let natural_w = src_w.max(1) as f32;
+    let natural_h = src_h.max(1) as f32;
+    let (mut w, mut h) = match size {
+        None => {
+            let scale = (avail_width / natural_w).min(320.0 / natural_h).min(1.0);
+            (natural_w * scale, natural_h * scale)
+        }
+        Some(ImageSize { width, height }) => {
+            match (width.map(|v| v as f32), height.map(|v| v as f32)) {
+                (Some(w), Some(h)) => (w, h),
+                (Some(w), None) => (w, w * natural_h / natural_w),
+                (None, Some(h)) => (h * natural_w / natural_h, h),
+                (None, None) => {
+                    let scale = (avail_width / natural_w).min(320.0 / natural_h).min(1.0);
+                    (natural_w * scale, natural_h * scale)
+                }
+            }
+        }
+    };
+    let max_w = avail_width.max(60.0);
+    if w > max_w {
+        h *= max_w / w;
+        w = max_w;
+    }
+    (w, h.max(1.0))
+}
+
 pub(super) fn image_block_display_height(
     src_w: u32,
     src_h: u32,
     avail_width: f32,
     alt: &str,
+    size: Option<ImageSize>,
 ) -> (f32, f32) {
     let avail = (avail_width - 12.0).max(60.0);
-    let scale = (avail / src_w.max(1) as f32)
-        .min(320.0 / src_h.max(1) as f32)
-        .min(1.0);
-    let disp_h = src_h as f32 * scale;
+    // image_display_size：无标注时自带 320px 高度上限；有标注时尊重用户显式尺寸
+    let (_disp_w, disp_h) = image_display_size(src_w, src_h, size, avail);
     let caption_h = if alt.trim().is_empty() { 0.0 } else { 20.0 };
     (disp_h, caption_h)
 }
@@ -540,6 +586,7 @@ pub(super) fn image_block_display_height(
 pub(super) fn prepaint_image_block(
     alt: &str,
     url: &str,
+    img_size: Option<ImageSize>,
     doc_dir: Option<&Path>,
     bounds: Bounds<Pixels>,
     y: Pixels,
@@ -555,13 +602,10 @@ pub(super) fn prepaint_image_block(
     let img_key = resolve_image_url(url, doc_dir);
     match image_cache.get(&img_key) {
         Some(Some((render_image, src_w, src_h))) => {
-            let avail = f32::from(bounds.size.width);
-            let avail_inner = (avail - 12.0).max(60.0);
-            let scale = (avail_inner / (*src_w).max(1) as f32)
-                .min(320.0 / (*src_h).max(1) as f32)
-                .min(1.0);
-            let disp_w = px(*src_w as f32 * scale);
-            let disp_h = px(*src_h as f32 * scale);
+            let avail_inner = (f32::from(bounds.size.width) - 12.0).max(60.0);
+            let (w, h) = image_display_size(*src_w, *src_h, img_size, avail_inner);
+            let disp_w = px(w);
+            let disp_h = px(h);
             let origin = point(bounds.origin.x + px(6.), y);
             let img_bounds = Bounds::new(origin, size(disp_w, disp_h));
 
@@ -788,6 +832,9 @@ pub(super) fn prepaint_table_row(
     math_cache: &MathCache,
     has_math_renderer: bool,
     math_requests: &mut Vec<(String, bool, bool)>,
+    image_cache: &ImageCache,
+    doc_dir: Option<&Path>,
+    image_requests: &mut Vec<String>,
     images: &mut Vec<PaintedImage>,
     window: &mut Window,
 ) -> TableRowPaint {
@@ -865,6 +912,10 @@ pub(super) fn prepaint_table_row(
                     &rendered_cell.text,
                     &rendered_cell.spans,
                     &rendered_cell.inline_maths,
+                    &rendered_cell.inline_images,
+                    image_cache,
+                    doc_dir,
+                    image_requests,
                     None,
                     0,
                     cell_font_size,
@@ -914,6 +965,23 @@ pub(super) fn prepaint_table_row(
                         1.35,
                         images,
                         None,
+                    );
+                }
+                if !prepared.placed_images.is_empty()
+                    && let Some(w_cell) = shaped.as_ref()
+                {
+                    let align_shift = match text_align {
+                        TextAlign::Center => (cell_w - w_cell.width()).max(px(0.)) * 0.5,
+                        TextAlign::Right => (cell_w - w_cell.width()).max(px(0.)),
+                        TextAlign::Left => px(0.),
+                    };
+                    let img_origin = point(text_origin.x + align_shift, text_origin.y);
+                    place_inline_images(
+                        prepared.placed_images,
+                        Some(w_cell),
+                        img_origin,
+                        f32::from(cell_line_h),
+                        images,
                     );
                 }
                 shaped
@@ -1161,7 +1229,8 @@ pub(super) fn prepaint_math_block_line(
     }
 
     let (display, indent_x) = math_block_display_line(raw_line);
-    let (font, color, _) = line_visual(theme, kind.as_ref(), false, base_font.clone(), mono_font);
+    let (font, color, _) =
+        line_visual(theme, kind.as_ref(), false, base_font.clone(), mono_font, 0);
     let origin = point(bounds.origin.x + px(indent_x), y);
     let width = (bounds.size.width - px(indent_x)).max(px(40.));
     let wrapped = shape_plain_styled_line(window, display, font_size, font, color, Some(width));
@@ -1406,12 +1475,22 @@ pub(super) struct PlacedInlineMath {
     pub(super) latex: String,
 }
 
-/// 行内 `$...$` 渲染预处理结果：替换已缓存公式为等宽不换行占位符并重映射跨度/源偏移。
+/// 行内图片排版定位项（NBSP 占位上原地绘制的解码图）。
+pub(super) struct PlacedInlineImage {
+    pub(super) full_off: usize,
+    pub(super) image: Arc<gpui::RenderImage>,
+    pub(super) disp_w: f32,
+    pub(super) disp_h: f32,
+}
+
+/// 行内 `$...$` / 行内图片渲染预处理结果：替换已缓存对象为等宽不换行
+/// 占位符并重映射跨度/源偏移；未就绪对象保留原文（LaTeX / alt）兜底。
 pub(super) struct PreparedInlineMathLine {
     pub(super) content: String,
     pub(super) spans: Vec<InlineSpan>,
     pub(super) map: Option<Vec<u32>>,
     pub(super) placed: Vec<PlacedInlineMath>,
+    pub(super) placed_images: Vec<PlacedInlineImage>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1419,6 +1498,10 @@ pub(super) fn prepare_rendered_line_with_inline_math(
     content: &str,
     spans: &[InlineSpan],
     line_maths: &[(Range<usize>, String)],
+    line_images: &[(Range<usize>, String)],
+    image_cache: &ImageCache,
+    doc_dir: Option<&Path>,
+    image_requests: &mut Vec<String>,
     row_map: Option<&[u32]>,
     prefix_len: usize,
     font_size: Pixels,
@@ -1429,27 +1512,46 @@ pub(super) fn prepare_rendered_line_with_inline_math(
     math_requests: &mut Vec<(String, bool, bool)>,
     window: &mut Window,
 ) -> PreparedInlineMathLine {
-    if line_maths.is_empty() {
+    if line_maths.is_empty() && line_images.is_empty() {
         return PreparedInlineMathLine {
             content: content.to_string(),
             spans: spans.to_vec(),
             map: row_map.map(|m| m.to_vec()),
             placed: Vec::new(),
+            placed_images: Vec::new(),
         };
     }
+
+    // 公式与图片按渲染字节起点合并遍历（两类区间互不重叠，各自有序）
+    let mut order: Vec<(usize, bool)> = line_maths
+        .iter()
+        .map(|(r, _)| (r.start, true))
+        .chain(line_images.iter().map(|(r, _)| (r.start, false)))
+        .collect();
+    order.sort_by_key(|&(start, _)| start);
+    let mut maths = line_maths.iter();
+    let mut images = line_images.iter();
 
     let mut nbsp_w_cache: Option<f32> = None;
     let mut out_text = String::with_capacity(content.len() + 16);
     let mut out_map = row_map.map(|m| Vec::with_capacity(m.len() + 16));
     let mut remap = vec![0usize; content.len() + 1];
     let mut placed = Vec::new();
+    let mut placed_images = Vec::new();
     let mut cursor = 0usize;
 
-    for (m_range, latex) in line_maths {
+    for (_, is_math) in order {
+        let (m_range, latex, url) = if is_math {
+            let (r, latex) = maths.next().expect("order 与 maths 序列一致");
+            (r.clone(), Some(latex.clone()), None)
+        } else {
+            let (r, url) = images.next().expect("order 与 images 序列一致");
+            (r.clone(), None, Some(url.clone()))
+        };
         if m_range.start < cursor || m_range.end > content.len() || m_range.start >= m_range.end {
             continue;
         }
-        // 复制公式前的普通字符并建立 1:1 偏移映射
+        // 复制公式/图片前的普通字符并建立 1:1 偏移映射
         let before = &content[cursor..m_range.start];
         let base_out = out_text.len();
         for (i, slot) in remap
@@ -1465,43 +1567,75 @@ pub(super) fn prepare_rendered_line_with_inline_math(
             om.extend_from_slice(&rm[cursor..m_range.start]);
         }
 
-        match math_cache.get(&(latex.clone(), dark, true)) {
-            Some(Some((img, pw, ph))) => {
-                let nbsp_w = *nbsp_w_cache.get_or_insert_with(|| {
-                    let run = [TextRun {
-                        len: "\u{00A0}".len(),
-                        font: font.clone(),
-                        color: gpui::transparent_black(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }];
-                    let shaped = window.text_system().shape_line(
-                        SharedString::from("\u{00A0}"),
-                        font_size,
-                        &run,
-                        None,
-                    );
-                    f32::from(shaped.width).max(2.0)
-                });
-                let natural_w = (*pw as f32) * 0.5;
-                let natural_h = (*ph as f32) * 0.5;
-                let max_h = (f32::from(font_size) * 1.45).max(14.0);
-                let scale = if natural_h > max_h {
-                    max_h / natural_h
-                } else {
-                    1.0
-                };
-                let disp_w = (natural_w * scale).max(6.0);
-                let disp_h = (natural_h * scale).max(6.0);
-                let count = ((disp_w + 2.0) / nbsp_w).ceil().clamp(1.0, 120.0) as usize;
-                let placeholder = "\u{00A0}".repeat(count);
-
-                let new_start = out_text.len();
-                for r in remap.iter_mut().take(m_range.end).skip(m_range.start) {
-                    *r = new_start;
+        // 公式：缓存命中则替换为 NBSP 占位（宽 = 渲染宽），未命中保留 LaTeX 兜底；
+        // 图片：同管线，缓存命中替换 alt 文本，未命中/失败保留 alt 并请求后台解码
+        let mut replaced: Option<(Arc<gpui::RenderImage>, f32, f32)> = None;
+        match (latex.as_deref(), url.as_deref()) {
+            (Some(latex), _) => match math_cache.get(&(latex.to_string(), dark, true)) {
+                Some(Some((img, pw, ph))) => {
+                    replaced = Some((img.clone(), (*pw as f32) * 0.5, (*ph as f32) * 0.5));
                 }
-                out_text.push_str(&placeholder);
+                _ => {
+                    if !math_cache.contains_key(&(latex.to_string(), dark, true))
+                        && has_math_renderer
+                    {
+                        math_requests.push((latex.to_string(), dark, true));
+                    }
+                }
+            },
+            (_, Some(url)) => {
+                let key = resolve_image_url(url, doc_dir);
+                match image_cache.get(&key) {
+                    Some(Some((img, w, h))) => {
+                        replaced = Some((img.clone(), *w as f32, *h as f32));
+                    }
+                    _ => {
+                        // 未解码（None）→ 请求后台解码；解码失败（Some(None)）→ 保留 alt 兜底
+                        if !image_cache.contains_key(&key) {
+                            image_requests.push(key);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if let Some((img, natural_w, natural_h)) = replaced {
+            let nbsp_w = *nbsp_w_cache.get_or_insert_with(|| {
+                let run = [TextRun {
+                    len: "\u{00A0}".len(),
+                    font: font.clone(),
+                    color: gpui::transparent_black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                let shaped = window.text_system().shape_line(
+                    SharedString::from("\u{00A0}"),
+                    font_size,
+                    &run,
+                    None,
+                );
+                f32::from(shaped.width).max(2.0)
+            });
+            let max_h = (f32::from(font_size) * 1.45).max(14.0);
+            let scale = if natural_h > max_h {
+                max_h / natural_h
+            } else {
+                1.0
+            };
+            let disp_w = ((natural_w * scale).max(6.0)).min(nbsp_w * 120.0);
+            let disp_h = (natural_h * scale).max(6.0);
+            let count = ((disp_w + 2.0) / nbsp_w).ceil().clamp(1.0, 120.0) as usize;
+            let placeholder = "\u{00A0}".repeat(count);
+
+            let new_start = out_text.len();
+            for r in remap.iter_mut().take(m_range.end).skip(m_range.start) {
+                *r = new_start;
+            }
+            out_text.push_str(&placeholder);
+
+            if let Some(latex) = latex.filter(|l| !l.is_empty()) {
                 let src_rel_range = row_map
                     .and_then(|rm| rm.get(m_range.start).copied())
                     .map(|s| {
@@ -1515,41 +1649,46 @@ pub(super) fn prepare_rendered_line_with_inline_math(
                     disp_w,
                     disp_h,
                     src_rel_range,
-                    latex: latex.clone(),
+                    latex,
                 });
+            }
+            if url.is_some() {
+                placed_images.push(PlacedInlineImage {
+                    full_off: prefix_len + new_start,
+                    image: img.clone(),
+                    disp_w,
+                    disp_h,
+                });
+            }
 
-                if let (Some(om), Some(rm)) = (out_map.as_mut(), row_map) {
-                    let src_slice = &rm[m_range.start..m_range.end];
-                    let placeholder_bytes = placeholder.len();
-                    for b in 0..placeholder_bytes {
-                        let mapped = if src_slice.is_empty() {
-                            0
-                        } else {
-                            let idx = (b * src_slice.len()) / placeholder_bytes;
-                            src_slice[idx.min(src_slice.len() - 1)]
-                        };
-                        om.push(mapped);
-                    }
+            if let (Some(om), Some(rm)) = (out_map.as_mut(), row_map) {
+                let src_slice = &rm[m_range.start..m_range.end];
+                let placeholder_bytes = placeholder.len();
+                for b in 0..placeholder_bytes {
+                    let mapped = if src_slice.is_empty() {
+                        0
+                    } else {
+                        let idx = (b * src_slice.len()) / placeholder_bytes;
+                        src_slice[idx.min(src_slice.len() - 1)]
+                    };
+                    om.push(mapped);
                 }
             }
-            state => {
-                if state.is_none() && has_math_renderer {
-                    math_requests.push((latex.clone(), dark, true));
-                }
-                let seg = &content[m_range.clone()];
-                let seg_base = out_text.len();
-                for (i, slot) in remap
-                    .iter_mut()
-                    .enumerate()
-                    .take(m_range.end)
-                    .skip(m_range.start)
-                {
-                    *slot = seg_base + (i - m_range.start);
-                }
-                out_text.push_str(seg);
-                if let (Some(om), Some(rm)) = (out_map.as_mut(), row_map) {
-                    om.extend_from_slice(&rm[m_range.clone()]);
-                }
+        } else {
+            // 兜底：保留原文（LaTeX / alt 文本），映射 1:1 平移
+            let seg = &content[m_range.clone()];
+            let seg_base = out_text.len();
+            for (i, slot) in remap
+                .iter_mut()
+                .enumerate()
+                .take(m_range.end)
+                .skip(m_range.start)
+            {
+                *slot = seg_base + (i - m_range.start);
+            }
+            out_text.push_str(seg);
+            if let (Some(om), Some(rm)) = (out_map.as_mut(), row_map) {
+                om.extend_from_slice(&rm[m_range.clone()]);
             }
         }
         cursor = m_range.end;
@@ -1588,6 +1727,7 @@ pub(super) fn prepare_rendered_line_with_inline_math(
         spans: new_spans,
         map: out_map,
         placed,
+        placed_images,
     }
 }
 
@@ -1655,6 +1795,116 @@ pub(super) fn place_inline_math_images(
     }
 }
 
+/// 行内图片定位绘制：NBSP 占位处原地绘制解码图（与行内公式同一管线，行内垂直居中）。
+pub(super) fn place_inline_images(
+    placed: Vec<PlacedInlineImage>,
+    wrapped: Option<&WrappedLine>,
+    origin: Point<Pixels>,
+    row_h: f32,
+    images: &mut Vec<PaintedImage>,
+) {
+    let Some(wrapped) = wrapped else {
+        return;
+    };
+    for item in placed {
+        if let Some(pos) = wrapped.position_for_index(item.full_off, px(row_h)) {
+            let y_off = ((row_h - item.disp_h) * 0.5).max(0.0);
+            let bounds = Bounds::new(
+                point(origin.x + pos.x, origin.y + pos.y + px(y_off)),
+                size(px(item.disp_w), px(item.disp_h)),
+            );
+            images.push(PaintedImage {
+                image: item.image,
+                bounds,
+                rounded: true,
+                caption: None,
+            });
+        }
+    }
+}
+
+/// Ghost Text 行塑形：`changed_spans`（相对 ghost 全文的字节区间）覆盖的
+/// 段落以强调色下划线做差异高亮，其余保持灰显斜体。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn shape_ghost_line(
+    window: &mut Window,
+    seg: &str,
+    seg_start: usize,
+    font_size: Pixels,
+    font: gpui::Font,
+    color: gpui::Hsla,
+    accent: gpui::Hsla,
+    changed_spans: &[Range<usize>],
+    wrap_width: Pixels,
+) -> Option<WrappedLine> {
+    let fallback = cached_italic_fallback_for_family(font.family.as_ref());
+    let mut runs = Vec::new();
+    if changed_spans.is_empty() {
+        push_runs_with_italic_fallback(
+            &mut runs,
+            seg,
+            font,
+            color,
+            None,
+            None,
+            None,
+            true,
+            fallback.as_ref(),
+        );
+    } else {
+        // 分段点：段首/尾 + 落在本段内的差异区间端点（转为段内偏移）
+        let mut points: Vec<usize> = [0usize, seg.len()]
+            .into_iter()
+            .chain(changed_spans.iter().flat_map(|r| {
+                [
+                    r.start.saturating_sub(seg_start).min(seg.len()),
+                    r.end.saturating_sub(seg_start).min(seg.len()),
+                ]
+            }))
+            .collect();
+        points.sort_unstable();
+        points.dedup();
+        for pair in points.windows(2) {
+            let (s, e) = (pair[0], pair[1]);
+            if s >= e {
+                continue;
+            }
+            let covered = changed_spans.iter().any(|r| {
+                let rs = r.start.saturating_sub(seg_start);
+                let re = r.end.saturating_sub(seg_start);
+                s >= rs && s < re
+            });
+            let underline = covered.then(|| gpui::UnderlineStyle {
+                thickness: px(1.5),
+                color: Some(accent),
+                wavy: false,
+            });
+            push_runs_with_italic_fallback(
+                &mut runs,
+                &seg[s..e],
+                font.clone(),
+                color,
+                None,
+                underline,
+                None,
+                true,
+                fallback.as_ref(),
+            );
+        }
+    }
+    window
+        .text_system()
+        .shape_text(
+            SharedString::from(seg.to_string()),
+            font_size,
+            &runs,
+            Some(wrap_width),
+            None,
+        )
+        .ok()
+        .and_then(|lines| lines.into_iter().next())
+}
+
 /// 用指定字体/颜色/换行宽度塑形单行文本，供 Ghost Text 与数学块等共享。
 pub(super) fn shape_plain_styled_line(
     window: &mut Window,
@@ -1687,10 +1937,33 @@ pub(super) fn shape_plain_styled_line(
         .and_then(|lines| lines.into_iter().next())
 }
 
-/// 行缩进（像素）。
-pub(super) fn block_indent(kind: Option<&BlockKind>, is_source: bool) -> f32 {
+/// 源文本行的引用嵌套深度：行首（允许空白）连续 `>` 的层数（`>> x` → 2）。
+pub(super) fn quote_depth_of_line(line: &str) -> u8 {
+    let mut depth = 0u8;
+    for c in line.trim_start().chars() {
+        match c {
+            '>' => depth = depth.saturating_add(1),
+            ' ' | '\t' => {}
+            _ => break,
+        }
+    }
+    depth.max(1)
+}
+
+/// 块文本的最大引用深度（嵌套竖条与卡片缩进按最深层绘制）。
+pub(super) fn quote_block_depth(block_text: &str) -> u8 {
+    block_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(quote_depth_of_line)
+        .max()
+        .unwrap_or(1)
+}
+
+/// 行缩进（像素）。`quote_depth` 仅对 Quote 块生效（嵌套层递增缩进）。
+pub(super) fn block_indent(kind: Option<&BlockKind>, is_source: bool, quote_depth: u8) -> f32 {
     match kind {
-        Some(BlockKind::Quote) => 20.,
+        Some(BlockKind::Quote) => 20. + (quote_depth.saturating_sub(1) as f32) * 14.,
         Some(BlockKind::CodeBlock { .. }) => 16.,
         Some(BlockKind::MathBlock) => 16.,
         // 渲染态任务行文字要给勾选框让位
@@ -1711,6 +1984,7 @@ pub(super) fn line_visual(
     _is_active: bool,
     base_font: gpui::Font,
     mono_font: &str,
+    quote_depth: u8,
 ) -> (gpui::Font, gpui::Hsla, f32) {
     let default_fg: gpui::Hsla = rgb(theme.fg).into();
     match kind {
@@ -1722,7 +1996,11 @@ pub(super) fn line_visual(
         Some(BlockKind::Quote) => {
             let mut font = base_font;
             font.style = gpui::FontStyle::Italic;
-            (font, rgb(theme.muted).into(), 20.)
+            (
+                font,
+                rgb(theme.muted).into(),
+                20. + (quote_depth.saturating_sub(1) as f32) * 14.,
+            )
         }
         Some(BlockKind::CodeBlock { .. }) => {
             let mut font = base_font;

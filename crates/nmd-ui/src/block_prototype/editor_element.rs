@@ -119,7 +119,12 @@ pub(super) fn line_visual_count_with_code_wrap(
         return 1;
     }
     let font_size = f32::from(block_font_size(&block.kind, px(base_size)));
-    let indent = block_indent(Some(&block.kind), false);
+    let quote_depth = if matches!(block.kind, BlockKind::Quote) {
+        quote_depth_of_line(&text)
+    } else {
+        0
+    };
+    let indent = block_indent(Some(&block.kind), false, quote_depth);
     let wrap_width = (content_width - indent).max(40.0);
     let mut est_w = 0.0f32;
     for ch in text.chars() {
@@ -134,6 +139,55 @@ pub(super) fn line_visual_count_with_code_wrap(
     } else {
         ((est_w / wrap_width).ceil() as u32).max(1)
     }
+}
+
+/// 计算折叠标题节的隐藏行集合：每个被折叠的标题块，隐藏其后所有行
+/// （含块间空行），直到下一个级别不深于它的标题块之前。
+/// 活动光标所在折叠区间自动排除——光标进入即展开（Obsidian 行为）。
+pub(super) fn fold_hidden_lines(
+    doc: &Document,
+    folded: &HashSet<usize>,
+    active_line: Option<usize>,
+) -> HashSet<usize> {
+    let mut hidden = HashSet::new();
+    if folded.is_empty() {
+        return hidden;
+    }
+    let blocks = doc.blocks();
+    let line_count = doc.line_count();
+    for (index, block) in blocks.iter().enumerate() {
+        let level = match block.kind {
+            BlockKind::Heading { level } => level,
+            _ => continue,
+        };
+        if !folded.contains(&block.start) {
+            continue;
+        }
+        let heading_last_line = doc.line_of(block.end.saturating_sub(1).max(block.start));
+        let first_hidden = heading_last_line + 1;
+        let end_hidden = blocks
+            .iter()
+            .skip(index + 1)
+            .find_map(|b| match &b.kind {
+                BlockKind::Heading { level: l2 } if *l2 <= level => {
+                    Some(doc.line_of(b.start.saturating_sub(1).max(b.start)))
+                }
+                _ => None,
+            })
+            .map_or(line_count.saturating_sub(1), |l| l.saturating_sub(1));
+        if first_hidden > end_hidden {
+            continue;
+        }
+        if let Some(al) = active_line
+            && (first_hidden..=end_hidden).contains(&al)
+        {
+            continue; // 光标在折叠区内：本帧保持展开
+        }
+        for line in first_hidden..=end_hidden {
+            hidden.insert(line);
+        }
+    }
+    hidden
 }
 
 /// 行高表：行高、前缀和、每块行跨、总高（编辑/字号/图片/宽度变化时重建）。
@@ -161,6 +215,7 @@ pub(super) fn rebuild_heights(
     active_block: Option<usize>,
     hide_code_fences: bool,
     line_height: f32,
+    hidden_lines: &HashSet<usize>,
 ) -> HeightTable {
     let lh_scale = line_height.max(1.0);
     let line_count = doc.line_count();
@@ -261,12 +316,13 @@ pub(super) fn rebuild_heights(
             }
         }
 
-        if let BlockKind::Image { alt, url } = &block.kind {
+        if let BlockKind::Image { alt, url, size } = &block.kind {
             let key = resolve_image_url(url, doc_dir);
             let h = image_cache.get(&key).and_then(|c| c.as_ref()).map_or(
                 font * lh_scale,
                 |(_, w, h)| {
-                    let (disp_h, caption_h) = image_block_display_height(*w, *h, avail_width, alt);
+                    let (disp_h, caption_h) =
+                        image_block_display_height(*w, *h, avail_width, alt, *size);
                     disp_h + caption_h
                 },
             );
@@ -304,6 +360,14 @@ pub(super) fn rebuild_heights(
     }
     for line in cursor..line_count {
         heights[line] = counts.get(line).copied().unwrap_or(1) as f32 * blank_pitch;
+    }
+    // 折叠隐藏行：高度归零（前缀和由此坍缩，prepaint 跳过这些行不生成条目）
+    if !hidden_lines.is_empty() {
+        for &line in hidden_lines {
+            if line < line_count {
+                heights[line] = 0.0;
+            }
+        }
     }
     let mut prefix = Vec::with_capacity(line_count + 1);
     let mut acc = 0.0f32;
@@ -365,8 +429,14 @@ pub(super) struct RenderedRowInfo {
     pub(super) map: Vec<u32>,
 }
 
-/// 渲染态单行描述：`(内容, 行内跨度, 行首相对块起点的偏移, 行内 `$...$` 公式区间)`。
-pub(super) type RenderedBlockLine = (String, Vec<InlineSpan>, usize, Vec<(Range<usize>, String)>);
+/// 渲染态单行描述：`(内容, 行内跨度, 行首相对块起点的偏移, 行内 `$...$` 公式区间, 行内图片区间)`。
+pub(super) type RenderedBlockLine = (
+    String,
+    Vec<InlineSpan>,
+    usize,
+    Vec<(Range<usize>, String)>,
+    Vec<(Range<usize>, String)>,
+);
 
 /// 当前块的渲染态行（每帧每块构建一次，替代旧每行 O(块行数) 重切分）。
 pub(super) struct RenderedBlock {
@@ -379,6 +449,7 @@ pub(super) fn build_rendered_block(
     text: &str,
     spans: &[InlineSpan],
     inline_maths: &[(Range<usize>, String)],
+    inline_images: &[(Range<usize>, String)],
 ) -> RenderedBlock {
     let mut lines = Vec::new();
     let mut offset = 0usize;
@@ -390,7 +461,18 @@ pub(super) fn build_rendered_block(
             .filter(|(r, _)| r.start >= offset && r.end <= end)
             .map(|(r, latex)| ((r.start - offset)..(r.end - offset), latex.clone()))
             .collect();
-        lines.push((line.to_string(), line_spans, offset, line_maths));
+        let line_images = inline_images
+            .iter()
+            .filter(|(r, _)| r.start >= offset && r.end <= end)
+            .map(|(r, url)| ((r.start - offset)..(r.end - offset), url.clone()))
+            .collect();
+        lines.push((
+            line.to_string(),
+            line_spans,
+            offset,
+            line_maths,
+            line_images,
+        ));
         offset = end + 1; // 跳过 '\n'
     }
     RenderedBlock { index, lines }
@@ -597,7 +679,7 @@ impl Element for BlocksElement {
             let all_source = preview_mode || view.source_mode;
             let matches = &view.matches;
             let match_index = view.match_index;
-            let theme = theme_for_mode(view.settings.theme_mode, window.appearance());
+            let theme = theme_for_settings(&view.settings, window.appearance());
             let mono_font = view.settings.mono_font.clone();
             let line_height = view.settings.line_height.max(1.0);
             let focus_mode = view.settings.focus_mode;
@@ -664,6 +746,10 @@ impl Element for BlocksElement {
             let mut pending_code: Option<(CodeRunsKey, Vec<Vec<TextRun>>)> = None;
 
             for line in first_line..last_line {
+                // 折叠隐藏行（高度 0）：不生成条目，不绘制
+                if heights.get(line).is_some_and(|&h| h <= 0.0) {
+                    continue;
+                }
                 let line_start = doc.line_start(line);
                 let line_end = doc.line_end(line);
                 let block = doc.block_at(line_start);
@@ -742,12 +828,16 @@ impl Element for BlocksElement {
                                 )
                             })
                             .unwrap_or_default();
+                        let quote_depth = matches!(kind.as_ref(), Some(BlockKind::Quote))
+                            .then(|| quote_depth_of_line(&text))
+                            .unwrap_or(0);
                         let (font, color, _indent) = line_visual(
                             &theme,
                             kind.as_ref(),
                             is_active,
                             base_font.clone(),
                             &mono_font,
+                            quote_depth,
                         );
                         let runs =
                             runs_from_spans(&theme, &text, &spans, font, color, 0, &mono_font);
@@ -757,7 +847,10 @@ impl Element for BlocksElement {
                         }
                         runs
                     };
-                    let indent = block_indent(kind.as_ref(), true);
+                    let quote_depth = matches!(kind.as_ref(), Some(BlockKind::Quote))
+                        .then(|| quote_depth_of_line(&text))
+                        .unwrap_or(0);
+                    let indent = block_indent(kind.as_ref(), true, quote_depth);
                     let origin = point(bounds.origin.x + px(indent), y);
                     let width = bounds.size.width - px(indent);
                     let hide_this_fence = if is_code {
@@ -888,6 +981,9 @@ impl Element for BlocksElement {
                                 math_cache,
                                 has_math_renderer,
                                 &mut math_requests,
+                                image_cache,
+                                doc_dir.as_deref(),
+                                &mut image_requests,
                                 &mut images,
                                 window,
                             );
@@ -1078,12 +1174,13 @@ impl Element for BlocksElement {
                         });
                         continue;
                     }
-                    Some(BlockKind::Image { alt, url }) => {
+                    Some(BlockKind::Image { alt, url, size }) => {
                         let img_before = images.len();
                         // 图片渲染态：缓存命中画圆角图+图题；未加载/失败 → 占位行 + 异步解码
                         wrapped = prepaint_image_block(
                             alt,
                             url,
+                            *size,
                             doc_dir.as_deref(),
                             bounds,
                             y,
@@ -1212,6 +1309,7 @@ impl Element for BlocksElement {
                                     &entry.rendered.text,
                                     &entry.rendered.spans,
                                     &entry.rendered.inline_maths,
+                                    &entry.rendered.inline_images,
                                 )
                             } else {
                                 let parsed = parse_inline(&doc.block_text(index)).1;
@@ -1229,6 +1327,7 @@ impl Element for BlocksElement {
                                     &parsed.text,
                                     &parsed.spans,
                                     &parsed.inline_maths,
+                                    &parsed.inline_images,
                                 )
                             };
                             rendered_block = Some(inline);
@@ -1240,7 +1339,7 @@ impl Element for BlocksElement {
                                 && line_in_block == 0;
                         if let Some(rb) = rendered_block.as_ref()
                             && (rb.lines.len() == source_count || is_setext_first)
-                            && let Some((content, spans, line_off, line_maths)) =
+                            && let Some((content, spans, line_off, line_maths, line_images)) =
                                 rb.lines.get(line_in_block)
                         {
                             // 本帧新解析（缓存未命中）时从 rendered_updates 取映射
@@ -1264,12 +1363,16 @@ impl Element for BlocksElement {
                                         .to_vec()
                                 });
                             let raw_map = cached_map.or(fresh_map);
+                            let quote_depth = matches!(kind.as_ref(), Some(BlockKind::Quote))
+                                .then(|| quote_depth_of_line(&doc.text_slice(line_start..line_end)))
+                                .unwrap_or(0);
                             let (font, color, indent) = line_visual(
                                 &theme,
                                 kind.as_ref(),
                                 false,
                                 base_font.clone(),
                                 &mono_font,
+                                quote_depth,
                             );
                             let origin = point(bounds.origin.x + px(indent), y);
                             let width = bounds.size.width - px(indent);
@@ -1278,6 +1381,10 @@ impl Element for BlocksElement {
                                 content,
                                 spans,
                                 line_maths,
+                                line_images,
+                                image_cache,
+                                doc_dir.as_deref(),
+                                &mut image_requests,
                                 raw_map.as_deref(),
                                 prefix_text.len(),
                                 font_size,
@@ -1328,6 +1435,13 @@ impl Element for BlocksElement {
                                 line_height,
                                 &mut images,
                                 Some(&mut math_boxes),
+                            );
+                            place_inline_images(
+                                prepared.placed_images,
+                                wrapped.as_ref(),
+                                origin,
+                                row_h,
+                                &mut images,
                             );
                             entries.push(LineEntry {
                                 wrapped,
@@ -1691,18 +1805,26 @@ impl Element for BlocksElement {
                         let mut ghost_font = gpui::font(view.settings.body_font.clone());
                         ghost_font.style = gpui::FontStyle::Italic;
                         let ghost_color: gpui::Hsla = rgb(theme.muted).into();
+                        let ghost_accent: gpui::Hsla = rgb(theme.blue).into();
+                        // 按行塑形；差异高亮区间相对 ghost 全文，行内偏移 = 全文偏移 - 行起点
+                        let mut consumed = 0usize;
                         let shaped: Vec<WrappedLine> = ghost
                             .text
                             .split('\n')
                             .filter_map(|seg| {
+                                let seg_start = consumed;
+                                consumed += seg.len() + 1; // +1 跳过 '\n'
                                 let avail = (bounds.size.width - pos.x).max(px(40.));
-                                shape_plain_styled_line(
+                                shape_ghost_line(
                                     window,
-                                    seg.to_string(),
+                                    seg,
+                                    seg_start,
                                     entry.font_size,
                                     ghost_font.clone(),
                                     ghost_color,
-                                    Some(avail),
+                                    ghost_accent,
+                                    &ghost.changed_spans,
+                                    avail,
                                 )
                             })
                             .collect();

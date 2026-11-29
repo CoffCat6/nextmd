@@ -389,6 +389,20 @@ impl BlockPrototype {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Alt+Click 标题行：切换该节的正文折叠（与大纲面板树折叠联动）
+        if event.modifiers.alt
+            && let Some(line) = self.hit_line(event.position)
+        {
+            let line_start = self.doc.line_start(line);
+            if let Some(index) = self.doc.block_at(line_start)
+                && matches!(self.doc.block(index).kind, BlockKind::Heading { .. })
+            {
+                let block_start = self.doc.block(index).start;
+                self.toggle_fold(block_start, cx);
+                window.focus(&self.focus.clone());
+                return;
+            }
+        }
         // 代码块右上角"复制"按钮：一键复制代码主体
         let clicked_code_copy = self
             .hit_test

@@ -159,6 +159,44 @@ fn clear_recents_in(dir: &Path) {
 }
 
 // ---------------------------------------------------------------------------
+// 搜索历史（查找替换 ↑/↓ 循环，跨会话保留）
+// ---------------------------------------------------------------------------
+
+/// 搜索历史文件名（JSON 数组，新在后）。
+const SEARCH_HISTORY_FILE: &str = "search_history.json";
+/// 搜索历史条目上限。
+const SEARCH_HISTORY_CAP: usize = 50;
+
+/// 追加一条查询到搜索历史（去重置顶、截断到上限）。
+pub fn push_search_history(query: &str) -> std::io::Result<()> {
+    push_search_history_in(&cache_dir(), query)
+}
+
+/// 读取搜索历史（旧在前，供 ↑ 循环从最新往回翻）。
+pub fn load_search_history() -> Vec<String> {
+    load_search_history_in(&cache_dir())
+}
+
+fn push_search_history_in(dir: &Path, query: &str) -> std::io::Result<()> {
+    let mut history = load_search_history_in(dir);
+    history.retain(|q| q != query);
+    history.push(query.to_string());
+    if history.len() > SEARCH_HISTORY_CAP {
+        let drop = history.len() - SEARCH_HISTORY_CAP;
+        history.drain(0..drop);
+    }
+    let json = serde_json::to_string(&history).map_err(|e| std::io::Error::other(e.to_string()))?;
+    atomic_write_bytes(&dir.join(SEARCH_HISTORY_FILE), json.as_bytes())
+}
+
+fn load_search_history_in(dir: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(dir.join(SEARCH_HISTORY_FILE)) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
 // 会话恢复与状态记忆（多标签 + 工作区 + 面板 + 窗口几何）
 // ---------------------------------------------------------------------------
 

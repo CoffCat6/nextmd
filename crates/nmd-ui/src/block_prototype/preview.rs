@@ -130,7 +130,7 @@ impl Element for PreviewPane {
         ) = {
             let view = self.view.read(cx);
             let doc = &view.doc;
-            let theme = theme_for_mode(view.settings.theme_mode, window.appearance());
+            let theme = theme_for_settings(&view.settings, window.appearance());
             let mono_font = view.settings.mono_font.clone();
             let line_height = view.settings.line_height.max(1.0);
             let doc_dir = view
@@ -181,6 +181,10 @@ impl Element for PreviewPane {
             let mut pending_code: Option<(CodeRunsKey, Vec<Vec<TextRun>>)> = None;
 
             for line in first_line..last_line {
+                // 折叠隐藏行（高度 0）：不生成条目，不绘制
+                if heights.get(line).is_some_and(|&h| h <= 0.0) {
+                    continue;
+                }
                 let line_start = doc.line_start(line);
                 let line_end = doc.line_end(line);
                 let block = doc.block_at(line_start);
@@ -307,15 +311,19 @@ impl Element for PreviewPane {
                             math_cache,
                             has_math_renderer,
                             &mut math_requests,
+                            image_cache,
+                            doc_dir.as_deref(),
+                            &mut image_requests,
                             &mut images,
                             window,
                         ));
                     }
-                    BlockKind::Image { alt, url } => {
+                    BlockKind::Image { alt, url, size } => {
                         if line_in_block == 0 {
                             wrapped = prepaint_image_block(
                                 alt,
                                 url,
+                                *size,
                                 doc_dir.as_deref(),
                                 bounds,
                                 y,
@@ -375,6 +383,7 @@ impl Element for PreviewPane {
                                         &entry.rendered.text,
                                         &entry.rendered.spans,
                                         &entry.rendered.inline_maths,
+                                        &entry.rendered.inline_images,
                                     )
                                 } else {
                                     let parsed = parse_inline(&doc.block_text(index)).1;
@@ -392,20 +401,27 @@ impl Element for PreviewPane {
                                         &parsed.text,
                                         &parsed.spans,
                                         &parsed.inline_maths,
+                                        &parsed.inline_images,
                                     )
                                 };
                                 rendered_block = Some(inline);
                             }
                             if let Some(rb) = rendered_block.as_ref()
-                                && let Some((content, spans, _line_off, line_maths)) =
+                                && let Some((content, spans, _line_off, line_maths, line_images)) =
                                     rb.lines.get(line_in_block)
                             {
+                                let quote_depth = matches!(kind, BlockKind::Quote)
+                                    .then(|| {
+                                        quote_depth_of_line(&doc.text_slice(line_start..line_end))
+                                    })
+                                    .unwrap_or(0);
                                 let (font, color, indent) = line_visual(
                                     &theme,
                                     Some(&kind),
                                     false,
                                     base_font.clone(),
                                     &mono_font,
+                                    quote_depth,
                                 );
                                 let origin = point(bounds.origin.x + px(indent), y);
                                 let width = bounds.size.width - px(indent);
@@ -415,6 +431,10 @@ impl Element for PreviewPane {
                                     content,
                                     spans,
                                     line_maths,
+                                    line_images,
+                                    image_cache,
+                                    doc_dir.as_deref(),
+                                    &mut image_requests,
                                     None,
                                     prefix_text.len(),
                                     font_size,
@@ -456,6 +476,13 @@ impl Element for PreviewPane {
                                     line_height,
                                     &mut images,
                                     None,
+                                );
+                                place_inline_images(
+                                    prepared.placed_images,
+                                    wrapped.as_ref(),
+                                    origin,
+                                    row_h,
+                                    &mut images,
                                 );
 
                                 // 任务列表勾选框（首行；按层级缩进对齐）
@@ -503,7 +530,7 @@ impl Element for PreviewPane {
                 }
 
                 let indent = if matches!(kind, BlockKind::CodeBlock { .. }) {
-                    block_indent(Some(&kind), true)
+                    block_indent(Some(&kind), true, 0)
                 } else {
                     0.
                 };

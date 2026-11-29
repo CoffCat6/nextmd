@@ -124,6 +124,9 @@ pub struct RenderedInline {
     pub source_map: Vec<u32>,
     /// 行内公式跨度（区间相对 `text`，对应原始 LaTeX 源码）。
     pub inline_maths: Vec<(Range<usize>, String)>,
+    /// 行内图片跨度（区间相对 `text`，当前为 alt 文本占位；UI 用同尺寸
+    /// 占位替换后原地绘制图片，与行内公式同一管线）。
+    pub inline_images: Vec<(Range<usize>, String)>,
 }
 
 impl RenderedInline {
@@ -138,6 +141,8 @@ pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
     let mut source_spans = Vec::new();
     let mut rendered = RenderedInline::default();
     let mut stack: Vec<InlineStyle> = vec![InlineStyle::default()];
+    // 行内图片栈：(url, alt 文本在渲染文本中的起始字节)。End(Image) 时收口
+    let mut image_stack: Vec<(String, usize)> = Vec::new();
 
     let options = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -174,8 +179,48 @@ pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
                         style: *stack.last().unwrap(),
                     });
                 }
+                Tag::Image { dest_url, .. } => {
+                    // 图片语法整体按链接色高亮；渲染态 alt 文本作为图片未加载时的兜底显示。
+                    // 行内图片显示高度受行高约束，尺寸标注（=WxH）不适用于行内，剥离还原纯 url
+                    stack.push(stack.last().unwrap().push_style(LINK));
+                    source_spans.push(InlineSpan {
+                        range: range.clone(),
+                        style: *stack.last().unwrap(),
+                    });
+                    let (clean_url, _) = crate::parser::split_image_size(&dest_url);
+                    image_stack.push((clean_url, rendered.text.len()));
+                }
                 _ => {}
             },
+            Event::End(TagEnd::Image) => {
+                source_spans.push(InlineSpan {
+                    range: range.clone(),
+                    style: *stack.last().unwrap(),
+                });
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                if let Some((url, start)) = image_stack.pop() {
+                    let start = start.min(rendered.text.len());
+                    let end = rendered.text.len();
+                    if end == start {
+                        // 空 alt：占一个 NBSP，保证图片有可绘制/可点击的落点
+                        let style = *stack.last().unwrap();
+                        let nb_start = rendered.text.len();
+                        rendered.text.push('\u{00A0}');
+                        rendered.source_map.push(range.start as u32);
+                        rendered.spans.push(InlineSpan {
+                            range: nb_start..rendered.text.len(),
+                            style,
+                        });
+                        rendered
+                            .inline_images
+                            .push((nb_start..rendered.text.len(), url));
+                    } else {
+                        rendered.inline_images.push((start..end, url));
+                    }
+                }
+            }
             Event::End(
                 TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link,
             ) => {
@@ -701,6 +746,36 @@ mod tests {
         let (_, rendered) = parse_inline("> 引言一\n> 引言二");
         assert_eq!(rendered.text, "引言一\n引言二");
         assert_eq!(rendered.lines().count(), 2);
+    }
+
+    #[test]
+    fn inline_image_records_range_and_url() {
+        // 行内图片：渲染文本保留 alt 作为兜底，区间与 url 记录到 inline_images
+        let (_, rendered) = parse_inline("前文 ![截图](assets/pic.png) 后文");
+        assert_eq!(rendered.text, "前文 截图 后文");
+        assert_eq!(rendered.inline_images.len(), 1);
+        let (range, url) = &rendered.inline_images[0];
+        assert_eq!(url, "assets/pic.png");
+        assert_eq!(&rendered.text[range.clone()], "截图");
+        // 区间内字节可映射回源 alt 起点（"!" 之后）
+        let mapped = rendered.source_offset(range.start);
+        assert!(rendered.text.is_empty() || mapped > 0);
+    }
+
+    #[test]
+    fn inline_image_empty_alt_uses_nbsp_placeholder() {
+        let (_, rendered) = parse_inline("看 ![](x.png) 图");
+        assert_eq!(rendered.inline_images.len(), 1);
+        let (range, url) = &rendered.inline_images[0];
+        assert_eq!(url, "x.png");
+        assert_eq!(&rendered.text[range.clone()], "\u{00A0}");
+    }
+
+    #[test]
+    fn inline_images_and_maths_coexist() {
+        let (_, rendered) = parse_inline("![图](a.png) 与 $x^2$ 同段");
+        assert_eq!(rendered.inline_images.len(), 1);
+        assert_eq!(rendered.inline_maths.len(), 1);
     }
 
     #[test]

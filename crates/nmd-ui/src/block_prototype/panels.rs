@@ -13,6 +13,8 @@ pub(super) fn search_bar(
     whole_word: bool,
     use_regex: bool,
     regex_invalid: bool,
+    preserve_case: bool,
+    scope_active: bool,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
     fn small_button(
@@ -109,6 +111,24 @@ pub(super) fn search_bar(
                 this.query_input.read(cx).focus(window);
             }
         }))
+        // 查询框内 ↑/↓ 循环查询历史（替换框或编辑器内不拦截）
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            let query_focused = this.query_input.focus_handle(cx).is_focused(window);
+            if !query_focused {
+                return;
+            }
+            match event.keystroke.key.as_str() {
+                "up" if this.search_open && !this.search_history.is_empty() => {
+                    this.search_history_navigate(true, cx);
+                    cx.stop_propagation();
+                }
+                "down" if this.search_open && !this.search_history.is_empty() => {
+                    this.search_history_navigate(false, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+        }))
         .child(query_input.clone())
         .child(toggle_badge(
             theme,
@@ -129,6 +149,13 @@ pub(super) fn search_bar(
             ".*",
             use_regex,
             BlockPrototype::toggle_search_regex,
+            cx,
+        ))
+        .child(toggle_badge(
+            theme,
+            "⧉ 选区内",
+            scope_active,
+            BlockPrototype::toggle_search_scope,
             cx,
         ))
         .child(
@@ -160,6 +187,13 @@ pub(super) fn search_bar(
             cx,
         ))
         .child(replace_input.clone())
+        .child(toggle_badge(
+            theme,
+            "保大小写",
+            preserve_case,
+            BlockPrototype::toggle_search_preserve_case,
+            cx,
+        ))
         .child(small_button(
             theme,
             "替换",
@@ -1973,6 +2007,7 @@ pub(super) fn outline_tree_view(
                                     if !this.collapsed_outline_headings.remove(&block_start) {
                                         this.collapsed_outline_headings.insert(block_start);
                                     }
+                                    this.fold_version += 1;
                                     cx.notify();
                                 }),
                             )

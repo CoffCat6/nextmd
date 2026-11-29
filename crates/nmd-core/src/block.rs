@@ -22,8 +22,19 @@ pub enum BlockKind {
     ThematicBreak,
     /// GFM 表格（源文本含全部行；单元格在渲染时按列切分）。
     Table { alignments: Vec<TableAlignment> },
-    /// 独立图片行 `![alt](url)`（渲染态加载并绘制本地图片）。
-    Image { alt: String, url: String },
+    /// 独立图片行 `![alt](url)`（渲染态加载并绘制本地图片；size 为可选尺寸标注）。
+    Image {
+        alt: String,
+        url: String,
+        size: Option<ImageSize>,
+    },
+}
+
+/// 图片显示尺寸标注（Typora 语法 `![alt](url =WxH)`；宽高均可省略，缺省按比例补齐）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSize {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 
 /// 表格列对齐（GFM 分隔行 `:---` / `:---:` / `---:`）。

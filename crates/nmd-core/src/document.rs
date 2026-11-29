@@ -167,6 +167,14 @@ impl Document {
         self.text.slice(start..end).to_string()
     }
 
+    /// 从字节偏移 `start` 起取至多 `max_chars` 个字符（字符安全，
+    /// 供 AI 续写截取光标后文等场景；start 须落在字符边界）。
+    pub fn text_after(&self, start: usize, max_chars: usize) -> String {
+        let start_char = self.text.byte_to_char(start);
+        let end_char = (start_char + max_chars).min(self.text.len_chars());
+        self.text.slice(start_char..end_char).to_string()
+    }
+
     // ---- 行访问（光标行级移动的基础） ----
 
     /// offset 所在行号（0 起）。

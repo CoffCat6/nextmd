@@ -12,12 +12,16 @@ use regex::RegexBuilder;
 use crate::history::{CommandKind, History, RopeEdit};
 use crate::selection::Selection;
 
-/// 查找替换选项（大小写敏感、全字匹配、正则表达式）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 查找替换选项（大小写敏感、全字匹配、正则表达式、保留大小写、选区作用域）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchOptions {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub use_regex: bool,
+    /// 替换时按匹配文本的大小写形态适配替换文本（仅非正则模式生效）。
+    pub preserve_case: bool,
+    /// 作用域限制：只匹配完全落在该区间内的命中（选区内查找）。
+    pub scope: Option<Range<usize>>,
 }
 
 impl Default for SearchOptions {
@@ -26,6 +30,8 @@ impl Default for SearchOptions {
             case_sensitive: true,
             whole_word: false,
             use_regex: false,
+            preserve_case: false,
+            scope: None,
         }
     }
 }
@@ -46,6 +52,97 @@ fn is_whole_word(text: &str, start: usize, end: usize) -> bool {
 /// 校验正则表达式语法是否合法（空串视为合法，供查找栏实时标红提示）。
 pub fn is_valid_regex(query: &str) -> bool {
     query.is_empty() || RegexBuilder::new(query).build().is_ok()
+}
+
+/// 把 `\1`..`\9` 形式的反向引用归一为 regex crate 的 `$1`..`$9` 模板语法。
+fn normalize_backrefs(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek() {
+                Some(d @ '1'..='9') => {
+                    out.push('$');
+                    out.push(*d);
+                    chars.next();
+                }
+                Some('\\') => {
+                    out.push('\\');
+                    chars.next();
+                }
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 正则替换模板展开：支持 `$1`..`$9` / `${name}` 与 `\1` 形式反向引用。
+/// `start` 必须是一个匹配的起始偏移（展开该处匹配的捕获组）。
+fn expand_regex_replacement(re: &regex::Regex, template: &str, text: &str, start: usize) -> String {
+    let normalized = normalize_backrefs(template);
+    if let Some(caps) = re.captures_at(text, start)
+        && caps.get(0).is_some_and(|m| m.start() == start)
+    {
+        let mut out = String::new();
+        caps.expand(&normalized, &mut out);
+        return out;
+    }
+    normalized
+}
+
+/// 按匹配文本的大小写形态适配替换文本（保留大小写）：
+/// 全大写 → 全大写；全小写 → 全小写；首字母大写 → 首字母大写；其余原样。
+fn apply_preserve_case(matched: &str, replacement: &str) -> String {
+    if matched.chars().all(|c| !c.is_alphabetic()) {
+        return replacement.to_string();
+    }
+    let has_lower = matched.chars().any(char::is_lowercase);
+    let has_upper = matched.chars().any(char::is_uppercase);
+    if has_upper && !has_lower {
+        replacement.to_uppercase()
+    } else if has_lower && !has_upper {
+        replacement.to_lowercase()
+    } else {
+        // 混合大小写：首字母大写形态（如 "Hello"）
+        let first_upper = matched.chars().next().is_some_and(char::is_uppercase);
+        let rest_lower = matched.chars().skip(1).all(|c| !c.is_uppercase());
+        if first_upper && rest_lower {
+            let mut out = String::with_capacity(replacement.len() + 8);
+            let mut done_first = false;
+            for c in replacement.chars() {
+                if !done_first && c.is_alphabetic() {
+                    out.extend(c.to_uppercase());
+                    done_first = true;
+                } else {
+                    out.extend(c.to_lowercase());
+                }
+            }
+            out
+        } else {
+            replacement.to_string()
+        }
+    }
+}
+
+/// 替换文本定稿：正则 → 捕获组展开；非正则 + 保留大小写 → 形态适配。
+fn finalize_replacement(
+    re: Option<&regex::Regex>,
+    opts: SearchOptions,
+    matched: &str,
+    text: &str,
+    start: usize,
+    replacement: &str,
+) -> String {
+    if let Some(re) = re {
+        expand_regex_replacement(re, replacement, text, start)
+    } else if opts.preserve_case {
+        apply_preserve_case(matched, replacement)
+    } else {
+        replacement.to_string()
+    }
 }
 
 /// 全文所有匹配（升序、不重叠；默认区分大小写）。
@@ -69,7 +166,8 @@ pub fn find_all_with_options(
     )
 }
 
-/// 全文所有匹配（支持大小写、全字匹配、正则表达式）。
+/// 全文所有匹配（支持大小写、全字匹配、正则表达式；scope 限定时只保留
+/// 完全落在作用域区间内的命中）。
 pub fn find_all_with_search(doc: &Document, query: &str, opts: SearchOptions) -> Vec<Range<usize>> {
     if query.is_empty() {
         return Vec::new();
@@ -89,6 +187,7 @@ pub fn find_all_with_search(doc: &Document, query: &str, opts: SearchOptions) ->
                 out.push(m.start()..m.end());
             }
         }
+        apply_scope(&mut out, opts.scope);
         return out;
     }
 
@@ -104,6 +203,7 @@ pub fn find_all_with_search(doc: &Document, query: &str, opts: SearchOptions) ->
                 cursor = start + text[start..].chars().next().map_or(1, char::len_utf8);
             }
         }
+        apply_scope(&mut out, opts.scope);
         return out;
     }
 
@@ -143,7 +243,16 @@ pub fn find_all_with_search(doc: &Document, query: &str, opts: SearchOptions) ->
             skip_until = end;
         }
     }
+    apply_scope(&mut out, opts.scope);
     out
+}
+
+/// 只保留完全落在作用域内的匹配（升序区间二分截断 + 逐项过滤）。
+fn apply_scope(matches: &mut Vec<Range<usize>>, scope: Option<Range<usize>>) {
+    let Some(scope) = scope else {
+        return;
+    };
+    matches.retain(|r| r.start >= scope.start && r.end <= scope.end);
 }
 
 /// 下一个匹配：起点 ≥ offset 的第一个；到文末环绕开头。
@@ -281,12 +390,16 @@ pub fn replace_current_with_search(
         return false;
     }
     let slice = doc.text_slice(range.clone());
-    let matches = if opts.use_regex {
+    let re = if opts.use_regex {
         RegexBuilder::new(query)
             .case_insensitive(!opts.case_sensitive)
             .build()
             .ok()
-            .and_then(|re| re.find(&slice))
+    } else {
+        None
+    };
+    let matches = if let Some(re) = &re {
+        re.find(&slice)
             .is_some_and(|m| m.start() == 0 && m.end() == slice.len())
     } else if opts.case_sensitive {
         slice == query
@@ -295,8 +408,21 @@ pub fn replace_current_with_search(
     };
     let word_ok = !opts.whole_word || is_whole_word(&doc.to_markdown(), range.start, range.end);
     if matches && word_ok {
+        // 正则 → 捕获组展开（捕获相对选区文本，无需全文定位）；
+        // 非正则 + 保留大小写 → 形态适配
+        let final_replacement = if let Some(re) = &re {
+            let mut out = String::new();
+            if let Some(caps) = re.captures(&slice) {
+                caps.expand(&normalize_backrefs(replacement), &mut out);
+            }
+            out
+        } else if opts.preserve_case {
+            apply_preserve_case(&slice, replacement)
+        } else {
+            replacement.to_string()
+        };
         let removed = doc.delete(range.clone());
-        doc.insert(range.start, replacement);
+        doc.insert(range.start, &final_replacement);
         history.record_batch(
             vec![
                 RopeEdit::Delete {
@@ -305,13 +431,13 @@ pub fn replace_current_with_search(
                 },
                 RopeEdit::Insert {
                     at: range.start,
-                    text: replacement.to_string(),
+                    text: final_replacement.clone(),
                 },
             ],
             CommandKind::Input,
             now,
         );
-        *sel = Selection::collapsed(range.start + replacement.len());
+        *sel = Selection::collapsed(range.start + final_replacement.len());
         true
     } else {
         false
@@ -370,28 +496,55 @@ pub fn replace_all_with_search(
     opts: SearchOptions,
     now: std::time::Instant,
 ) -> usize {
-    let all = find_all_with_search(doc, query, opts);
+    let text = doc.to_markdown();
+    let all = find_all_with_search(doc, query, opts.clone());
     if all.is_empty() {
         return 0;
     }
     let count = all.len();
+    // 每个匹配的替换文本先基于原文定稿（捕获组展开 / 保留大小写），
+    // 再从后往前应用（偏移不漂移）；单事务撤销
+    let re = if opts.use_regex {
+        RegexBuilder::new(query)
+            .case_insensitive(!opts.case_sensitive)
+            .build()
+            .ok()
+    } else {
+        None
+    };
+    let replacements: Vec<String> = all
+        .iter()
+        .map(|range| {
+            let matched = &text[range.clone()];
+            finalize_replacement(
+                re.as_ref(),
+                opts.clone(),
+                matched,
+                &text,
+                range.start,
+                replacement,
+            )
+        })
+        .collect();
     let first_start = all[0].start;
+    let first_len = replacements[0].len();
     let mut edits = Vec::with_capacity(count * 2);
     // 从后往前替换（偏移不漂移）；按应用顺序收集，撤销取逆、重做按序重放
-    for range in all.into_iter().rev() {
+    for (range, final_replacement) in all.into_iter().rev().zip(replacements.into_iter().rev()) {
         let removed = doc.delete(range.clone());
-        doc.insert(range.start, replacement);
+        doc.insert(range.start, &final_replacement);
         edits.push(RopeEdit::Delete {
             range: range.clone(),
             text: removed,
         });
         edits.push(RopeEdit::Insert {
             at: range.start,
-            text: replacement.to_string(),
+            text: final_replacement,
         });
     }
     history.record_batch(edits, CommandKind::Input, now);
-    *sel = Selection::collapsed(first_start + replacement.len());
+    // 光标落在首个匹配替换后的文本尾（首个匹配位置不受倒序替换影响）
+    *sel = Selection::collapsed(first_start + first_len);
     count
 }
 
@@ -527,7 +680,7 @@ mod tests {
             SearchOptions {
                 case_sensitive: true,
                 whole_word: true,
-                use_regex: false,
+                ..Default::default()
             },
         );
         assert_eq!(whole, vec![0..3]);
@@ -539,6 +692,7 @@ mod tests {
                 case_sensitive: true,
                 whole_word: false,
                 use_regex: true,
+                ..Default::default()
             },
         );
         assert_eq!(regex_hits.len(), 2);
@@ -574,5 +728,141 @@ mod tests {
         assert_eq!(doc.to_markdown(), "cat scatter catalog fox fox");
         assert!(is_valid_regex(r"dog\d+"));
         assert!(!is_valid_regex("[unclosed"));
+    }
+
+    #[test]
+    fn regex_replacement_backreferences() {
+        let mut doc = Document::from_markdown("alice=1 bob=2");
+        let mut hist = History::new();
+        let mut sel = Selection::collapsed(0);
+        // $2:$1 形式反向引用
+        let count = replace_all_with_search(
+            &mut doc,
+            &mut sel,
+            &mut hist,
+            r"(\w+)=(\d+)",
+            "$2:$1",
+            SearchOptions {
+                use_regex: true,
+                ..Default::default()
+            },
+            t(0),
+        );
+        assert_eq!(count, 2);
+        assert_eq!(doc.to_markdown(), "1:alice 2:bob");
+        hist.undo(&mut doc);
+        assert_eq!(doc.to_markdown(), "alice=1 bob=2");
+
+        // \1 形式（归一为 $1）
+        let count = replace_all_with_search(
+            &mut doc,
+            &mut sel,
+            &mut hist,
+            r"(\w+)=(\d+)",
+            r"\2=\1",
+            SearchOptions {
+                use_regex: true,
+                ..Default::default()
+            },
+            t(0),
+        );
+        assert_eq!(count, 2);
+        assert_eq!(doc.to_markdown(), "1=alice 2=bob");
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn replace_current_regex_backreference() {
+        let mut doc = Document::from_markdown("姓名: 张三");
+        let mut hist = History::new();
+        let mut sel = Selection {
+            anchor: 0,
+            head: doc.len_bytes(),
+        };
+        assert!(replace_current_with_search(
+            &mut doc,
+            &mut sel,
+            &mut hist,
+            r"姓名: (\S+)",
+            "称呼: $1",
+            SearchOptions {
+                use_regex: true,
+                ..Default::default()
+            },
+            t(0),
+        ));
+        assert_eq!(doc.to_markdown(), "称呼: 张三");
+    }
+
+    #[test]
+    fn preserve_case_replacement() {
+        let mut doc = Document::from_markdown("Hello world HELLO hello");
+        let mut hist = History::new();
+        let mut sel = Selection::collapsed(0);
+        let count = replace_all_with_search(
+            &mut doc,
+            &mut sel,
+            &mut hist,
+            "hello",
+            "hi",
+            SearchOptions {
+                case_sensitive: false,
+                preserve_case: true,
+                ..Default::default()
+            },
+            t(0),
+        );
+        assert_eq!(count, 3);
+        assert_eq!(doc.to_markdown(), "Hi world HI hi");
+        hist.undo(&mut doc);
+        assert_eq!(doc.to_markdown(), "Hello world HELLO hello");
+    }
+
+    #[test]
+    fn scope_limits_find_and_replace() {
+        let doc = Document::from_markdown("甲乙甲\n正文甲\n甲");
+        // 作用域限定在首行（甲=0..3，乙=3..6，甲=6..9；换行 9）
+        let scoped = find_all_with_search(
+            &doc,
+            "甲",
+            SearchOptions {
+                scope: Some(0..9),
+                ..Default::default()
+            },
+        );
+        assert_eq!(scoped, vec![0..3, 6..9]);
+
+        // 全字匹配跨作用域边界不算（边界外是字母时）
+        let doc2 = Document::from_markdown("cat cat");
+        let scoped = find_all_with_search(
+            &doc2,
+            "cat",
+            SearchOptions {
+                whole_word: true,
+                scope: Some(0..3),
+                ..Default::default()
+            },
+        );
+        assert_eq!(scoped, vec![0..3]);
+
+        // 作用域内全部替换（作用域外不动）：甲乙甲=0..9，正文甲 从 10 起
+        let mut doc = Document::from_markdown("甲乙甲\n正文甲");
+        let mut hist = History::new();
+        let mut sel = Selection::collapsed(0);
+        let count = replace_all_with_search(
+            &mut doc,
+            &mut sel,
+            &mut hist,
+            "甲",
+            "丙",
+            SearchOptions {
+                scope: Some(0..9),
+                ..Default::default()
+            },
+            t(0),
+        );
+        assert_eq!(count, 2);
+        assert_eq!(doc.to_markdown(), "丙乙丙\n正文甲");
+        doc.check_invariants();
     }
 }

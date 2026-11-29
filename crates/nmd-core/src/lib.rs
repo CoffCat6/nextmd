@@ -16,7 +16,7 @@ pub mod inline;
 pub mod line_ending;
 pub mod parser;
 
-pub use block::{BlockKind, ListMarker, TableAlignment};
+pub use block::{BlockKind, ImageSize, ListMarker, TableAlignment};
 pub use document::{BlockInfo, Document, EditLog, EditRecord};
 pub use inline::{InlineSpan, InlineStyle, RenderedInline};
 pub use line_ending::{LineEnding, apply_line_ending, detect_line_ending, normalize_to_lf};

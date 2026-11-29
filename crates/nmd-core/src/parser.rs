@@ -13,7 +13,7 @@
 
 use std::ops::Range;
 
-use crate::block::{BlockKind, ListMarker, TableAlignment};
+use crate::block::{BlockKind, ImageSize, ListMarker, TableAlignment};
 
 /// 解析全文为块列表。区间按字节计，升序且互不重叠。
 pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
@@ -132,9 +132,9 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
         } else if let Some((marker, depth, _)) = list_item_prefix(line) {
             close_before(&mut blocks, &mut open, line_start);
             blocks.push((line_start..line_end, BlockKind::ListItem { marker, depth }));
-        } else if let Some((alt, url)) = standalone_image(trimmed) {
+        } else if let Some((alt, url, size)) = standalone_image(trimmed) {
             close_before(&mut blocks, &mut open, line_start);
-            blocks.push((line_start..line_end, BlockKind::Image { alt, url }));
+            blocks.push((line_start..line_end, BlockKind::Image { alt, url, size }));
         } else {
             open_paragraph_or_extend(&mut blocks, &mut open, line_start);
         }
@@ -255,14 +255,53 @@ fn advance_after_delimiter(text: &str, mut cursor: usize, table_end: &mut usize)
     }
 }
 
-/// 独立图片行：整行恰为 `![alt](url)`。
-pub fn standalone_image(trimmed: &str) -> Option<(String, String)> {
+/// 独立图片行：整行恰为 `![alt](url)` 或 `![alt](url =WxH)`。
+pub fn standalone_image(trimmed: &str) -> Option<(String, String, Option<ImageSize>)> {
     let rest = trimmed.strip_prefix("![")?;
     let close_alt = rest.find("](")?;
     let alt = &rest[..close_alt];
     let after = &rest[close_alt + 2..];
-    let url = after.strip_suffix(')')?;
-    (!url.is_empty()).then(|| (alt.to_string(), url.to_string()))
+    let raw_url = after.strip_suffix(')')?;
+    if raw_url.is_empty() {
+        return None;
+    }
+    let (url, size) = split_image_size(raw_url);
+    Some((alt.to_string(), url, size))
+}
+
+/// 解析图片 URL 尾部的尺寸标注（Typora 语法）：`pic.png =500x300` / `=500x` / `=x300`。
+/// 返回（清理后的 url, 尺寸）。候选串必须匹配 `数字x数字`（至少一侧有数字且含
+/// 分隔 x），避免把 `pic.png?w=500` 这类查询串误判为尺寸。
+pub fn split_image_size(url: &str) -> (String, Option<ImageSize>) {
+    let trimmed = url.trim_end();
+    let Some(eq) = trimmed.rfind('=') else {
+        return (url.to_string(), None);
+    };
+    let candidate = trimmed[eq + 1..].trim();
+    let Some((w_str, h_str)) = candidate.split_once('x') else {
+        return (url.to_string(), None);
+    };
+    let (w_str, h_str) = (w_str.trim(), h_str.trim());
+    let width = (!w_str.is_empty())
+        .then(|| w_str.parse::<u32>().ok())
+        .flatten();
+    let height = (!h_str.is_empty())
+        .then(|| h_str.parse::<u32>().ok())
+        .flatten();
+    let has_digits = !w_str.is_empty() || !h_str.is_empty();
+    if !has_digits || (width.is_none() && height.is_none()) {
+        return (url.to_string(), None);
+    }
+    // '=' 前须为空白（`url =WxH`）或整个 URL 无查询串，才认定是尺寸标注
+    let before_eq = &trimmed[..eq];
+    let separated = before_eq.ends_with([' ', '\t']);
+    if !separated && before_eq.contains('?') {
+        return (url.to_string(), None);
+    }
+    (
+        before_eq.trim_end().to_string(),
+        Some(ImageSize { width, height }),
+    )
 }
 
 fn heading_level(trimmed: &str) -> Option<u8> {
@@ -679,7 +718,8 @@ mod tests {
             blocks[0].1,
             BlockKind::Image {
                 alt: "截图".into(),
-                url: "assets/pic.png".into()
+                url: "assets/pic.png".into(),
+                size: None,
             }
         );
         // 行内图片不是独立图片块
@@ -688,6 +728,46 @@ mod tests {
             vec![BlockKind::Paragraph]
         );
         doc_check(text);
+    }
+
+    #[test]
+    fn image_size_annotation() {
+        let text = "![图](assets/pic.png =500x300)";
+        let blocks = parse_blocks(text);
+        assert_eq!(
+            blocks[0].1,
+            BlockKind::Image {
+                alt: "图".into(),
+                url: "assets/pic.png".into(),
+                size: Some(ImageSize {
+                    width: Some(500),
+                    height: Some(300)
+                }),
+            }
+        );
+        // 只给宽 / 只给高
+        assert_eq!(
+            standalone_image("![图](a.png =640x)").unwrap().2,
+            Some(ImageSize {
+                width: Some(640),
+                height: None
+            })
+        );
+        assert_eq!(
+            standalone_image("![图](a.png =x480)").unwrap().2,
+            Some(ImageSize {
+                width: None,
+                height: Some(480)
+            })
+        );
+        // 查询串不误判
+        assert_eq!(standalone_image("![图](a.png?w=500)").unwrap().2, None);
+        assert_eq!(
+            standalone_image("![图](a.png?w=500)").unwrap().1,
+            "a.png?w=500"
+        );
+        // 非 url 的 '='（如 base64 串尾）不误判
+        assert_eq!(standalone_image("![图](data=x=y)").unwrap().2, None);
     }
 
     #[test]
