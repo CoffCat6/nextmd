@@ -67,170 +67,7 @@ use std::path::PathBuf;
 
 fn main() {
     Application::new().run(|cx: &mut App| {
-        cx.bind_keys([
-            // IME 沙盒（key context: TextInput）
-            KeyBinding::new("backspace", ime_sandbox::Backspace, Some("TextInput")),
-            KeyBinding::new("delete", ime_sandbox::Delete, Some("TextInput")),
-            KeyBinding::new("left", ime_sandbox::Left, Some("TextInput")),
-            KeyBinding::new("right", ime_sandbox::Right, Some("TextInput")),
-            KeyBinding::new("shift-left", ime_sandbox::SelectLeft, Some("TextInput")),
-            KeyBinding::new("shift-right", ime_sandbox::SelectRight, Some("TextInput")),
-            // 块编辑器的选区键位
-            KeyBinding::new("shift-left", BlockSelectLeft, Some("BlockEditor")),
-            KeyBinding::new("shift-right", BlockSelectRight, Some("BlockEditor")),
-            KeyBinding::new("shift-up", BlockSelectUp, Some("BlockEditor")),
-            KeyBinding::new("shift-down", BlockSelectDown, Some("BlockEditor")),
-            KeyBinding::new("shift-home", BlockSelectHome, Some("BlockEditor")),
-            KeyBinding::new("shift-end", BlockSelectEnd, Some("BlockEditor")),
-            KeyBinding::new("pageup", BlockPageUp, Some("BlockEditor")),
-            KeyBinding::new("pagedown", BlockPageDown, Some("BlockEditor")),
-            KeyBinding::new("shift-pageup", BlockSelectPageUp, Some("BlockEditor")),
-            KeyBinding::new("shift-pagedown", BlockSelectPageDown, Some("BlockEditor")),
-            KeyBinding::new("platform-a", ime_sandbox::SelectAll, Some("TextInput")),
-            KeyBinding::new("platform-v", ime_sandbox::Paste, Some("TextInput")),
-            KeyBinding::new("platform-c", ime_sandbox::Copy, Some("TextInput")),
-            KeyBinding::new("platform-x", ime_sandbox::Cut, Some("TextInput")),
-            KeyBinding::new("home", ime_sandbox::Home, Some("TextInput")),
-            KeyBinding::new("end", ime_sandbox::End, Some("TextInput")),
-            // 块数组原型（key context: BlockEditor）
-            KeyBinding::new("backspace", BlockBackspace, Some("BlockEditor")),
-            KeyBinding::new("enter", Enter, Some("BlockEditor")),
-            KeyBinding::new("left", BlockLeft, Some("BlockEditor")),
-            KeyBinding::new("right", BlockRight, Some("BlockEditor")),
-            KeyBinding::new("up", BlockUp, Some("BlockEditor")),
-            KeyBinding::new("down", BlockDown, Some("BlockEditor")),
-            KeyBinding::new("home", BlockHome, Some("BlockEditor")),
-            KeyBinding::new("end", BlockEnd, Some("BlockEditor")),
-            KeyBinding::new("platform-z", BlockUndo, Some("BlockEditor")),
-            KeyBinding::new("platform-y", BlockRedo, Some("BlockEditor")),
-            KeyBinding::new("platform-shift-z", BlockRedo, Some("BlockEditor")),
-            KeyBinding::new("delete", BlockDelete, Some("BlockEditor")),
-            KeyBinding::new("platform-left", BlockWordLeft, Some("BlockEditor")),
-            KeyBinding::new("platform-right", BlockWordRight, Some("BlockEditor")),
-            KeyBinding::new(
-                "platform-shift-left",
-                BlockSelectWordLeft,
-                Some("BlockEditor"),
-            ),
-            KeyBinding::new(
-                "platform-shift-right",
-                BlockSelectWordRight,
-                Some("BlockEditor"),
-            ),
-            KeyBinding::new("platform-a", BlockSelectAll, Some("BlockEditor")),
-            KeyBinding::new("platform-c", BlockCopy, Some("BlockEditor")),
-            KeyBinding::new("platform-x", BlockCut, Some("BlockEditor")),
-            KeyBinding::new("platform-v", BlockPaste, Some("BlockEditor")),
-            KeyBinding::new("platform-b", BlockToggleBold, Some("BlockEditor")),
-            KeyBinding::new("platform-i", BlockToggleItalic, Some("BlockEditor")),
-            KeyBinding::new("platform-`", BlockToggleInlineCode, Some("BlockEditor")),
-            KeyBinding::new(
-                "platform-shift-x",
-                BlockToggleStrikethrough,
-                Some("BlockEditor"),
-            ),
-            KeyBinding::new(
-                "platform-shift-h",
-                BlockToggleHighlight,
-                Some("BlockEditor"),
-            ),
-            KeyBinding::new("platform-l", BlockInsertLink, Some("BlockEditor")),
-            KeyBinding::new(
-                "platform-shift-c",
-                BlockInsertCodeBlock,
-                Some("BlockEditor"),
-            ),
-            KeyBinding::new(
-                "platform-shift-8",
-                BlockToggleBulletList,
-                Some("BlockEditor"),
-            ),
-            KeyBinding::new(
-                "platform-shift-7",
-                BlockToggleOrderedList,
-                Some("BlockEditor"),
-            ),
-            KeyBinding::new("platform-shift-9", BlockToggleTaskList, Some("BlockEditor")),
-            KeyBinding::new("platform-shift-q", BlockToggleQuote, Some("BlockEditor")),
-            KeyBinding::new("alt-up", BlockMoveLineUp, Some("BlockEditor")),
-            KeyBinding::new("alt-down", BlockMoveLineDown, Some("BlockEditor")),
-            KeyBinding::new("platform-d", BlockDuplicateLine, Some("BlockEditor")),
-            KeyBinding::new("platform-shift-e", BlockExportHtml, None),
-            KeyBinding::new("platform-shift-o", BlockOpenFolder, None),
-            KeyBinding::new("platform-w", BlockCloseTab, None),
-            KeyBinding::new("platform-tab", BlockNextTab, None),
-            KeyBinding::new("platform-shift-tab", BlockPrevTab, None),
-            KeyBinding::new("platform-k", BlockQuickOpen, None),
-            KeyBinding::new("f1", BlockCommandPalette, None),
-            KeyBinding::new("platform-shift-space", BlockCommandPalette, None),
-            KeyBinding::new("platform-shift-d", BlockExportDocx, None),
-            KeyBinding::new("platform-shift-p", BlockExportPdf, None),
-            KeyBinding::new("platform-p", BlockTogglePreview, None),
-            KeyBinding::new("platform-e", BlockToggleSourceMode, None),
-            KeyBinding::new("platform-\\", BlockToggleSidebar, None),
-            KeyBinding::new("platform-shift-l", BlockToggleSidebar, None),
-            KeyBinding::new("platform-,", BlockOpenSettings, None),
-            KeyBinding::new("platform-j", BlockAiContinue, Some("BlockEditor")),
-            KeyBinding::new("platform-shift-j", BlockAiPolish, Some("BlockEditor")),
-            KeyBinding::new("platform-shift-i", BlockAiCustomOpen, None),
-            KeyBinding::new("platform-shift-a", BlockAiContinue, Some("BlockEditor")),
-            KeyBinding::new("platform-shift-r", BlockAiPolish, Some("BlockEditor")),
-            KeyBinding::new("platform-f", BlockSearchOpen, None),
-            KeyBinding::new("platform-shift-f", BlockWorkspaceSearchOpen, None),
-            KeyBinding::new("escape", BlockSearchClose, Some("BlockEditor")),
-            KeyBinding::new("escape", BlockSearchClose, Some("TextInput")),
-            KeyBinding::new("enter", BlockSearchNext, Some("TextInput")),
-            KeyBinding::new("shift-enter", BlockSearchPrev, Some("TextInput")),
-            // 帧耗时 overlay（Phase 1 度量）
-            KeyBinding::new("f12", BlockTogglePerf, Some("BlockEditor")),
-            // 标题级别（Typora 行为）
-            KeyBinding::new("platform-1", BlockHeading1, Some("BlockEditor")),
-            KeyBinding::new("platform-2", BlockHeading2, Some("BlockEditor")),
-            KeyBinding::new("platform-3", BlockHeading3, Some("BlockEditor")),
-            KeyBinding::new("platform-4", BlockHeading4, Some("BlockEditor")),
-            KeyBinding::new("platform-5", BlockHeading5, Some("BlockEditor")),
-            KeyBinding::new("platform-6", BlockHeading6, Some("BlockEditor")),
-            KeyBinding::new("platform-0", BlockBodyText, Some("BlockEditor")),
-            // 列表/代码缩进（Tab / Shift+Tab）
-            KeyBinding::new("tab", BlockIndent, Some("BlockEditor")),
-            KeyBinding::new("shift-tab", BlockOutdent, Some("BlockEditor")),
-            // 通用输入组件（搜索/替换框，key context: TextInput）
-            KeyBinding::new(
-                "backspace",
-                nmd_ui::text_input::Backspace,
-                Some("TextInput"),
-            ),
-            KeyBinding::new("delete", nmd_ui::text_input::Delete, Some("TextInput")),
-            KeyBinding::new("left", nmd_ui::text_input::Left, Some("TextInput")),
-            KeyBinding::new("right", nmd_ui::text_input::Right, Some("TextInput")),
-            KeyBinding::new(
-                "shift-left",
-                nmd_ui::text_input::SelectLeft,
-                Some("TextInput"),
-            ),
-            KeyBinding::new(
-                "shift-right",
-                nmd_ui::text_input::SelectRight,
-                Some("TextInput"),
-            ),
-            KeyBinding::new(
-                "platform-a",
-                nmd_ui::text_input::SelectAll,
-                Some("TextInput"),
-            ),
-            KeyBinding::new("home", nmd_ui::text_input::Home, Some("TextInput")),
-            KeyBinding::new("end", nmd_ui::text_input::End, Some("TextInput")),
-            KeyBinding::new("platform-v", nmd_ui::text_input::Paste, Some("TextInput")),
-            KeyBinding::new("platform-c", nmd_ui::text_input::Copy, Some("TextInput")),
-            KeyBinding::new("platform-x", nmd_ui::text_input::Cut, Some("TextInput")),
-            KeyBinding::new("tab", nmd_ui::text_input::TabNext, Some("TextInput")),
-            KeyBinding::new("platform-s", BlockSave, None),
-            KeyBinding::new("platform-shift-s", BlockSaveAs, None),
-            KeyBinding::new("platform-o", BlockOpen, None),
-            KeyBinding::new("platform-n", BlockNew, None),
-            // 通用
-            KeyBinding::new("platform-q", ime_sandbox::Quit, None),
-        ]);
+        cx.bind_keys(editor_keymap());
 
         let ime_mode = std::env::var_os("NMD_VIEW").is_some_and(|v| v == "ime");
 
@@ -344,41 +181,43 @@ fn main() {
                     open_paths_async(&root, vec![target], false, cx);
                 }
             } else if let Some(recovery) = storage::load_recovery() {
-                // 启动恢复检查：若磁盘内容与快照一致，说明是正常退出或已保存，静默清理快照
-                let is_real_crash = if let Some(path) = &recovery.doc_path {
-                    match std::fs::read_to_string(path) {
-                        // 快照存的是内存 LF 形态：比对前先把磁盘内容归一，
-                        // 否则 CRLF 文件每次启动都会误报"已从崩溃快照恢复"
-                        Ok(disk_content) => {
-                            nmd_core::normalize_to_lf(&disk_content) != recovery.content
+                // 启动恢复检查整体挪后台：整篇磁盘读取（可能为 MB 级文档）不再阻塞
+                // 主线程，窗口先行打开，判定完成后再应用恢复/清理
+                let root_b = root.clone();
+                let root_c = root.clone();
+                let session_b = saved_session.clone();
+                cx.spawn(async move |cx| {
+                    let (recovery, outcome) = cx
+                        .background_executor()
+                        .spawn(async move { evaluate_recovery(recovery) })
+                        .await;
+                    let _ = root_b.update(cx, |view, cx| match outcome {
+                        RecoveryOutcome::RealCrash => {
+                            if let Some(session) = session_b {
+                                restore_session_async(&root_c, session, Some(recovery), cx);
+                            } else {
+                                view.set_document(
+                                    recovery.doc_path.as_deref(),
+                                    &recovery.content,
+                                    cx,
+                                );
+                                view.set_note(Some("已从崩溃快照恢复".into()), cx);
+                            }
                         }
-                        Err(_) => true,
-                    }
-                } else {
-                    !recovery.content.trim().is_empty()
-                };
-
-                if is_real_crash {
-                    if let Some(session) = saved_session {
-                        restore_session_async(&root, session, Some(recovery), cx);
-                    } else {
-                        root.update(cx, |view, cx| {
-                            view.set_document(recovery.doc_path.as_deref(), &recovery.content, cx);
-                            view.set_note(Some("已从崩溃快照恢复".into()), cx);
-                        });
-                    }
-                } else {
-                    storage::clear_recovery();
-                    if let Some(session) = saved_session {
-                        restore_session_async(&root, session, None, cx);
-                    } else if let Some(path) = &recovery.doc_path
-                        && let Ok(disk_content) = std::fs::read_to_string(path)
-                    {
-                        root.update(cx, |view, cx| {
-                            view.set_document(Some(path), &disk_content, cx);
-                        });
-                    }
-                }
+                        RecoveryOutcome::Stale { disk_content } => {
+                            // 磁盘内容与快照一致：正常退出或已保存，静默清理快照
+                            storage::clear_recovery();
+                            if let Some(session) = session_b {
+                                restore_session_async(&root_c, session, None, cx);
+                            } else if let (Some(path), Some(content)) =
+                                (&recovery.doc_path, disk_content)
+                            {
+                                view.set_document(Some(path), &content, cx);
+                            }
+                        }
+                    });
+                })
+                .detach();
             } else if let Some(session) = saved_session {
                 restore_session_async(&root, session, None, cx);
             }
@@ -394,7 +233,11 @@ fn main() {
                         .spawn(async move {
                             let _ = storage::write_recovery(path.as_deref(), &content);
                             if let Some(path) = &path {
-                                let _ = storage::save_atomic(path, &content);
+                                let saved = storage::save_atomic(path, &content);
+                                if saved.is_ok() {
+                                    // 自家写盘抬升代次，避免被误判为"外部修改"
+                                    watcher::note_self_write();
+                                }
                             }
                         })
                         .detach();
@@ -406,6 +249,12 @@ fn main() {
                 EditorEvent::OpenPath(path) => {
                     // 已打开的文档进新标签（保留当前标签状态，后台异步读盘避免大文件阻塞 UI）
                     open_paths_async(&root, vec![path.clone()], true, cx);
+                }
+                EditorEvent::SearchQuerySubmitted(query) => {
+                    // 查询历史持久化（视图侧已入会话历史，这里只落盘）
+                    if let Err(err) = storage::push_search_history(&query) {
+                        eprintln!("保存搜索历史失败：{err}");
+                    }
                 }
                 EditorEvent::OpenUrl(url) => {
                     if let Some(target) = url.strip_prefix("wiki:") {
@@ -425,7 +274,10 @@ fn main() {
                         cx.background_executor()
                             .spawn(async move {
                                 for (path, content) in items {
-                                    let _ = storage::save_atomic(&path, &content);
+                                    if storage::save_atomic(&path, &content).is_ok() {
+                                        // 自家写盘抬升代次，避免被误判为"外部修改"
+                                        watcher::note_self_write();
+                                    }
                                 }
                             })
                             .await;
@@ -461,6 +313,7 @@ fn main() {
                     export::HtmlExportOptions {
                         include_toc: *include_toc,
                         light_only: *light_only,
+                        custom_css: String::new(),
                     },
                 ),
                 EditorEvent::ExportPdf => export_pdf(&root, cx, pdf::PdfExportOptions::default()),
@@ -480,7 +333,9 @@ fn main() {
                     },
                 ),
                 EditorEvent::ExportDocx => export_docx(&root, cx),
-                EditorEvent::AiContinue(context) => ai_continue_handler(&root, cx, context.clone()),
+                EditorEvent::AiContinue { before, after } => {
+                    ai_continue_handler(&root, cx, before.clone(), after.clone())
+                }
                 EditorEvent::AiPolish(selected) => ai_polish_handler(&root, cx, selected.clone()),
                 EditorEvent::AiCustom { instruction, input } => {
                     ai_custom_handler(&root, cx, instruction.clone(), input.clone())
@@ -505,6 +360,7 @@ fn main() {
             refresh_recents(&root, cx);
             root.update(cx, |view, cx| {
                 view.set_settings(startup_settings.to_ui(), cx);
+                view.set_search_history(storage::load_search_history());
                 view.set_math_renderer(std::sync::Arc::new(|latex, dark, size, inline| {
                     let (bgra, w, h) = if inline {
                         pdf::render_inline_math_bgra(latex, dark, size)?
@@ -538,6 +394,215 @@ fn main() {
             cx.on_action(|_: &ime_sandbox::Quit, cx| cx.quit());
         }
     });
+}
+
+/// 应用键位表。
+///
+/// 修饰符用 gpui 0.2.2 `Keystroke::parse` 实际支持的 `secondary`
+/// （macOS → ⌘，其余平台 → Ctrl；**没有** `platform` 前缀——写错会在启动
+/// 构建键位表时 panic，本函数同时供单测验证全部键位串可解析）。
+fn editor_keymap() -> Vec<KeyBinding> {
+    vec![
+        // IME 沙盒（key context: TextInput）
+        KeyBinding::new("backspace", ime_sandbox::Backspace, Some("TextInput")),
+        KeyBinding::new("delete", ime_sandbox::Delete, Some("TextInput")),
+        KeyBinding::new("left", ime_sandbox::Left, Some("TextInput")),
+        KeyBinding::new("right", ime_sandbox::Right, Some("TextInput")),
+        KeyBinding::new("shift-left", ime_sandbox::SelectLeft, Some("TextInput")),
+        KeyBinding::new("shift-right", ime_sandbox::SelectRight, Some("TextInput")),
+        // 块编辑器的选区键位
+        KeyBinding::new("shift-left", BlockSelectLeft, Some("BlockEditor")),
+        KeyBinding::new("shift-right", BlockSelectRight, Some("BlockEditor")),
+        KeyBinding::new("shift-up", BlockSelectUp, Some("BlockEditor")),
+        KeyBinding::new("shift-down", BlockSelectDown, Some("BlockEditor")),
+        KeyBinding::new("shift-home", BlockSelectHome, Some("BlockEditor")),
+        KeyBinding::new("shift-end", BlockSelectEnd, Some("BlockEditor")),
+        KeyBinding::new("pageup", BlockPageUp, Some("BlockEditor")),
+        KeyBinding::new("pagedown", BlockPageDown, Some("BlockEditor")),
+        KeyBinding::new("shift-pageup", BlockSelectPageUp, Some("BlockEditor")),
+        KeyBinding::new("shift-pagedown", BlockSelectPageDown, Some("BlockEditor")),
+        KeyBinding::new("secondary-a", ime_sandbox::SelectAll, Some("TextInput")),
+        KeyBinding::new("secondary-v", ime_sandbox::Paste, Some("TextInput")),
+        KeyBinding::new("secondary-c", ime_sandbox::Copy, Some("TextInput")),
+        KeyBinding::new("secondary-x", ime_sandbox::Cut, Some("TextInput")),
+        KeyBinding::new("home", ime_sandbox::Home, Some("TextInput")),
+        KeyBinding::new("end", ime_sandbox::End, Some("TextInput")),
+        // 块数组原型（key context: BlockEditor）
+        KeyBinding::new("backspace", BlockBackspace, Some("BlockEditor")),
+        KeyBinding::new("enter", Enter, Some("BlockEditor")),
+        KeyBinding::new("left", BlockLeft, Some("BlockEditor")),
+        KeyBinding::new("right", BlockRight, Some("BlockEditor")),
+        KeyBinding::new("up", BlockUp, Some("BlockEditor")),
+        KeyBinding::new("down", BlockDown, Some("BlockEditor")),
+        KeyBinding::new("home", BlockHome, Some("BlockEditor")),
+        KeyBinding::new("end", BlockEnd, Some("BlockEditor")),
+        KeyBinding::new("secondary-z", BlockUndo, Some("BlockEditor")),
+        KeyBinding::new("secondary-y", BlockRedo, Some("BlockEditor")),
+        KeyBinding::new("secondary-shift-z", BlockRedo, Some("BlockEditor")),
+        KeyBinding::new("delete", BlockDelete, Some("BlockEditor")),
+        KeyBinding::new("secondary-left", BlockWordLeft, Some("BlockEditor")),
+        KeyBinding::new("secondary-right", BlockWordRight, Some("BlockEditor")),
+        KeyBinding::new(
+            "secondary-shift-left",
+            BlockSelectWordLeft,
+            Some("BlockEditor"),
+        ),
+        KeyBinding::new(
+            "secondary-shift-right",
+            BlockSelectWordRight,
+            Some("BlockEditor"),
+        ),
+        KeyBinding::new("secondary-a", BlockSelectAll, Some("BlockEditor")),
+        KeyBinding::new("secondary-c", BlockCopy, Some("BlockEditor")),
+        KeyBinding::new("secondary-x", BlockCut, Some("BlockEditor")),
+        KeyBinding::new("secondary-v", BlockPaste, Some("BlockEditor")),
+        KeyBinding::new("secondary-b", BlockToggleBold, Some("BlockEditor")),
+        KeyBinding::new("secondary-i", BlockToggleItalic, Some("BlockEditor")),
+        KeyBinding::new("secondary-`", BlockToggleInlineCode, Some("BlockEditor")),
+        KeyBinding::new(
+            "secondary-shift-x",
+            BlockToggleStrikethrough,
+            Some("BlockEditor"),
+        ),
+        KeyBinding::new(
+            "secondary-shift-h",
+            BlockToggleHighlight,
+            Some("BlockEditor"),
+        ),
+        KeyBinding::new("secondary-l", BlockInsertLink, Some("BlockEditor")),
+        KeyBinding::new(
+            "secondary-shift-c",
+            BlockInsertCodeBlock,
+            Some("BlockEditor"),
+        ),
+        KeyBinding::new(
+            "secondary-shift-8",
+            BlockToggleBulletList,
+            Some("BlockEditor"),
+        ),
+        KeyBinding::new(
+            "secondary-shift-7",
+            BlockToggleOrderedList,
+            Some("BlockEditor"),
+        ),
+        KeyBinding::new(
+            "secondary-shift-9",
+            BlockToggleTaskList,
+            Some("BlockEditor"),
+        ),
+        KeyBinding::new("secondary-shift-q", BlockToggleQuote, Some("BlockEditor")),
+        KeyBinding::new("alt-up", BlockMoveLineUp, Some("BlockEditor")),
+        KeyBinding::new("alt-down", BlockMoveLineDown, Some("BlockEditor")),
+        KeyBinding::new("secondary-d", BlockDuplicateLine, Some("BlockEditor")),
+        KeyBinding::new("secondary-shift-e", BlockExportHtml, None),
+        KeyBinding::new("secondary-shift-o", BlockOpenFolder, None),
+        KeyBinding::new("secondary-w", BlockCloseTab, None),
+        KeyBinding::new("secondary-tab", BlockNextTab, None),
+        KeyBinding::new("secondary-shift-tab", BlockPrevTab, None),
+        KeyBinding::new("secondary-k", BlockQuickOpen, None),
+        KeyBinding::new("f1", BlockCommandPalette, None),
+        KeyBinding::new("secondary-shift-space", BlockCommandPalette, None),
+        KeyBinding::new("secondary-shift-d", BlockExportDocx, None),
+        KeyBinding::new("secondary-shift-p", BlockExportPdf, None),
+        KeyBinding::new("secondary-p", BlockTogglePreview, None),
+        KeyBinding::new("secondary-e", BlockToggleSourceMode, None),
+        KeyBinding::new("secondary-\\", BlockToggleSidebar, None),
+        KeyBinding::new("secondary-shift-l", BlockToggleSidebar, None),
+        KeyBinding::new("secondary-,", BlockOpenSettings, None),
+        KeyBinding::new("secondary-j", BlockAiContinue, Some("BlockEditor")),
+        KeyBinding::new("secondary-shift-j", BlockAiPolish, Some("BlockEditor")),
+        KeyBinding::new("secondary-shift-i", BlockAiCustomOpen, None),
+        KeyBinding::new("secondary-shift-a", BlockAiContinue, Some("BlockEditor")),
+        KeyBinding::new("secondary-shift-r", BlockAiPolish, Some("BlockEditor")),
+        KeyBinding::new("secondary-f", BlockSearchOpen, None),
+        KeyBinding::new("secondary-shift-f", BlockWorkspaceSearchOpen, None),
+        KeyBinding::new("escape", BlockSearchClose, Some("BlockEditor")),
+        KeyBinding::new("escape", BlockSearchClose, Some("TextInput")),
+        KeyBinding::new("enter", BlockSearchNext, Some("TextInput")),
+        KeyBinding::new("shift-enter", BlockSearchPrev, Some("TextInput")),
+        // 帧耗时 overlay（Phase 1 度量）
+        KeyBinding::new("f12", BlockTogglePerf, Some("BlockEditor")),
+        // 标题级别（Typora 行为）
+        KeyBinding::new("secondary-1", BlockHeading1, Some("BlockEditor")),
+        KeyBinding::new("secondary-2", BlockHeading2, Some("BlockEditor")),
+        KeyBinding::new("secondary-3", BlockHeading3, Some("BlockEditor")),
+        KeyBinding::new("secondary-4", BlockHeading4, Some("BlockEditor")),
+        KeyBinding::new("secondary-5", BlockHeading5, Some("BlockEditor")),
+        KeyBinding::new("secondary-6", BlockHeading6, Some("BlockEditor")),
+        KeyBinding::new("secondary-0", BlockBodyText, Some("BlockEditor")),
+        // 列表/代码缩进（Tab / Shift+Tab）
+        KeyBinding::new("tab", BlockIndent, Some("BlockEditor")),
+        KeyBinding::new("shift-tab", BlockOutdent, Some("BlockEditor")),
+        // 通用输入组件（搜索/替换框，key context: TextInput）
+        KeyBinding::new(
+            "backspace",
+            nmd_ui::text_input::Backspace,
+            Some("TextInput"),
+        ),
+        KeyBinding::new("delete", nmd_ui::text_input::Delete, Some("TextInput")),
+        KeyBinding::new("left", nmd_ui::text_input::Left, Some("TextInput")),
+        KeyBinding::new("right", nmd_ui::text_input::Right, Some("TextInput")),
+        KeyBinding::new(
+            "shift-left",
+            nmd_ui::text_input::SelectLeft,
+            Some("TextInput"),
+        ),
+        KeyBinding::new(
+            "shift-right",
+            nmd_ui::text_input::SelectRight,
+            Some("TextInput"),
+        ),
+        KeyBinding::new(
+            "secondary-a",
+            nmd_ui::text_input::SelectAll,
+            Some("TextInput"),
+        ),
+        KeyBinding::new("home", nmd_ui::text_input::Home, Some("TextInput")),
+        KeyBinding::new("end", nmd_ui::text_input::End, Some("TextInput")),
+        KeyBinding::new("secondary-v", nmd_ui::text_input::Paste, Some("TextInput")),
+        KeyBinding::new("secondary-c", nmd_ui::text_input::Copy, Some("TextInput")),
+        KeyBinding::new("secondary-x", nmd_ui::text_input::Cut, Some("TextInput")),
+        KeyBinding::new("tab", nmd_ui::text_input::TabNext, Some("TextInput")),
+        KeyBinding::new("secondary-s", BlockSave, None),
+        KeyBinding::new("secondary-shift-s", BlockSaveAs, None),
+        KeyBinding::new("secondary-o", BlockOpen, None),
+        KeyBinding::new("secondary-n", BlockNew, None),
+        // 通用
+        KeyBinding::new("secondary-q", ime_sandbox::Quit, None),
+    ]
+}
+
+/// 启动恢复判定结果。
+enum RecoveryOutcome {
+    /// 真崩溃（磁盘与快照不一致 / 文档已不可读 / 未命名非空草稿）。
+    RealCrash,
+    /// 快照与磁盘一致（正常退出或已保存），可静默清理。
+    Stale { disk_content: Option<String> },
+}
+
+/// 后台执行：读盘比对判定是否真崩溃（整篇读取 + LF 归一在后台线程完成）。
+/// 快照存的是内存 LF 形态：比对前先把磁盘内容归一，否则 CRLF 文件每次
+/// 启动都会误报"已从崩溃快照恢复"。
+fn evaluate_recovery(recovery: storage::Recovery) -> (storage::Recovery, RecoveryOutcome) {
+    let outcome = if let Some(path) = &recovery.doc_path {
+        match std::fs::read_to_string(path) {
+            Ok(disk_content) => {
+                if nmd_core::normalize_to_lf(&disk_content) != recovery.content {
+                    RecoveryOutcome::RealCrash
+                } else {
+                    RecoveryOutcome::Stale {
+                        disk_content: Some(disk_content),
+                    }
+                }
+            }
+            Err(_) => RecoveryOutcome::RealCrash,
+        }
+    } else if recovery.content.trim().is_empty() {
+        RecoveryOutcome::Stale { disk_content: None }
+    } else {
+        RecoveryOutcome::RealCrash
+    };
+    (recovery, outcome)
 }
 
 fn window_options(title: &'static str, bounds: Bounds<gpui::Pixels>) -> WindowOptions {
@@ -575,4 +640,23 @@ fn open_already_running_window(cx: &mut App) {
     let _ = cx.open_window(window_options("NextMD", bounds), |_, cx| {
         cx.new(|_| AlreadyRunning)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归：键位串必须全部能被 gpui 解析。
+    /// 历史上 Batch 3 用了 gpui 0.2.2 不支持的 `platform-` 前缀，键位表只在
+    /// 启动时构建，编译与测试矩阵均抓不到——一启动就 panic。修饰符正确写法
+    /// 是 `secondary-`（macOS → ⌘，其余平台 → Ctrl）。
+    #[test]
+    fn editor_keymap_bindings_parse() {
+        let bindings = editor_keymap();
+        assert!(
+            bindings.len() >= 100,
+            "键位表应完整加载，实际 {} 条",
+            bindings.len()
+        );
+    }
 }

@@ -463,10 +463,8 @@ pub(super) fn render_menu_dropdown(
                 |this, _, cx| {
                     if !this.ai_busy {
                         this.ai_busy = true;
-                        let context = this
-                            .doc
-                            .text_slice(0..this.sel.head.min(this.doc.len_bytes()));
-                        cx.emit(EditorEvent::AiContinue(context));
+                        let (before, after) = this.ai_continue_context();
+                        cx.emit(EditorEvent::AiContinue { before, after });
                         cx.notify();
                     }
                 },
@@ -1341,10 +1339,10 @@ pub(super) fn render_context_menu(
                 ),
                 render_menu_separator(theme),
                 render_menu_item(
-                    "删除文件",
+                    "删除文件…",
                     None,
                     theme,
-                    move |this, _, cx| this.delete_workspace_file(&p_del, cx),
+                    move |this, _, cx| this.begin_delete_workspace_file(p_del.clone(), cx),
                     cx,
                 ),
             ]

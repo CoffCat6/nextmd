@@ -28,6 +28,12 @@ pub struct Settings {
     pub editor_max_width: f32,
     /// 主题覆盖：system / light / dark。
     pub theme_override: String,
+    /// 暗色族主题 id（见 nmd-ui theme::THEMES）。
+    #[serde(default = "default_theme_dark")]
+    pub theme_dark: String,
+    /// 亮色族主题 id（见 nmd-ui theme::THEMES）。
+    #[serde(default = "default_theme_light")]
+    pub theme_light: String,
     /// 自动保存防抖毫秒（0 = 关闭）。
     pub autosave_delay_ms: u64,
     /// 列表/段落缩进空格数（2 或 4）。
@@ -51,6 +57,53 @@ pub struct Settings {
     pub ai_temperature: f32,
     /// 附加 AI 系统写作要求。
     pub ai_custom_system: String,
+    /// 续写/生成 max_tokens。
+    #[serde(default = "default_ai_max_tokens")]
+    pub ai_max_tokens: u32,
+    /// 续写上下文截断（光标前，字符数）。
+    #[serde(default = "default_ai_context_before")]
+    pub ai_context_before: u32,
+    /// 续写上下文截断（光标后，字符数）。
+    #[serde(default = "default_ai_context_after")]
+    pub ai_context_after: u32,
+    /// 用户保存的 AI 服务档案（endpoint + model；密钥不在档案内）。
+    #[serde(default)]
+    pub ai_profiles: Vec<ProfileEntry>,
+    /// 设置结构版本（迁移链依据；缺失视为 v1 旧格式）。
+    #[serde(default = "default_settings_version")]
+    pub version: u32,
+}
+
+/// 当前设置结构版本。字段新增默认向后兼容；破坏性变更时在此挂迁移函数。
+pub const SETTINGS_VERSION: u32 = 2;
+
+/// 反序列化默认：旧格式文件无 version 字段，视为 v1（当前版本新写文件总是显式带版本）。
+fn default_settings_version() -> u32 {
+    1
+}
+
+/// 档案持久化条目。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProfileEntry {
+    pub name: String,
+    pub endpoint: String,
+    pub model: String,
+}
+
+fn default_ai_max_tokens() -> u32 {
+    512
+}
+fn default_ai_context_before() -> u32 {
+    2000
+}
+fn default_ai_context_after() -> u32 {
+    400
+}
+fn default_theme_dark() -> String {
+    "tokyo-night".into()
+}
+fn default_theme_light() -> String {
+    "crisp-paper".into()
 }
 
 /// 平台默认正文字体（跨平台适配 D7）：缺字体时由渲染回退链兜底。
@@ -84,6 +137,8 @@ impl Default for Settings {
             line_height: 1.45,
             editor_max_width: 920.0,
             theme_override: "system".into(),
+            theme_dark: default_theme_dark(),
+            theme_light: default_theme_light(),
             autosave_delay_ms: 800,
             tab_spaces: 2,
             focus_mode: false,
@@ -95,6 +150,11 @@ impl Default for Settings {
             ai_api_key: String::new(),
             ai_temperature: 0.5,
             ai_custom_system: String::new(),
+            ai_max_tokens: default_ai_max_tokens(),
+            ai_context_before: default_ai_context_before(),
+            ai_context_after: default_ai_context_after(),
+            ai_profiles: Vec::new(),
+            version: SETTINGS_VERSION,
         }
     }
 }
@@ -109,6 +169,8 @@ impl Settings {
             line_height: self.line_height.clamp(1.2, 2.2),
             editor_max_width: self.editor_max_width.clamp(640.0, 1400.0),
             theme_mode: nmd_ui::theme::ThemeMode::from_name(&self.theme_override),
+            theme_dark_id: self.theme_dark.clone(),
+            theme_light_id: self.theme_light.clone(),
             autosave_delay_ms: self.autosave_delay_ms,
             tab_spaces: if self.tab_spaces >= 4 { 4 } else { 2 },
             focus_mode: self.focus_mode,
@@ -118,8 +180,21 @@ impl Settings {
             ai_endpoint: self.ai_endpoint.clone(),
             ai_model: self.ai_model.clone(),
             ai_api_key: self.ai_api_key.clone(),
-            ai_temperature: self.ai_temperature.clamp(0.0, 1.2),
+            // 上限与 nmd-ai::commands 的请求侧 clamp(0.0, 1.5) 保持一致
+            ai_temperature: self.ai_temperature.clamp(0.0, 1.5),
             ai_custom_system: self.ai_custom_system.clone(),
+            ai_max_tokens: self.ai_max_tokens.clamp(64, 2048),
+            ai_context_before: self.ai_context_before.clamp(200, 8000),
+            ai_context_after: self.ai_context_after.clamp(0, 2000),
+            ai_profiles: self
+                .ai_profiles
+                .iter()
+                .map(|p| nmd_ui::theme::AiProfile {
+                    name: p.name.clone(),
+                    endpoint: p.endpoint.clone(),
+                    model: p.model.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -136,6 +211,8 @@ impl Settings {
                 nmd_ui::theme::ThemeMode::Dark => "dark".into(),
                 nmd_ui::theme::ThemeMode::System => "system".into(),
             },
+            theme_dark: ui.theme_dark_id.clone(),
+            theme_light: ui.theme_light_id.clone(),
             autosave_delay_ms: ui.autosave_delay_ms,
             tab_spaces: ui.tab_spaces,
             focus_mode: ui.focus_mode,
@@ -147,6 +224,19 @@ impl Settings {
             ai_api_key: ui.ai_api_key.clone(),
             ai_temperature: ui.ai_temperature,
             ai_custom_system: ui.ai_custom_system.clone(),
+            ai_max_tokens: ui.ai_max_tokens,
+            ai_context_before: ui.ai_context_before,
+            ai_context_after: ui.ai_context_after,
+            ai_profiles: ui
+                .ai_profiles
+                .iter()
+                .map(|p| ProfileEntry {
+                    name: p.name.clone(),
+                    endpoint: p.endpoint.clone(),
+                    model: p.model.clone(),
+                })
+                .collect(),
+            version: SETTINGS_VERSION,
         }
     }
 }
@@ -216,10 +306,25 @@ pub(crate) fn save_settings_in(dir: &Path, settings: &Settings) -> std::io::Resu
 }
 
 pub(crate) fn load_settings_in_with_secret(config: &Path, secret: &Path) -> Settings {
-    let mut settings: Settings = fs::read_to_string(settings_file(config))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let raw = fs::read_to_string(settings_file(config)).ok();
+    let parsed = raw
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Settings>(text).ok());
+    let mut settings = match (parsed, raw.as_deref()) {
+        (Some(s), _) => s,
+        // 解析失败（损坏/字段类型变更）：备份原文后回退默认，不再静默丢弃用户痕迹
+        (None, Some(text)) if !text.trim().is_empty() => {
+            let _ = fs::write(settings_file(config).with_extension("bak"), text);
+            Settings::default()
+        }
+        _ => Settings::default(),
+    };
+
+    // 版本迁移链：低于当前版本时标准化字段并重写（未来破坏性变更在此挂迁移函数）
+    if settings.version < SETTINGS_VERSION {
+        settings.version = SETTINGS_VERSION;
+        let _ = write_settings_json(config, &settings);
+    }
 
     let legacy_key = std::mem::take(&mut settings.ai_api_key);
     let sec_path = secret_file(secret);
@@ -291,6 +396,38 @@ mod tests {
             assert_eq!(mode, 0o600, "secret 文件权限应为 0600");
         }
         assert_eq!(load_settings_in_with_secret(&cfg, &sec), settings);
+    }
+
+    #[test]
+    fn corrupt_settings_file_backs_up_and_falls_back_to_defaults() {
+        let cfg = temp_dir("corrupt-cfg");
+        let sec = temp_dir("corrupt-sec");
+        fs::write(cfg.join("settings.json"), "{ broken json !!!").unwrap();
+
+        let loaded = load_settings_in_with_secret(&cfg, &sec);
+        assert_eq!(loaded, Settings::default(), "损坏文件应回退默认");
+        // 原文备份保留（用户痕迹不丢）
+        let backup = fs::read_to_string(cfg.join("settings.bak")).unwrap();
+        assert_eq!(backup, "{ broken json !!!");
+    }
+
+    #[test]
+    fn legacy_settings_file_gets_version_stamp() {
+        let cfg = temp_dir("version-cfg");
+        let sec = temp_dir("version-sec");
+        // 旧版 settings.json（无 version 字段，v1 格式）
+        fs::write(
+            cfg.join("settings.json"),
+            r#"{"body_font":"Old Font","base_font_size":16.0}"#,
+        )
+        .unwrap();
+
+        let loaded = load_settings_in_with_secret(&cfg, &sec);
+        assert_eq!(loaded.body_font, "Old Font");
+        assert_eq!(loaded.version, SETTINGS_VERSION, "应补版本戳");
+        // 已重写为带版本的规范 JSON
+        let raw = fs::read_to_string(cfg.join("settings.json")).unwrap();
+        assert!(raw.contains("\"version\": 2"), "应回写版本化 JSON：{raw}");
     }
 
     #[test]

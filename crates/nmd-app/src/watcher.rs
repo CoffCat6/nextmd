@@ -57,33 +57,6 @@ pub fn init() {
     let _ = SIGNALS.set(signals);
 }
 
-/// 把新增的关注路径（工作区目录 / 活动文档）加入监听；已监听过的跳过。
-pub fn watch_paths(paths: impl IntoIterator<Item = PathBuf>) {
-    let Some(signals) = SIGNALS.get() else {
-        return;
-    };
-    let Ok(mut watcher) = signals.watcher.lock() else {
-        return;
-    };
-    let mut watched = match signals.watched.lock() {
-        Ok(set) => set,
-        Err(_) => return,
-    };
-    for path in paths {
-        if path.as_os_str().is_empty() || !watched.insert(path.clone()) {
-            continue;
-        }
-        let recursive = path.is_dir();
-        let mode = if recursive {
-            RecursiveMode::Recursive
-        } else {
-            RecursiveMode::NonRecursive
-        };
-        // 已在监听 / 权限不足等错误一律忽略（轮询兜底仍在）
-        let _ = watcher.watch(&path, mode);
-    }
-}
-
 /// 本应用完成一次目标文件写盘后调用：快速通道据此跳过自家保存事件。
 pub fn note_self_write() {
     if let Some(signals) = SIGNALS.get() {
@@ -107,14 +80,47 @@ pub fn is_active() -> bool {
     SIGNALS.get().is_some()
 }
 
-/// 活动文档路径变化时重新校准监听（供轮询循环调用）。
+/// 活动文档路径变化时重新校准监听（供轮询循环调用）：
+/// 移除不再关注的旧路径（切换工作区/文档后残留），再补上新的关注路径。
 pub fn retarget(active_path: Option<&Path>, ws_dir: Option<&Path>) {
-    let mut paths = Vec::new();
+    let mut desired: Vec<PathBuf> = Vec::new();
     if let Some(p) = active_path {
-        paths.push(p.to_path_buf());
+        desired.push(p.to_path_buf());
     }
     if let Some(d) = ws_dir {
-        paths.push(d.to_path_buf());
+        desired.push(d.to_path_buf());
     }
-    watch_paths(paths);
+    let Some(signals) = SIGNALS.get() else {
+        return;
+    };
+    let Ok(mut watcher) = signals.watcher.lock() else {
+        return;
+    };
+    let Ok(mut watched) = signals.watched.lock() else {
+        return;
+    };
+    // 先移除失效路径：否则旧工作区目录被递归监听（OS 句柄泄漏 + 失效事件
+    // 持续抬升 event_epoch 触发无用扫描）
+    let stale: Vec<PathBuf> = watched
+        .iter()
+        .filter(|p| !desired.contains(p))
+        .cloned()
+        .collect();
+    for path in stale {
+        let _ = watcher.unwatch(&path);
+        watched.remove(&path);
+    }
+    for path in desired {
+        if path.as_os_str().is_empty() || !watched.insert(path.clone()) {
+            continue;
+        }
+        let recursive = path.is_dir();
+        let mode = if recursive {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        };
+        // 已在监听 / 权限不足等错误一律忽略（轮询兜底仍在）
+        let _ = watcher.watch(&path, mode);
+    }
 }

@@ -174,6 +174,21 @@ impl BlockPrototype {
         }
     }
 
+    /// 请求删除工作区文件：先弹确认，用户确认后才真正删除。
+    pub(super) fn begin_delete_workspace_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.dismiss_overlays();
+        self.pending_close = Some(PendingClose::DeleteFile(path));
+        cx.notify();
+    }
+
+    /// 删除确认弹窗的「删除」按钮：执行物理删除。
+    pub(super) fn confirm_pending_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(PendingClose::DeleteFile(path)) = self.pending_close.take() else {
+            return;
+        };
+        self.delete_workspace_file(&path, cx);
+    }
+
     pub(super) fn delete_workspace_file(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Err(err) = std::fs::remove_file(path) {
             self.set_note(Some(format!("删除文件失败：{err}")), cx);
@@ -531,6 +546,9 @@ impl BlockPrototype {
                 }
                 cx.emit(EditorEvent::SaveAndCloseWindow(to_save));
             }
+            PendingClose::DeleteFile(_) => {
+                // 删除确认弹窗使用独立的确认按钮，不会走到这里
+            }
         }
         cx.notify();
     }
@@ -550,6 +568,9 @@ impl BlockPrototype {
                     tab.dirty = false;
                 }
                 cx.emit(EditorEvent::CloseWindow);
+            }
+            PendingClose::DeleteFile(_) => {
+                // 删除确认弹窗使用独立的确认按钮，不会走到这里
             }
         }
         cx.notify();

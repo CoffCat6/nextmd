@@ -4,7 +4,7 @@ use super::*;
 
 impl Render for BlockPrototype {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = theme_for_mode(self.settings.theme_mode, window.appearance());
+        let theme = theme_for_settings(&self.settings, window.appearance());
         // 派生缓存同步：编辑日志 → 视觉行数（wrap 布局）→ 行高表
         let edit_log = self.doc.take_edit_log();
         self.apply_edit_log_to_layout(&edit_log, window, self.settings.base_font_size, false);
@@ -137,6 +137,8 @@ impl Render for BlockPrototype {
                     self.search_whole_word,
                     self.search_regex,
                     regex_invalid,
+                    self.search_preserve_case,
+                    self.search_scope.is_some(),
                     cx,
                 )
             }))
@@ -557,86 +559,121 @@ impl Render for BlockPrototype {
                 self.export_dialog_open
                     .then(|| render_export_dialog(&theme, self.export_dialog_state, cx)),
             )
-            .children(self.pending_close.as_ref().map(|pending| {
-                let message = match pending {
-                    PendingClose::Tab(idx) => {
-                        let name = self
-                            .tabs
-                            .get(*idx)
-                            .and_then(|t| t.path.as_ref())
-                            .or_else(|| {
-                                (*idx == self.active_tab)
-                                    .then_some(&self.path)
-                                    .and_then(|p| p.as_ref())
-                            })
-                            .and_then(|p| p.file_name())
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "未命名".into());
-                        format!("文档「{name}」有未保存的修改，是否保存后再关闭？")
-                    }
-                    PendingClose::Window => {
-                        "当前存在未保存的文档修改，是否在退出前保存？".to_string()
-                    }
-                };
-                deferred(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgba(theme.modal_backdrop))
-                        .occlude()
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                        )
-                        .child(
-                            div()
-                                .w(px(400.))
-                                .p_5()
-                                .rounded_lg()
-                                .bg(rgb(theme.surface))
-                                .border_1()
-                                .border_color(rgb(theme.overlay))
-                                .shadow_lg()
-                                .flex()
-                                .flex_col()
-                                .gap_4()
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(gpui::FontWeight(600.))
-                                        .text_color(rgb(theme.fg))
-                                        .child("未保存更改确认"),
-                                )
-                                .child(div().text_sm().text_color(rgb(theme.muted)).child(message))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .justify_end()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .px_3()
-                                                .py_1p5()
-                                                .rounded_md()
-                                                .cursor_pointer()
-                                                .text_sm()
-                                                .bg(rgb(theme.body_bg))
-                                                .text_color(rgb(theme.muted))
-                                                .hover(|s| s.text_color(rgb(theme.fg)))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.cancel_pending_close(cx);
-                                                    }),
-                                                )
-                                                .child("取消"),
-                                        )
-                                        .child(
+            .children(self.render_confirm_dialog(&theme, cx))
+            // 中间工作区（侧边栏抽屉 + 编辑预览区）
+            .child(self.render_workspace(
+                &theme,
+                in_table,
+                active_table_align,
+                active_table_summary,
+                cx,
+            ))
+            // 底部状态栏（极简 24px 高度）
+            .child(self.render_status_bar(&theme, &status))
+    }
+}
+
+impl BlockPrototype {
+    /// 待确认弹窗（未保存关闭 / 删除文件；由 render 从主链拆出）。
+    fn render_confirm_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.pending_close.as_ref().map(|pending| {
+            let (title, message, is_delete) = match pending {
+                PendingClose::Tab(idx) => {
+                    let name = self
+                        .tabs
+                        .get(*idx)
+                        .and_then(|t| t.path.as_ref())
+                        .or_else(|| {
+                            (*idx == self.active_tab)
+                                .then_some(&self.path)
+                                .and_then(|p| p.as_ref())
+                        })
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "未命名".into());
+                    (
+                        "未保存更改确认",
+                        format!("文档「{name}」有未保存的修改，是否保存后再关闭？"),
+                        false,
+                    )
+                }
+                PendingClose::Window => (
+                    "未保存更改确认",
+                    "当前存在未保存的文档修改，是否在退出前保存？".to_string(),
+                    false,
+                ),
+                PendingClose::DeleteFile(path) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    (
+                        "删除文件确认",
+                        format!("确定要永久删除文件「{name}」吗？此操作无法撤销。"),
+                        true,
+                    )
+                }
+            };
+            deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(theme.modal_backdrop))
+                    .occlude()
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(
+                        div()
+                            .w(px(400.))
+                            .p_5()
+                            .rounded_lg()
+                            .bg(rgb(theme.surface))
+                            .border_1()
+                            .border_color(rgb(theme.overlay))
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight(600.))
+                                    .text_color(rgb(theme.fg))
+                                    .child(title),
+                            )
+                            .child(div().text_sm().text_color(rgb(theme.muted)).child(message))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_sm()
+                                            .bg(rgb(theme.body_bg))
+                                            .text_color(rgb(theme.muted))
+                                            .hover(|s| s.text_color(rgb(theme.fg)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.cancel_pending_close(cx);
+                                                }),
+                                            )
+                                            .child("取消"),
+                                    )
+                                    .when(!is_delete, |row| {
+                                        row.child(
                                             div()
                                                 .px_3()
                                                 .py_1p5()
@@ -654,415 +691,370 @@ impl Render for BlockPrototype {
                                                 )
                                                 .child("放弃更改"),
                                         )
-                                        .child(
-                                            div()
-                                                .px_3()
-                                                .py_1p5()
-                                                .rounded_md()
-                                                .cursor_pointer()
-                                                .text_sm()
-                                                .bg(rgb(theme.blue))
-                                                .text_color(rgb(0xffffff))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
+                                    })
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_sm()
+                                            .bg(rgb(theme.blue))
+                                            .text_color(rgb(0xffffff))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if is_delete {
+                                                        this.confirm_pending_delete(cx);
+                                                    } else {
                                                         this.confirm_pending_close_save(cx);
-                                                    }),
-                                                )
-                                                .child("保存并关闭"),
-                                        ),
-                                ),
-                        ),
+                                                    }
+                                                }),
+                                            )
+                                            .child(if is_delete {
+                                                "删除"
+                                            } else {
+                                                "保存并关闭"
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            .with_priority(50)
+            .into_any_element()
+        })
+    }
+
+    /// 中部工作区（侧边栏抽屉 + 编辑/预览双栏）。
+    fn render_workspace(
+        &self,
+        theme: &Theme,
+        in_table: bool,
+        active_table_align: Option<nmd_engine::commands::TableAlignment>,
+        active_table_summary: Option<(usize, usize, usize, usize)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .children(self.sidebar_open.then(|| {
+                let outline_anchor = self.outline_scroll_anchor_offset();
+                sidebar_drawer(
+                    theme,
+                    self.sidebar_tab,
+                    self.workspace_dir.as_deref(),
+                    &self.workspace_files,
+                    &self.workspace_filter_input,
+                    &self.expanded_folders,
+                    &self.outline,
+                    &self.collapsed_outline_headings,
+                    outline_anchor,
+                    &self.backlinks,
+                    &self.workspace_search_input,
+                    self.workspace_search_case,
+                    &self.workspace_search_hits,
+                    self.path.as_deref(),
+                    self.renaming_path.as_deref(),
+                    &self.rename_input,
+                    &self.sidebar_scroll_handle,
+                    &self.sidebar_scrollbar,
+                    cx,
                 )
-                .with_priority(50)
             }))
-            // 中间工作区（侧边栏抽屉 + 编辑预览区）
             .child(
                 div()
                     .flex()
-                    .flex_row()
+                    .flex_col()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
-                    .children(self.sidebar_open.then(|| {
-                        let outline_anchor = self.outline_scroll_anchor_offset();
-                        sidebar_drawer(
-                            &theme,
-                            self.sidebar_tab,
-                            self.workspace_dir.as_deref(),
-                            &self.workspace_files,
-                            &self.workspace_filter_input,
-                            &self.expanded_folders,
-                            &self.outline,
-                            &self.collapsed_outline_headings,
-                            outline_anchor,
-                            &self.backlinks,
-                            &self.workspace_search_input,
-                            self.workspace_search_case,
-                            &self.workspace_search_hits,
-                            self.path.as_deref(),
-                            self.renaming_path.as_deref(),
-                            &self.rename_input,
-                            &self.sidebar_scroll_handle,
-                            &self.sidebar_scrollbar,
+                    .children((self.tabs.len() > 1).then(|| {
+                        tabs_bar(
+                            theme,
+                            &self.tabs,
+                            self.active_tab,
+                            &self.tabs_scroll_handle,
+                            &self.tabs_scrollbar,
                             cx,
                         )
                     }))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
+                            .flex_row()
                             .flex_1()
-                            .min_w_0()
                             .min_h_0()
-                            .children((self.tabs.len() > 1).then(|| {
-                                tabs_bar(
-                                    &theme,
-                                    &self.tabs,
-                                    self.active_tab,
-                                    &self.tabs_scroll_handle,
-                                    &self.tabs_scrollbar,
-                                    cx,
-                                )
-                            }))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
+                                    .relative()
                                     .flex_1()
                                     .min_h_0()
+                                    .min_w_0()
                                     .child(
                                         div()
-                                            .relative()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .size_full()
-                                                    .id("editor-scroll")
-                                                    .overflow_y_scroll()
-                                                    .track_scroll(&self.scroll_handle)
-                                                    .on_scroll_wheel(
-                                                        cx.listener(|_, _, _, cx| cx.notify()),
-                                                    )
-                                                    .key_context("BlockEditor")
-                                                    .track_focus(&self.focus)
-                                                    .cursor(
-                                                        if self.hovered_copy_block.is_some()
-                                                            || self.hovered_link.is_some()
-                                                        {
-                                                            CursorStyle::PointingHand
-                                                        } else {
-                                                            CursorStyle::IBeam
-                                                        },
-                                                    )
-                                                    .on_action(cx.listener(Self::backspace))
-                                                    .on_action(cx.listener(Self::delete_forward))
-                                                    .on_action(cx.listener(Self::enter))
-                                                    .on_action(cx.listener(Self::left))
-                                                    .on_action(cx.listener(Self::right))
-                                                    .on_action(cx.listener(Self::up))
-                                                    .on_action(cx.listener(Self::down))
-                                                    .on_action(cx.listener(Self::home))
-                                                    .on_action(cx.listener(Self::end))
-                                                    .on_action(cx.listener(Self::page_up))
-                                                    .on_action(cx.listener(Self::page_down))
-                                                    .on_action(cx.listener(Self::word_left))
-                                                    .on_action(cx.listener(Self::word_right))
-                                                    .on_action(cx.listener(Self::select_left))
-                                                    .on_action(cx.listener(Self::select_right))
-                                                    .on_action(cx.listener(Self::select_up))
-                                                    .on_action(cx.listener(Self::select_down))
-                                                    .on_action(cx.listener(Self::select_home))
-                                                    .on_action(cx.listener(Self::select_end))
-                                                    .on_action(cx.listener(Self::select_page_up))
-                                                    .on_action(cx.listener(Self::select_page_down))
-                                                    .on_action(cx.listener(Self::select_word_left))
-                                                    .on_action(cx.listener(Self::select_word_right))
-                                                    .on_action(cx.listener(Self::select_all))
-                                                    .on_action(cx.listener(Self::copy))
-                                                    .on_action(cx.listener(Self::cut))
-                                                    .on_action(cx.listener(Self::paste))
-                                                    .on_action(cx.listener(Self::undo))
-                                                    .on_action(cx.listener(Self::redo))
-                                                    .on_action(cx.listener(Self::save))
-                                                    .on_action(cx.listener(Self::open))
-                                                    .on_action(cx.listener(Self::new_doc))
-                                                    .on_action(
-                                                        cx.listener(Self::export_html_action),
-                                                    )
-                                                    .on_action(cx.listener(Self::export_pdf_action))
-                                                    .on_action(
-                                                        cx.listener(Self::export_docx_action),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(Self::open_folder_action),
-                                                    )
-                                                    .on_action(cx.listener(Self::close_tab_action))
-                                                    .on_action(
-                                                        cx.listener(Self::toggle_preview_action),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(
-                                                            Self::toggle_source_mode_action,
-                                                        ),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(Self::toggle_sidebar_action),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(Self::search_open_action),
-                                                    )
-                                                    .on_action(cx.listener(Self::search_next))
-                                                    .on_action(cx.listener(Self::search_prev))
-                                                    .on_action(
-                                                        cx.listener(Self::search_close_action),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(Self::replace_current_action),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(Self::replace_all_action),
-                                                    )
-                                                    .on_action(cx.listener(Self::toggle_perf))
-                                                    .on_action(cx.listener(Self::heading_1))
-                                                    .on_action(cx.listener(Self::heading_2))
-                                                    .on_action(cx.listener(Self::heading_3))
-                                                    .on_action(cx.listener(Self::heading_4))
-                                                    .on_action(cx.listener(Self::heading_5))
-                                                    .on_action(cx.listener(Self::heading_6))
-                                                    .on_action(cx.listener(Self::body_text))
-                                                    .on_action(cx.listener(Self::indent_action))
-                                                    .on_action(cx.listener(Self::outdent_action))
-                                                    .on_action(cx.listener(Self::toggle_bold))
-                                                    .on_action(cx.listener(Self::toggle_italic))
-                                                    .on_action(
-                                                        cx.listener(Self::toggle_inline_code),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(Self::toggle_strikethrough),
-                                                    )
-                                                    .on_action(cx.listener(Self::toggle_highlight))
-                                                    .on_action(
-                                                        cx.listener(Self::insert_link_action),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(Self::insert_code_block_action),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(Self::toggle_bullet_list),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(Self::toggle_ordered_list),
-                                                    )
-                                                    .on_action(cx.listener(Self::toggle_task_list))
-                                                    .on_action(cx.listener(Self::toggle_quote))
-                                                    .on_action(
-                                                        cx.listener(Self::move_line_up_action),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(Self::move_line_down_action),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(Self::duplicate_line_action),
-                                                    )
-                                                    .on_action(
-                                                        cx.listener(Self::ai_continue_action),
-                                                    )
-                                                    .on_action(cx.listener(Self::ai_polish_action))
-                                                    .on_key_down(cx.listener(Self::on_key_down))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(Self::on_mouse_down),
-                                                    )
-                                                    .on_mouse_down(
-                                                        MouseButton::Right,
-                                                        cx.listener(Self::on_editor_right_click),
-                                                    )
-                                                    .on_mouse_move(cx.listener(Self::on_mouse_move))
-                                                    .on_mouse_up(
-                                                        MouseButton::Left,
-                                                        cx.listener(Self::on_mouse_up),
-                                                    )
-                                                    .on_mouse_up_out(
-                                                        MouseButton::Left,
-                                                        cx.listener(Self::on_mouse_up),
-                                                    )
-                                                    .bg(rgb(theme.bg))
-                                                    .child(
-                                                        div()
-                                                            .w_full()
-                                                            .flex()
-                                                            .justify_center()
-                                                            .child(
-                                                                div()
-                                                                    .w_full()
-                                                                    .max_w(if self.preview_mode {
-                                                                        px(self
-                                                                            .settings
-                                                                            .editor_max_width
-                                                                            .min(820.0))
-                                                                    } else {
-                                                                        px(self
-                                                                            .settings
-                                                                            .editor_max_width)
-                                                                    })
-                                                                    .px_8()
-                                                                    .py_6()
-                                                                    .text_size(px(self
-                                                                        .settings
-                                                                        .base_font_size))
-                                                                    .child(BlocksElement {
-                                                                        view: cx.entity(),
-                                                                    }),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(crate::scrollbar::Scrollbar::vertical(
-                                                self.scroll_handle.clone(),
-                                                self.editor_scrollbar.clone(),
-                                                &theme,
-                                            ))
-                                            .children(in_table.then(|| {
-                                                panels::table_floating_toolbar(
-                                                    &theme,
-                                                    active_table_align,
-                                                    active_table_summary,
-                                                    self.table_toolbar_collapsed,
-                                                    self.table_toolbar_more,
-                                                    self.active_table_anchor.get(),
-                                                    cx,
-                                                )
-                                            }))
-                                            .children(self.hovered_link_preview.as_ref().map(
-                                                |preview| {
-                                                    div()
-                                                        .absolute()
-                                                        .bottom_2()
-                                                        .right_4()
-                                                        .max_w(px(420.))
-                                                        .px_2p5()
-                                                        .py_1()
-                                                        .rounded_md()
-                                                        .bg(rgb(theme.surface))
-                                                        .border_1()
-                                                        .border_color(rgb(theme.overlay))
-                                                        .shadow_md()
-                                                        .text_xs()
-                                                        .text_color(rgb(theme.fg))
-                                                        .truncate()
-                                                        .child(preview.clone())
+                                            .size_full()
+                                            .id("editor-scroll")
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.scroll_handle)
+                                            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+                                            .key_context("BlockEditor")
+                                            .track_focus(&self.focus)
+                                            .cursor(
+                                                if self.hovered_copy_block.is_some()
+                                                    || self.hovered_link.is_some()
+                                                {
+                                                    CursorStyle::PointingHand
+                                                } else {
+                                                    CursorStyle::IBeam
                                                 },
-                                            )),
-                                    )
-                                    .children(self.preview_mode.then(|| {
-                                        div()
-                                            .relative()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .min_w_0()
-                                            .bg(rgb(theme.surface))
-                                            .border_l_1()
-                                            .border_color(rgb(theme.overlay))
-                                            .child(
-                                                div()
-                                                    .id("preview-scroll")
-                                                    .track_scroll(&self.preview_scroll_handle)
-                                                    .on_scroll_wheel(
-                                                        cx.listener(|_, _, _, cx| cx.notify()),
-                                                    )
-                                                    .size_full()
-                                                    .overflow_y_scroll()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(Self::jump_from_preview),
-                                                    )
-                                                    .on_mouse_move(cx.listener(Self::on_mouse_move))
-                                                    .cursor(if self.hovered_copy_block.is_some() {
-                                                        CursorStyle::PointingHand
-                                                    } else {
-                                                        CursorStyle::Arrow
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .w_full()
-                                                            .flex()
-                                                            .justify_center()
-                                                            .child(
-                                                                div()
-                                                                    .w_full()
-                                                                    .max_w(px(self
-                                                                        .settings
-                                                                        .editor_max_width
-                                                                        .min(820.0)))
-                                                                    .px_8()
-                                                                    .py_6()
-                                                                    .text_size(px(self
-                                                                        .settings
-                                                                        .base_font_size))
-                                                                    .child(PreviewPane {
-                                                                        view: cx.entity(),
-                                                                    }),
-                                                            ),
-                                                    ),
                                             )
-                                            .child(crate::scrollbar::Scrollbar::vertical(
-                                                self.preview_scroll_handle.clone(),
-                                                self.preview_scrollbar.clone(),
-                                                &theme,
-                                            ))
+                                            .on_action(cx.listener(Self::backspace))
+                                            .on_action(cx.listener(Self::delete_forward))
+                                            .on_action(cx.listener(Self::enter))
+                                            .on_action(cx.listener(Self::left))
+                                            .on_action(cx.listener(Self::right))
+                                            .on_action(cx.listener(Self::up))
+                                            .on_action(cx.listener(Self::down))
+                                            .on_action(cx.listener(Self::home))
+                                            .on_action(cx.listener(Self::end))
+                                            .on_action(cx.listener(Self::page_up))
+                                            .on_action(cx.listener(Self::page_down))
+                                            .on_action(cx.listener(Self::word_left))
+                                            .on_action(cx.listener(Self::word_right))
+                                            .on_action(cx.listener(Self::select_left))
+                                            .on_action(cx.listener(Self::select_right))
+                                            .on_action(cx.listener(Self::select_up))
+                                            .on_action(cx.listener(Self::select_down))
+                                            .on_action(cx.listener(Self::select_home))
+                                            .on_action(cx.listener(Self::select_end))
+                                            .on_action(cx.listener(Self::select_page_up))
+                                            .on_action(cx.listener(Self::select_page_down))
+                                            .on_action(cx.listener(Self::select_word_left))
+                                            .on_action(cx.listener(Self::select_word_right))
+                                            .on_action(cx.listener(Self::select_all))
+                                            .on_action(cx.listener(Self::copy))
+                                            .on_action(cx.listener(Self::cut))
+                                            .on_action(cx.listener(Self::paste))
+                                            .on_action(cx.listener(Self::undo))
+                                            .on_action(cx.listener(Self::redo))
+                                            .on_action(cx.listener(Self::save))
+                                            .on_action(cx.listener(Self::open))
+                                            .on_action(cx.listener(Self::new_doc))
+                                            .on_action(cx.listener(Self::export_html_action))
+                                            .on_action(cx.listener(Self::export_pdf_action))
+                                            .on_action(cx.listener(Self::export_docx_action))
+                                            .on_action(cx.listener(Self::open_folder_action))
+                                            .on_action(cx.listener(Self::close_tab_action))
+                                            .on_action(cx.listener(Self::toggle_preview_action))
+                                            .on_action(cx.listener(Self::toggle_source_mode_action))
+                                            .on_action(cx.listener(Self::toggle_sidebar_action))
+                                            .on_action(cx.listener(Self::search_open_action))
+                                            .on_action(cx.listener(Self::search_next))
+                                            .on_action(cx.listener(Self::search_prev))
+                                            .on_action(cx.listener(Self::search_close_action))
+                                            .on_action(cx.listener(Self::replace_current_action))
+                                            .on_action(cx.listener(Self::replace_all_action))
+                                            .on_action(cx.listener(Self::toggle_perf))
+                                            .on_action(cx.listener(Self::heading_1))
+                                            .on_action(cx.listener(Self::heading_2))
+                                            .on_action(cx.listener(Self::heading_3))
+                                            .on_action(cx.listener(Self::heading_4))
+                                            .on_action(cx.listener(Self::heading_5))
+                                            .on_action(cx.listener(Self::heading_6))
+                                            .on_action(cx.listener(Self::body_text))
+                                            .on_action(cx.listener(Self::indent_action))
+                                            .on_action(cx.listener(Self::outdent_action))
+                                            .on_action(cx.listener(Self::toggle_bold))
+                                            .on_action(cx.listener(Self::toggle_italic))
+                                            .on_action(cx.listener(Self::toggle_inline_code))
+                                            .on_action(cx.listener(Self::toggle_strikethrough))
+                                            .on_action(cx.listener(Self::toggle_highlight))
+                                            .on_action(cx.listener(Self::insert_link_action))
+                                            .on_action(cx.listener(Self::insert_code_block_action))
+                                            .on_action(cx.listener(Self::toggle_bullet_list))
+                                            .on_action(cx.listener(Self::toggle_ordered_list))
+                                            .on_action(cx.listener(Self::toggle_task_list))
+                                            .on_action(cx.listener(Self::toggle_quote))
+                                            .on_action(cx.listener(Self::move_line_up_action))
+                                            .on_action(cx.listener(Self::move_line_down_action))
+                                            .on_action(cx.listener(Self::duplicate_line_action))
+                                            .on_action(cx.listener(Self::ai_continue_action))
+                                            .on_action(cx.listener(Self::ai_polish_action))
+                                            .on_key_down(cx.listener(Self::on_key_down))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(Self::on_mouse_down),
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(Self::on_editor_right_click),
+                                            )
+                                            .on_mouse_move(cx.listener(Self::on_mouse_move))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(Self::on_mouse_up),
+                                            )
+                                            .on_mouse_up_out(
+                                                MouseButton::Left,
+                                                cx.listener(Self::on_mouse_up),
+                                            )
+                                            .bg(rgb(theme.bg))
+                                            .child(
+                                                div().w_full().flex().justify_center().child(
+                                                    div()
+                                                        .w_full()
+                                                        .max_w(if self.preview_mode {
+                                                            px(self
+                                                                .settings
+                                                                .editor_max_width
+                                                                .min(820.0))
+                                                        } else {
+                                                            px(self.settings.editor_max_width)
+                                                        })
+                                                        .px_8()
+                                                        .py_6()
+                                                        .text_size(px(self.settings.base_font_size))
+                                                        .child(BlocksElement { view: cx.entity() }),
+                                                ),
+                                            ),
+                                    )
+                                    .child(crate::scrollbar::Scrollbar::vertical(
+                                        self.scroll_handle.clone(),
+                                        self.editor_scrollbar.clone(),
+                                        theme,
+                                    ))
+                                    .children(in_table.then(|| {
+                                        panels::table_floating_toolbar(
+                                            theme,
+                                            active_table_align,
+                                            active_table_summary,
+                                            self.table_toolbar_collapsed,
+                                            self.table_toolbar_more,
+                                            self.active_table_anchor.get(),
+                                            cx,
+                                        )
+                                    }))
+                                    .children(self.hovered_link_preview.as_ref().map(|preview| {
+                                        div()
+                                            .absolute()
+                                            .bottom_2()
+                                            .right_4()
+                                            .max_w(px(420.))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(theme.surface))
+                                            .border_1()
+                                            .border_color(rgb(theme.overlay))
+                                            .shadow_md()
+                                            .text_xs()
+                                            .text_color(rgb(theme.fg))
+                                            .truncate()
+                                            .child(preview.clone())
                                     })),
-                            ),
+                            )
+                            .children(self.preview_mode.then(|| {
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .bg(rgb(theme.surface))
+                                    .border_l_1()
+                                    .border_color(rgb(theme.overlay))
+                                    .child(
+                                        div()
+                                            .id("preview-scroll")
+                                            .track_scroll(&self.preview_scroll_handle)
+                                            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+                                            .size_full()
+                                            .overflow_y_scroll()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(Self::jump_from_preview),
+                                            )
+                                            .on_mouse_move(cx.listener(Self::on_mouse_move))
+                                            .cursor(if self.hovered_copy_block.is_some() {
+                                                CursorStyle::PointingHand
+                                            } else {
+                                                CursorStyle::Arrow
+                                            })
+                                            .child(
+                                                div().w_full().flex().justify_center().child(
+                                                    div()
+                                                        .w_full()
+                                                        .max_w(px(self
+                                                            .settings
+                                                            .editor_max_width
+                                                            .min(820.0)))
+                                                        .px_8()
+                                                        .py_6()
+                                                        .text_size(px(self.settings.base_font_size))
+                                                        .child(PreviewPane { view: cx.entity() }),
+                                                ),
+                                            ),
+                                    )
+                                    .child(crate::scrollbar::Scrollbar::vertical(
+                                        self.preview_scroll_handle.clone(),
+                                        self.preview_scrollbar.clone(),
+                                        theme,
+                                    ))
+                            })),
                     ),
             )
-            // 底部状态栏（极简 24px 高度）
+            .into_any_element()
+    }
+
+    /// 底部状态栏（极简 24px 高度）。
+    fn render_status_bar(&self, theme: &Theme, status: &str) -> AnyElement {
+        div()
+            .h(px(24.))
+            .w_full()
+            .flex()
+            .flex_row()
+            .justify_between()
+            .items_center()
+            .px_3()
+            .bg(rgb(theme.surface))
+            .border_t_1()
+            .border_color(rgb(theme.overlay))
+            .text_xs()
+            .text_color(rgb(theme.muted))
+            .child(div().child(status.to_string()))
             .child(
                 div()
-                    .h(px(24.))
-                    .w_full()
                     .flex()
-                    .flex_row()
-                    .justify_between()
                     .items_center()
-                    .px_3()
-                    .bg(rgb(theme.surface))
-                    .border_t_1()
-                    .border_color(rgb(theme.overlay))
-                    .text_xs()
-                    .text_color(rgb(theme.muted))
-                    .child(div().child(status))
-                    .child(
+                    .gap_3()
+                    .children(self.hovered_link.as_ref().map(|link| {
+                        let display = link.strip_prefix("wiki:").map_or_else(
+                            || format!("Ctrl+点击打开：{link}"),
+                            |t| format!("Ctrl+点击打开：[[{t}]]"),
+                        );
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .children(self.hovered_link.as_ref().map(|link| {
-                                let display = link.strip_prefix("wiki:").map_or_else(
-                                    || format!("Ctrl+点击打开：{link}"),
-                                    |t| format!("Ctrl+点击打开：[[{t}]]"),
-                                );
+                            .max_w(px(360.))
+                            .truncate()
+                            .text_color(rgb(theme.blue))
+                            .child(display)
+                    }))
+                    .children(
+                        self.hovered_link
+                            .is_none()
+                            .then_some(self.hovered_math.as_ref())
+                            .flatten()
+                            .map(|latex| {
                                 div()
-                                    .max_w(px(360.))
+                                    .max_w(px(320.))
                                     .truncate()
                                     .text_color(rgb(theme.blue))
-                                    .child(display)
-                            }))
-                            .children(
-                                self.hovered_link
-                                    .is_none()
-                                    .then_some(self.hovered_math.as_ref())
-                                    .flatten()
-                                    .map(|latex| {
-                                        div()
-                                            .max_w(px(320.))
-                                            .truncate()
-                                            .text_color(rgb(theme.blue))
-                                            .child(format!("∑ 点击编辑公式：{latex}"))
-                                    }),
-                            )
-                            .child(div().child(ime_backend()))
-                            .child(div().child("UTF-8")),
-                    ),
+                                    .child(format!("∑ 点击编辑公式：{latex}"))
+                            }),
+                    )
+                    .child(div().child(ime_backend()))
+                    .child(div().child("UTF-8")),
             )
+            .into_any_element()
     }
 }
