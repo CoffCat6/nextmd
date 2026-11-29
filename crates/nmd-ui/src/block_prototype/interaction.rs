@@ -1,0 +1,901 @@
+//! 键鼠事件、剪贴板、文件拖放与文档几何命中测试（单元格 / 数学公式 / 超链接 / 任务复选框）。
+
+use super::*;
+
+impl BlockPrototype {
+    pub(super) fn jump_from_preview(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pht = self.preview_hit_test.borrow();
+        if let Some(&(_, block_index)) = pht
+            .preview_code_copy_boxes
+            .iter()
+            .rev()
+            .find(|(b, _)| b.contains(&event.position))
+        {
+            drop(pht);
+            self.copy_code_block(block_index, cx);
+            window.focus(&self.focus.clone());
+            return;
+        }
+        let Some(index) = pht.preview_entries.iter().position(|(origin, height)| {
+            event.position.y >= origin.y && event.position.y <= origin.y + *height
+        }) else {
+            return;
+        };
+        let line = pht.preview_entries_base + index;
+        drop(pht);
+        self.commit_mark();
+        self.sel = Selection::collapsed(self.doc.line_start(line.min(self.doc.line_count() - 1)));
+        self.sync_col();
+        window.focus(&self.focus.clone());
+        cx.notify();
+    }
+
+    pub(super) fn open_recent(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.dismiss_overlays();
+        cx.emit(EditorEvent::OpenPath(path));
+    }
+
+    // ---- 剪贴板与文件拖放 ----
+
+    pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let text = commands::selection_text(&self.doc, &self.sel);
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    pub(super) fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        let text = commands::selection_text(&self.doc, &self.sel);
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.commit_mark();
+        let now = self.now();
+        if !self.in_grid_table()
+            || !commands::table_backspace(&mut self.doc, &mut self.sel, &mut self.history, now)
+        {
+            let range = self.sel.range();
+            commands::delete_range(&mut self.doc, &mut self.sel, &mut self.history, range, now);
+        }
+        self.mark_dirty(cx);
+        self.schedule_autosave(cx);
+        self.sync_col();
+        cx.notify();
+    }
+
+    pub(super) fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(text) = item.text() {
+            self.commit_mark();
+            let now = self.now();
+            if !self.in_grid_table()
+                || !commands::table_paste(
+                    &mut self.doc,
+                    &mut self.sel,
+                    &mut self.history,
+                    &text,
+                    now,
+                )
+            {
+                commands::paste(&mut self.doc, &mut self.sel, &mut self.history, &text, now);
+            }
+            self.mark_dirty(cx);
+            self.schedule_autosave(cx);
+            self.clamp_sel();
+            self.sync_col();
+            window.invalidate_character_coordinates();
+            cx.notify();
+            return;
+        }
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(img) = entry {
+                self.paste_clipboard_image(img, window, cx);
+                return;
+            }
+        }
+    }
+
+    pub(super) fn paste_clipboard_image(
+        &mut self,
+        img: &gpui::Image,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ext = match img.format {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::Webp => "webp",
+            ImageFormat::Gif => "gif",
+            ImageFormat::Svg => "svg",
+            ImageFormat::Bmp => "bmp",
+            ImageFormat::Tiff => "tiff",
+        };
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let filename = format!("paste-{ts}.{ext}");
+        let (target_dir, markdown_url) = match self.path.as_ref().and_then(|p| p.parent()) {
+            Some(doc_dir) => (doc_dir.join("assets"), format!("assets/{filename}")),
+            None => {
+                let dir = std::env::temp_dir().join("nextmd-assets");
+                let abs = dir.join(&filename);
+                (dir, abs.to_string_lossy().into_owned())
+            }
+        };
+        if let Err(err) = std::fs::create_dir_all(&target_dir) {
+            self.set_note(Some(format!("创建图片目录失败：{err}")), cx);
+            return;
+        }
+        let target_path = target_dir.join(&filename);
+        if let Err(err) = std::fs::write(&target_path, &img.bytes) {
+            self.set_note(Some(format!("保存剪贴板图片失败：{err}")), cx);
+            return;
+        }
+        let snippet = format!("![]({markdown_url})\n");
+        self.commit_mark();
+        let now = self.now();
+        commands::paste(
+            &mut self.doc,
+            &mut self.sel,
+            &mut self.history,
+            &snippet,
+            now,
+        );
+        self.mark_dirty(cx);
+        self.schedule_autosave(cx);
+        self.clamp_sel();
+        self.sync_col();
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    pub(super) fn handle_external_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths.paths() {
+            if path.is_dir() {
+                cx.emit(EditorEvent::OpenDirPath(path.clone()));
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "md" | "markdown" | "mdown" | "mdx") {
+                cx.emit(EditorEvent::OpenPath(path.clone()));
+            } else if matches!(
+                ext.as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp"
+            ) {
+                let url = match self.path.as_ref().and_then(|p| p.parent()) {
+                    Some(doc_dir) => path
+                        .strip_prefix(doc_dir)
+                        .map(|r| r.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| path.to_string_lossy().into_owned()),
+                    None => path.to_string_lossy().into_owned(),
+                };
+                let alt = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let snippet = format!("![{alt}]({url})\n");
+                self.commit_mark();
+                let now = self.now();
+                commands::paste(
+                    &mut self.doc,
+                    &mut self.sel,
+                    &mut self.history,
+                    &snippet,
+                    now,
+                );
+                self.mark_dirty(cx);
+                self.schedule_autosave(cx);
+                self.clamp_sel();
+                self.sync_col();
+                window.invalidate_character_coordinates();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 直输字符（拉丁/数字/标点）；有键位绑定的按键不会走到这里。
+    pub(super) fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_menu.is_some()
+            || self.active_submenu.is_some()
+            || self.active_context_menu.is_some()
+        {
+            if event.keystroke.key == "escape" {
+                if self.active_submenu.is_some() {
+                    self.active_submenu = None;
+                } else {
+                    self.dismiss_overlays();
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            self.dismiss_overlays();
+            cx.notify();
+        }
+        let keystroke = &event.keystroke;
+        let Some(text) = keystroke.key_char.clone() else {
+            return;
+        };
+        let m = keystroke.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return;
+        }
+        if text.chars().any(char::is_control) {
+            return;
+        }
+        let now = self.now();
+        let effective_text = if text == "|" && self.in_grid_table() {
+            "\\|".to_string()
+        } else {
+            text.clone()
+        };
+        let trigger_slash = text == "/" && self.can_trigger_slash_at(self.sel.head);
+        let slash_at = self.sel.head;
+        let trigger_wiki = text == "[" && self.can_trigger_wiki_at(self.sel.head);
+        let wiki_at = self.sel.head.saturating_sub(1);
+        commands::insert_smart_text(
+            &mut self.doc,
+            &mut self.sel,
+            &mut self.history,
+            &effective_text,
+            now,
+        );
+        if trigger_slash {
+            self.wiki_menu = None;
+            self.slash_menu = Some(SlashMenuState {
+                trigger_offset: slash_at,
+                selected: 0,
+            });
+            self.popup_scroll_handle.set_offset(point(px(0.), px(0.)));
+        } else if trigger_wiki {
+            self.slash_menu = None;
+            self.wiki_menu = Some(WikiMenuState {
+                trigger_offset: wiki_at,
+                selected: 0,
+            });
+            self.popup_scroll_handle.set_offset(point(px(0.), px(0.)));
+        } else {
+            self.sync_slash_menu();
+            self.sync_wiki_menu();
+        }
+        self.mark_dirty(cx);
+        self.schedule_autosave(cx);
+        self.sync_col();
+        window.invalidate_character_coordinates();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    // ---- 鼠标 ----
+
+    pub(super) fn table_cell_hit_at(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<(usize, usize, usize)> {
+        let hit = self
+            .hit_test
+            .borrow()
+            .table_cells
+            .iter()
+            .rev()
+            .find(|hit| hit.bounds.contains(&position))
+            .cloned()?;
+        if let Some(wrapped) = &hit.wrapped
+            && hit.src_end > hit.src_start
+        {
+            let align_shift = if hit.is_active {
+                px(0.)
+            } else {
+                let slack = (hit.cell_w - wrapped.width()).max(px(0.));
+                match hit.alignment {
+                    nmd_core::TableAlignment::Center => slack * 0.5,
+                    nmd_core::TableAlignment::Right => slack,
+                    _ => px(0.),
+                }
+            };
+            let local = wrapped
+                .closest_index_for_position(
+                    point(
+                        position.x - hit.text_origin.x - align_shift,
+                        position.y - hit.text_origin.y,
+                    ),
+                    hit.cell_line_h,
+                )
+                .unwrap_or_else(|idx| idx);
+            let mapped = if !hit.is_active && local >= wrapped.len() {
+                hit.src_end
+            } else {
+                (hit.src_start + local).min(hit.src_end)
+            };
+            return Some((mapped, hit.src_start, hit.src_end));
+        }
+        Some((hit.offset, hit.src_start, hit.src_end))
+    }
+
+    pub(super) fn table_cell_offset_at(&self, position: Point<Pixels>) -> Option<usize> {
+        self.table_cell_hit_at(position).map(|(off, _, _)| off)
+    }
+
+    pub(super) fn math_hit_at(&self, position: Point<Pixels>) -> Option<(usize, String)> {
+        let hit = self
+            .hit_test
+            .borrow()
+            .math_boxes
+            .iter()
+            .rev()
+            .find(|hit| hit.bounds.contains(&position))
+            .cloned()?;
+        let start = hit.src_range.start.min(self.doc.len_bytes());
+        let end = hit.src_range.end.min(self.doc.len_bytes()).max(start);
+        if start == end {
+            return Some((start, hit.latex));
+        }
+        let w = f32::from(hit.bounds.size.width).max(1.0);
+        let ratio = ((f32::from(position.x - hit.bounds.origin.x)) / w).clamp(0.0, 1.0);
+        let text = self.doc.text_slice(start..end);
+        let approx = ((text.len() as f32) * ratio).round() as usize;
+        let snapped = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+            .min_by_key(|&i| i.abs_diff(approx))
+            .unwrap_or(0);
+        Some((start + snapped, hit.latex))
+    }
+
+    pub(super) fn current_math_latex(&self) -> Option<String> {
+        let head = self.sel.head.min(self.doc.len_bytes());
+        let idx = self.doc.block_at(head)?;
+        let b = self.doc.block(idx);
+        let b_text = self.doc.block_text(idx);
+        match b.kind {
+            BlockKind::MathBlock => {
+                let f = extract_math_formula(&b_text);
+                (!f.trim().is_empty()).then_some(f)
+            }
+            _ => nmd_core::inline::inline_math_at(&b_text, head.saturating_sub(b.start))
+                .map(|(_, f)| f),
+        }
+    }
+
+    pub(super) fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 代码块右上角"复制"按钮：一键复制代码主体
+        let clicked_code_copy = self
+            .hit_test
+            .borrow()
+            .code_copy_boxes
+            .iter()
+            .rev()
+            .find(|(b, _)| b.contains(&event.position))
+            .map(|&(_, block_index)| block_index);
+        if let Some(block_index) = clicked_code_copy {
+            self.copy_code_block(block_index, cx);
+            window.focus(&self.focus.clone());
+            return;
+        }
+        // 代码块左上角语言标签：点击弹出语言切换菜单
+        let clicked_code_lang = self
+            .hit_test
+            .borrow()
+            .code_lang_boxes
+            .iter()
+            .rev()
+            .find(|(b, _)| b.contains(&event.position))
+            .map(|&(_, block_index)| block_index);
+        if let Some(block_index) = clicked_code_lang {
+            self.code_lang_picker = Some((block_index, event.position));
+            window.focus(&self.focus.clone());
+            cx.notify();
+            return;
+        }
+        // 图片块双击：打开 Lightbox 放大查看
+        if event.click_count == 2 {
+            let clicked_img = self
+                .hit_test
+                .borrow()
+                .image_boxes
+                .iter()
+                .rev()
+                .find(|hit| hit.bounds.contains(&event.position))
+                .cloned();
+            if let Some(img_hit) = clicked_img {
+                self.open_image_lightbox_by_key(
+                    &img_hit.resolved_key,
+                    &img_hit.alt,
+                    &img_hit.url,
+                    cx,
+                );
+                return;
+            }
+        }
+        // 渲染态任务勾选框：点击即切换（Typora 行为，走事务可撤销）
+        let clicked_task = self
+            .hit_test
+            .borrow()
+            .task_boxes
+            .iter()
+            .rev()
+            .find(|(b, _)| b.contains(&event.position))
+            .map(|&(_, block_index)| block_index);
+        if let Some(block_index) = clicked_task {
+            self.toggle_task_box(block_index, cx);
+            window.focus(&self.focus.clone());
+            return;
+        }
+        // 渲染态数学公式点击：直接精准定位光标到对应的 LaTeX 源码位置
+        if event.click_count == 1
+            && !(event.modifiers.control || event.modifiers.platform)
+            && let Some((math_offset, _)) = self.math_hit_at(event.position)
+        {
+            self.commit_mark();
+            self.sel = Selection::collapsed(math_offset);
+            self.sync_col();
+            window.focus(&self.focus.clone());
+            cx.notify();
+            return;
+        }
+        // 渲染态表格单元格点击：支持单击定位、拖拽选区、Shift 扩选、双击选词、三击选整格
+        if let Some((cell_offset, src_start, src_end)) = self.table_cell_hit_at(event.position) {
+            self.clear_stale_ghost();
+            self.commit_mark();
+            if event.click_count == 2 {
+                let start = cursor::word_left(&self.doc, cell_offset).max(src_start);
+                let end = cursor::word_right(&self.doc, start).min(src_end);
+                self.sel = Selection {
+                    anchor: start,
+                    head: end,
+                };
+            } else if event.click_count >= 3 {
+                self.sel = Selection {
+                    anchor: src_start,
+                    head: src_end,
+                };
+            } else if event.modifiers.shift
+                && self.sel.anchor >= src_start
+                && self.sel.anchor <= src_end
+            {
+                self.sel.head = cell_offset;
+            } else {
+                self.sel = Selection::collapsed(cell_offset);
+                self.is_selecting = true;
+            }
+            self.sync_col();
+            window.focus(&self.focus.clone());
+            cx.notify();
+            return;
+        }
+        let Some(line) = self.hit_line(event.position) else {
+            return;
+        };
+        let offset = self.offset_at_point_in_line(event.position, line);
+        if (event.modifiers.control || event.modifiers.platform)
+            && let Some(blk_idx) = self.doc.block_at(offset.min(self.doc.len_bytes()))
+        {
+            let b = self.doc.block(blk_idx);
+            let b_text = self.doc.block_text(blk_idx);
+            if let Some(url) =
+                nmd_core::inline::link_url_at(&b_text, offset.saturating_sub(b.start))
+            {
+                cx.emit(EditorEvent::OpenUrl(url));
+                return;
+            }
+        }
+        self.clear_stale_ghost();
+        self.commit_mark();
+        // 双击选词 / 三击选行（Typora/主流编辑器行为）
+        if event.click_count == 2 {
+            let start = cursor::word_left(&self.doc, offset);
+            let end = cursor::word_right(&self.doc, start);
+            self.sel = Selection {
+                anchor: start,
+                head: end,
+            };
+            self.sync_col();
+            window.focus(&self.focus.clone());
+            cx.notify();
+            return;
+        }
+        if event.click_count >= 3 {
+            self.sel = Selection {
+                anchor: self.doc.line_start(line),
+                head: self.doc.line_end(line),
+            };
+            self.sync_col();
+            window.focus(&self.focus.clone());
+            cx.notify();
+            return;
+        }
+        if event.modifiers.shift {
+            self.sel.head = offset;
+        } else {
+            self.sel = Selection::collapsed(offset);
+            self.is_selecting = true;
+        }
+        self.sync_col();
+        window.focus(&self.focus.clone());
+        cx.notify();
+    }
+
+    /// 切换渲染态任务勾选框：首行 "[ ]" ↔ "[x]" 单字节翻转（走事务）。
+    pub(super) fn toggle_task_box(&mut self, block_index: usize, cx: &mut Context<Self>) {
+        let block = self.doc.block(block_index);
+        let line = self.doc.line_of(block.start);
+        let line_start = self.doc.line_start(line);
+        let line_end = self.doc.line_end(line);
+        let text = self.doc.text_slice(line_start..line_end);
+        let Some(bracket_rel) = text
+            .find("[ ]")
+            .or_else(|| text.find("[x]"))
+            .or_else(|| text.find("[X]"))
+        else {
+            return;
+        };
+        let pos = line_start + bracket_rel + 1; // '[' 后的状态字节
+        let replacement = if text[bracket_rel + 1..].starts_with(['x', 'X']) {
+            " "
+        } else {
+            "x"
+        };
+        let cursor_before = self.sel;
+        let now = self.now();
+        commands::replace_range(
+            &mut self.doc,
+            &mut self.sel,
+            &mut self.history,
+            pos..pos + 1,
+            replacement,
+            now,
+        );
+        self.sel = cursor_before; // 光标留在原处
+        self.mark_dirty(cx);
+        self.schedule_autosave(cx);
+        self.sync_col();
+        cx.notify();
+    }
+
+    pub(super) fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_selecting {
+            if self.in_grid_table()
+                && let Some((cs, ce)) =
+                    commands::table_cell_editable_bounds(&self.doc, self.sel.anchor)
+                && let Some((cell_offset, hit_s, hit_e)) = self.table_cell_hit_at(event.position)
+                && hit_s == cs
+                && hit_e == ce
+            {
+                self.sel.head = cell_offset;
+                self.sync_col();
+                cx.notify();
+                return;
+            }
+            if let Some(line) = self.hit_line(event.position) {
+                let mut offset = self.offset_at_point_in_line(event.position, line);
+                if self.in_grid_table()
+                    && let Some((cs, ce)) =
+                        commands::table_cell_editable_bounds(&self.doc, self.sel.anchor)
+                {
+                    offset = offset.clamp(cs, ce);
+                }
+                self.sel.head = offset;
+                self.sync_col();
+                cx.notify();
+            }
+            return;
+        }
+        let hovered = self
+            .hit_test
+            .borrow()
+            .code_copy_boxes
+            .iter()
+            .rev()
+            .find(|(b, _)| b.contains(&event.position))
+            .map(|&(_, idx)| idx)
+            .or_else(|| {
+                self.preview_hit_test
+                    .borrow()
+                    .preview_code_copy_boxes
+                    .iter()
+                    .rev()
+                    .find(|(b, _)| b.contains(&event.position))
+                    .map(|&(_, idx)| idx)
+            });
+        let link = if hovered.is_some() {
+            None
+        } else {
+            self.hit_test_link_at(event.position)
+        };
+        let math = if hovered.is_some() || link.is_some() {
+            None
+        } else {
+            self.math_hit_at(event.position).map(|(_, latex)| latex)
+        };
+        if self.hovered_copy_block != hovered
+            || self.hovered_link != link
+            || self.hovered_math != math
+        {
+            self.hovered_copy_block = hovered;
+            self.hovered_link_preview = link.as_deref().map(|l| self.build_link_preview(l));
+            self.hovered_link = link;
+            self.hovered_math = math;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn build_link_preview(&self, link: &str) -> String {
+        if let Some(target) = link.strip_prefix("wiki:") {
+            let stem = target.trim().strip_suffix(".md").unwrap_or(target.trim());
+            if let Some(found) = self.workspace_files.iter().find(|p| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(stem) || s == stem)
+            }) {
+                let first_line = std::fs::read_to_string(found)
+                    .ok()
+                    .and_then(|content| {
+                        content
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(|l| {
+                                l.trim_start_matches('#')
+                                    .trim()
+                                    .chars()
+                                    .take(48)
+                                    .collect::<String>()
+                            })
+                    })
+                    .filter(|s| !s.is_empty());
+                return match first_line {
+                    Some(snippet) => format!("📄 [[{target}]] — {snippet} · Ctrl+点击打开"),
+                    None => format!("📄 [[{target}]] · Ctrl+点击打开"),
+                };
+            }
+            return format!("📄 [[{target}]]（新建笔记）· Ctrl+点击创建/打开");
+        }
+        format!("🔗 {link} · Ctrl+点击在浏览器打开")
+    }
+
+    pub(super) fn toggle_code_wrap(&mut self, cx: &mut Context<Self>) {
+        self.settings.code_wrap = !self.settings.code_wrap;
+        self.settings_gen += 1;
+        let msg = if self.settings.code_wrap {
+            "代码块自动换行：已开启"
+        } else {
+            "代码块自动换行：已关闭"
+        };
+        self.set_note(Some(msg.into()), cx);
+        cx.emit(EditorEvent::SettingsChanged);
+        cx.notify();
+    }
+
+    pub(super) fn set_code_block_lang(
+        &mut self,
+        block_index: usize,
+        lang: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_lang_picker = None;
+        if block_index >= self.doc.block_count() {
+            return;
+        }
+        let b = self.doc.block(block_index);
+        if !matches!(b.kind, BlockKind::CodeBlock { .. }) {
+            return;
+        }
+        let first_line = self.doc.line_of(b.start);
+        let ls = self.doc.line_start(first_line);
+        let le = self.doc.line_end(first_line);
+        let line_text = self.doc.text_slice(ls..le);
+        let trimmed = line_text.trim_start();
+        let indent_len = line_text.len() - trimmed.len();
+        let fence_ch = if trimmed.starts_with("~~~") { '~' } else { '`' };
+        let fence_len = trimmed
+            .bytes()
+            .take_while(|&c| c == fence_ch as u8)
+            .count()
+            .max(3);
+        let fence: String = std::iter::repeat_n(fence_ch, fence_len).collect();
+        let new_line = if lang == "text" {
+            format!("{}{fence}", &line_text[..indent_len])
+        } else {
+            format!("{}{fence}{lang}", &line_text[..indent_len])
+        };
+        if new_line != line_text {
+            self.commit_mark();
+            let now = self.now();
+            commands::replace_range(
+                &mut self.doc,
+                &mut self.sel,
+                &mut self.history,
+                ls..le,
+                &new_line,
+                now,
+            );
+            self.mark_dirty(cx);
+            self.schedule_autosave(cx);
+            self.sync_col();
+            window.invalidate_character_coordinates();
+        }
+        window.focus(&self.focus.clone());
+        cx.notify();
+    }
+
+    pub(super) fn open_image_lightbox_by_key(
+        &mut self,
+        key: &str,
+        alt: &str,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Some((img, w, h))) = self.image_cache.get(key) {
+            self.lightbox_image = Some(LightboxImage {
+                image: img.clone(),
+                url: url.to_string(),
+                alt: alt.to_string(),
+                src_w: *w,
+                src_h: *h,
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn hit_test_link_at(&self, position: Point<Pixels>) -> Option<String> {
+        let ht = self.hit_test.borrow();
+        let entry_idx = ht.entries.iter().position(|entry| {
+            position.y >= entry.origin.y
+                && position.y <= entry.origin.y + entry.height
+                && position.x >= entry.origin.x
+                && position.x <= entry.origin.x + entry.width
+        })?;
+        let line = ht.entries_base + entry_idx;
+        drop(ht);
+        let offset = self.offset_at_point_in_line(position, line);
+        let blk_idx = self.doc.block_at(offset.min(self.doc.len_bytes()))?;
+        let b = self.doc.block(blk_idx);
+        let b_text = self.doc.block_text(blk_idx);
+        nmd_core::inline::link_url_at(&b_text, offset.saturating_sub(b.start))
+    }
+
+    pub(super) fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.is_selecting = false;
+    }
+
+    pub(super) fn on_editor_right_click(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_menu = None;
+        self.active_submenu = None;
+        if let Some(cell_offset) = self.table_cell_offset_at(event.position) {
+            if self.sel.is_collapsed() || !self.sel.range().contains(&cell_offset) {
+                self.sel = Selection::collapsed(cell_offset);
+                self.sync_col();
+            }
+        } else if let Some(line) = self.hit_line(event.position) {
+            let offset = self.offset_at_point_in_line(event.position, line);
+            if self.sel.is_collapsed() || !self.sel.range().contains(&offset) {
+                self.sel = Selection::collapsed(offset);
+                self.sync_col();
+            }
+        }
+        let math_hit = self.math_hit_at(event.position).map(|(_, l)| l);
+        let img_hit = self
+            .hit_test
+            .borrow()
+            .image_boxes
+            .iter()
+            .rev()
+            .find(|hit| hit.bounds.contains(&event.position))
+            .map(|h| (h.resolved_key.clone(), h.alt.clone(), h.url.clone()));
+        let head = self.sel.head.min(self.doc.len_bytes());
+        let cur_blk = self.doc.block_at(head);
+        let in_table = matches!(
+            cur_blk.map(|i| &self.doc.block(i).kind),
+            Some(BlockKind::Table { .. })
+        );
+        let in_code_block =
+            cur_blk.filter(|&i| matches!(self.doc.block(i).kind, BlockKind::CodeBlock { .. }));
+        let has_selection = !self.sel.is_collapsed();
+        let math_latex = math_hit.or_else(|| self.current_math_latex());
+        self.active_context_menu = Some((
+            ContextMenuKind::Editor {
+                in_table,
+                has_selection,
+                math_latex,
+                in_code_block,
+                image_block: img_hit,
+            },
+            event.position,
+        ));
+        window.focus(&self.focus.clone());
+        cx.notify();
+    }
+
+    pub(super) fn hit_line(&self, position: Point<Pixels>) -> Option<usize> {
+        let ht = self.hit_test.borrow();
+        ht.entries
+            .iter()
+            .position(|entry| {
+                position.y >= entry.origin.y - px(LINE_GAP / 2.)
+                    && position.y <= entry.origin.y + entry.height + px(LINE_GAP / 2.)
+            })
+            .or(if ht.entries.is_empty() {
+                None
+            } else if position.y < ht.entries[0].origin.y {
+                Some(0)
+            } else {
+                Some(ht.entries.len() - 1)
+            })
+            .map(|index| ht.entries_base + index)
+    }
+
+    /// 点击 → 全局偏移。源码态行按源文本直接换算；渲染态行经
+    /// `RenderedRowInfo` 的源偏移映射精确换算（Phase 2-G3，替代旧的
+    /// "源行首 + 前缀 + 渲染列" 近似方案，行内标记不再引入漂移）。
+    pub(super) fn offset_at_point_in_line(&self, position: Point<Pixels>, line: usize) -> usize {
+        let line_start = self.doc.line_start(line);
+        let line_len = self.doc.line_end(line) - line_start;
+        let ht = self.hit_test.borrow();
+        let Some(entry) = line
+            .checked_sub(ht.entries_base)
+            .and_then(|index| ht.entries.get(index))
+        else {
+            return line_start;
+        };
+        let Some(wrapped) = &entry.wrapped else {
+            return line_start;
+        };
+        // wrap 后：视觉行由 y 决定，行内列由 x 决定（行内最近字节边界）
+        let local = wrapped
+            .closest_index_for_position(
+                point(position.x - entry.origin.x, position.y - entry.origin.y),
+                px(entry.row_h),
+            )
+            .unwrap_or_else(|index| index);
+        if let Some(row) = &entry.rendered_row {
+            if local < row.prefix_len {
+                // 前缀（圆点/编号/引用条区）→ 行首
+                return line_start;
+            }
+            let content_index = (local - row.prefix_len).min(row.content_len.saturating_sub(1));
+            let source_rel = row.map.get(content_index).map_or(0, |&v| v as usize);
+            return (row.block_start + source_rel).min(line_start + line_len);
+        }
+        line_start + local.min(line_len)
+    }
+}

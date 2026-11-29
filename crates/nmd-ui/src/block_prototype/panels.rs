@@ -357,6 +357,7 @@ pub(super) fn table_floating_toolbar(
     cursor_summary: Option<(usize, usize, usize, usize)>,
     collapsed: bool,
     more_open: bool,
+    anchor: Option<(f32, f32, f32, f32)>,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
     fn icon_table_grid(color: gpui::Rgba) -> gpui::AnyElement {
@@ -620,6 +621,25 @@ pub(super) fn table_floating_toolbar(
             .into_any_element()
     }
 
+    let (anchor_top, anchor_right) =
+        anchor.map_or((8.0f32, 16.0f32), |(rel_top, right_pad, vp_w, vp_h)| {
+            let raw_top = if rel_top >= 46.0 { rel_top - 40.0 } else { 8.0 };
+            let max_top = if more_open && !collapsed {
+                (vp_h - 240.0).max(8.0)
+            } else {
+                (vp_h - 48.0).max(8.0)
+            };
+            let max_right = if collapsed {
+                (vp_w - 140.0).max(16.0)
+            } else {
+                (vp_w - 280.0).max(16.0)
+            };
+            (
+                raw_top.clamp(8.0, max_top),
+                right_pad.clamp(16.0, max_right),
+            )
+        });
+
     let pos_label = cursor_summary
         .map(|(r, c, tr, tc)| format!("{r}/{tr} · {c}/{tc}"))
         .unwrap_or_else(|| "表格".to_string());
@@ -627,8 +647,8 @@ pub(super) fn table_floating_toolbar(
     if collapsed {
         return div()
             .absolute()
-            .top_2()
-            .right_4()
+            .top(px(anchor_top))
+            .right(px(anchor_right))
             .px_2p5()
             .py_1()
             .rounded_full()
@@ -1038,8 +1058,8 @@ pub(super) fn table_floating_toolbar(
 
     div()
         .absolute()
-        .top_2()
-        .right_4()
+        .top(px(anchor_top))
+        .right(px(anchor_right))
         .flex()
         .flex_col()
         .items_end()

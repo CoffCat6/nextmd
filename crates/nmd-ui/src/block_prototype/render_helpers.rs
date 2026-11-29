@@ -766,15 +766,189 @@ pub(super) fn build_code_block_quads(
     underlays.push(frame);
 }
 
-/// 表格单行绘制：底色、网格线、单元格文本（支持双阶段协商列宽、单元格折行、内边距与视口裁剪）。
+/// 表格单行 prepaint：统一在编辑态与预览态中完成单元格行内解析、`$...$` 公式占位与文本塑形。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepaint_table_row(
+    bounds_x: Pixels,
+    bounds_w: Pixels,
+    y: Pixels,
+    line_h: f32,
+    text: &str,
+    line_start: usize,
+    alignments: &[nmd_core::TableAlignment],
+    col_widths: Arc<Vec<Pixels>>,
+    is_header: bool,
+    row_index: usize,
+    base_font: &gpui::Font,
+    mono_font: &str,
+    font_size: Pixels,
+    dark: bool,
+    theme: &Theme,
+    active_col: Option<usize>,
+    math_cache: &MathCache,
+    has_math_renderer: bool,
+    math_requests: &mut Vec<(String, bool, bool)>,
+    images: &mut Vec<PaintedImage>,
+    window: &mut Window,
+) -> TableRowPaint {
+    let cells = split_table_cells(text);
+    let cell_pad = px(8.);
+    let cell_font_size = (font_size * 0.92).max(px(13.));
+    let cell_line_h = cell_font_size * 1.35;
+    let cell_y_offset = if px(line_h) > cell_line_h * 1.5 {
+        px(6.)
+    } else {
+        ((px(line_h) - cell_line_h) / 2.0).max(px(4.))
+    };
+    let mut cell_font = base_font.clone();
+    if is_header {
+        cell_font.weight = gpui::FontWeight(700.);
+    }
+
+    let mut prepared_cells = Vec::with_capacity(col_widths.len());
+    let mut cell_x = bounds_x;
+    for (col, &col_w) in col_widths.iter().enumerate() {
+        let cell_w = (col_w - cell_pad * 2.0).max(px(10.));
+        let text_origin = point(cell_x + cell_pad, y + cell_y_offset);
+        let is_active = active_col == Some(col);
+        let alignment = alignments
+            .get(col)
+            .copied()
+            .unwrap_or(nmd_core::TableAlignment::None);
+        let text_align = if is_active {
+            TextAlign::Left
+        } else {
+            match alignment {
+                nmd_core::TableAlignment::Center => TextAlign::Center,
+                nmd_core::TableAlignment::Right => TextAlign::Right,
+                _ => TextAlign::Left,
+            }
+        };
+
+        let wrapped = if is_active {
+            let caret_rel = commands::table_cell_caret_offset(text, col);
+            let (cs_edit, ce_edit) =
+                commands::table_cell_editable_span(text, col).unwrap_or((caret_rel, caret_rel));
+            let raw_edit = &text[cs_edit..ce_edit];
+            if raw_edit.is_empty() {
+                None
+            } else {
+                let (src_spans, _) = parse_inline(raw_edit);
+                let runs = runs_from_spans(
+                    theme,
+                    raw_edit,
+                    &src_spans,
+                    cell_font.clone(),
+                    rgb(theme.fg).into(),
+                    0,
+                    mono_font,
+                );
+                window
+                    .text_system()
+                    .shape_text(
+                        SharedString::from(raw_edit.to_string()),
+                        cell_font_size,
+                        &runs,
+                        Some(cell_w),
+                        Some(6),
+                    )
+                    .ok()
+                    .and_then(|lines| lines.into_iter().next())
+            }
+        } else {
+            let trimmed = cells.get(col).map(|s| s.trim()).unwrap_or("");
+            if trimmed.is_empty() {
+                None
+            } else {
+                let (_, rendered_cell) = parse_inline(trimmed);
+                let prepared = prepare_rendered_line_with_inline_math(
+                    &rendered_cell.text,
+                    &rendered_cell.spans,
+                    &rendered_cell.inline_maths,
+                    None,
+                    0,
+                    cell_font_size,
+                    &cell_font,
+                    dark,
+                    math_cache,
+                    has_math_renderer,
+                    math_requests,
+                    window,
+                );
+                let runs = runs_from_spans(
+                    theme,
+                    &prepared.content,
+                    &prepared.spans,
+                    cell_font.clone(),
+                    rgb(theme.fg).into(),
+                    0,
+                    mono_font,
+                );
+                let shaped = window
+                    .text_system()
+                    .shape_text(
+                        SharedString::from(prepared.content),
+                        cell_font_size,
+                        &runs,
+                        Some(cell_w),
+                        Some(6),
+                    )
+                    .ok()
+                    .and_then(|lines| lines.into_iter().next());
+                if !prepared.placed.is_empty()
+                    && let Some(w_cell) = shaped.as_ref()
+                {
+                    let align_shift = match text_align {
+                        TextAlign::Center => (cell_w - w_cell.width()).max(px(0.)) * 0.5,
+                        TextAlign::Right => (cell_w - w_cell.width()).max(px(0.)),
+                        TextAlign::Left => px(0.),
+                    };
+                    let math_origin = point(text_origin.x + align_shift, text_origin.y);
+                    place_inline_math_images(
+                        prepared.placed,
+                        Some(w_cell),
+                        math_origin,
+                        f32::from(cell_line_h),
+                        line_start,
+                        cell_font_size,
+                        1.35,
+                        images,
+                        None,
+                    );
+                }
+                shaped
+            }
+        };
+
+        prepared_cells.push(PreparedTableCell {
+            wrapped,
+            text_origin,
+            col_left: cell_x,
+            col_w,
+            cell_line_h,
+            cell_w,
+            text_align,
+            is_active,
+        });
+        cell_x += col_w;
+    }
+
+    TableRowPaint {
+        row_bounds: Bounds::new(point(bounds_x, y), size(bounds_w, px(line_h))),
+        is_header,
+        row_index,
+        separator_row: false,
+        col_widths,
+        prepared_cells,
+    }
+}
+
+/// 表格单行绘制：直接消费 prepaint 阶段塑形的单元格与网格几何。
 pub(super) fn paint_table_row(
     row: &TableRowPaint,
     window: &mut Window,
     cx: &mut App,
     theme: &Theme,
-    font_family: &str,
-    mono_font: &str,
-    font_size: Pixels,
 ) {
     if row.separator_row {
         return;
@@ -802,96 +976,23 @@ pub(super) fn paint_table_row(
         row_bg,
     ));
 
-    // 单元格基础字体
-    let mut font = gpui::font(font_family.to_string());
-    if row.is_header {
-        font.weight = gpui::FontWeight(700.);
-    }
-    let cell_pad = px(8.);
-    let cell_font_size = (font_size * 0.92).max(px(13.));
-    let cell_line_h = cell_font_size * 1.35;
-
-    let mut current_x = bounds.left();
-    for col in 0..columns {
-        let col_w = col_widths[col];
-        let col_left = current_x;
-        current_x += col_w;
-
-        let is_active_cell = row.active_cell.as_ref().is_some_and(|(ac, _)| *ac == col);
-        if is_active_cell {
+    for cell in &row.prepared_cells {
+        if cell.is_active {
             window.paint_quad(fill(
-                Bounds::new(point(col_left, bounds.top()), size(col_w, line_h)),
+                Bounds::new(point(cell.col_left, bounds.top()), size(cell.col_w, line_h)),
                 rgb(theme.body_bg),
             ));
         }
-        let (cell_text, spans, use_left_align) =
-            if let Some((_, active_raw)) = row.active_cell.as_ref().filter(|(ac, _)| *ac == col) {
-                if active_raw.is_empty() {
-                    continue;
-                }
-                let (source_spans, _) = parse_inline(active_raw);
-                (active_raw.clone(), source_spans, true)
-            } else {
-                let raw_cell = row.cells.get(col).map(|s| s.as_str()).unwrap_or("");
-                let trimmed = raw_cell.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let (_, rendered) = parse_inline(trimmed);
-                (rendered.text, rendered.spans.clone(), false)
-            };
-
-        let cell_w = (col_w - cell_pad * 2.0).max(px(10.));
-
-        let runs = runs_from_spans(
-            theme,
-            &cell_text,
-            &spans,
-            font.clone(),
-            rgb(theme.fg).into(),
-            0,
-            mono_font,
-        );
-
-        let shaped_lines = window.text_system().shape_text(
-            SharedString::from(cell_text),
-            cell_font_size,
-            &runs,
-            Some(cell_w),
-            Some(6),
-        );
-
-        if let Ok(lines) = shaped_lines
-            && let Some(wrapped) = lines.into_iter().next()
-        {
-            let alignment = row
-                .alignments
-                .get(col)
-                .copied()
-                .unwrap_or(nmd_core::TableAlignment::None);
-            let text_align = if use_left_align || is_active_cell {
-                TextAlign::Left
-            } else {
-                match alignment {
-                    nmd_core::TableAlignment::Center => TextAlign::Center,
-                    nmd_core::TableAlignment::Right => TextAlign::Right,
-                    _ => TextAlign::Left,
-                }
-            };
+        if let Some(wrapped) = cell.wrapped.as_ref() {
             let cell_clip = Bounds::new(
-                point(col_left + px(1.), bounds.top()),
-                size((col_w - px(2.)).max(px(0.)), line_h),
+                point(cell.col_left + px(1.), bounds.top()),
+                size((cell.col_w - px(2.)).max(px(0.)), line_h),
             );
-            let y_offset = if line_h > cell_line_h * 1.5 {
-                px(6.)
-            } else {
-                ((line_h - cell_line_h) / 2.0).max(px(4.))
-            };
             window.with_content_mask(Some(gpui::ContentMask { bounds: cell_clip }), |window| {
                 let _ = wrapped.paint(
-                    point(col_left + cell_pad, bounds.top() + y_offset),
-                    cell_line_h,
-                    text_align,
+                    cell.text_origin,
+                    cell.cell_line_h,
+                    cell.text_align,
                     None,
                     window,
                     cx,

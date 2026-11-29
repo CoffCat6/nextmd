@@ -1,0 +1,680 @@
+//! 工作区文件操作、多标签管理、未保存关闭确认与会话持久化恢复。
+
+use super::*;
+
+impl BlockPrototype {
+    pub(super) fn new_workspace_file(
+        &mut self,
+        _: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dir) = self.workspace_dir.clone() {
+            self.new_workspace_file_in(&dir, cx);
+        } else {
+            cx.emit(EditorEvent::NewRequested);
+        }
+    }
+
+    pub(super) fn new_workspace_file_in(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let mut idx = 0;
+        let file_path = loop {
+            let name = if idx == 0 {
+                "未命名.md".to_string()
+            } else {
+                format!("未命名-{idx}.md")
+            };
+            let p = dir.join(&name);
+            if !p.exists() {
+                break p;
+            }
+            idx += 1;
+        };
+        if let Err(err) = std::fs::write(&file_path, "# 未命名\n\n") {
+            self.set_note(Some(format!("新建文件失败：{err}")), cx);
+            return;
+        }
+        self.expanded_folders.insert(dir.to_path_buf());
+        self.refresh_workspace();
+        self.new_tab_with(Some(&file_path), "# 未命名\n\n", cx);
+    }
+
+    pub(super) fn new_workspace_folder_in(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let mut idx = 0;
+        let folder_path = loop {
+            let name = if idx == 0 {
+                "新建文件夹".to_string()
+            } else {
+                format!("新建文件夹-{idx}")
+            };
+            let p = dir.join(&name);
+            if !p.exists() {
+                break p;
+            }
+            idx += 1;
+        };
+        if let Err(err) = std::fs::create_dir_all(&folder_path) {
+            self.set_note(Some(format!("新建文件夹失败：{err}")), cx);
+            return;
+        }
+        // 放入占位笔记，使空目录也在侧栏文件树立即可见并可直接编辑
+        let note_path = folder_path.join("未命名.md");
+        let _ = std::fs::write(&note_path, "# 未命名\n\n");
+        self.expanded_folders.insert(dir.to_path_buf());
+        self.expanded_folders.insert(folder_path);
+        self.refresh_workspace();
+        self.new_tab_with(Some(&note_path), "# 未命名\n\n", cx);
+    }
+
+    pub(super) fn begin_rename(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.renaming_path = Some(path);
+        self.rename_input.update(cx, |input, cx| {
+            input.set_content(initial, cx);
+            input.focus(window);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming_path = None;
+        window.focus(&self.focus.clone());
+        cx.notify();
+    }
+
+    pub(super) fn confirm_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(old_path) = self.renaming_path.take() else {
+            return;
+        };
+        let new_name = self.rename_input.read(cx).content().trim().to_string();
+        if new_name.is_empty() || new_name.contains(['/', '\\']) {
+            window.focus(&self.focus.clone());
+            cx.notify();
+            return;
+        }
+        let Some(parent) = old_path.parent() else {
+            return;
+        };
+        let mut target = parent.join(&new_name);
+        if target.extension().is_none() {
+            target.set_extension("md");
+        }
+        if target == old_path {
+            window.focus(&self.focus.clone());
+            cx.notify();
+            return;
+        }
+        if target.exists() {
+            self.set_note(Some("目标文件名已存在".into()), cx);
+            window.focus(&self.focus.clone());
+            return;
+        }
+        if let Err(err) = std::fs::rename(&old_path, &target) {
+            self.set_note(Some(format!("重命名失败：{err}")), cx);
+            window.focus(&self.focus.clone());
+            return;
+        }
+        if self.path.as_deref() == Some(old_path.as_path()) {
+            self.path = Some(target.clone());
+        }
+        for tab in &mut self.tabs {
+            if tab.path.as_deref() == Some(old_path.as_path()) {
+                tab.path = Some(target.clone());
+            }
+        }
+        self.refresh_workspace();
+        window.focus(&self.focus.clone());
+        cx.notify();
+    }
+
+    pub(super) fn duplicate_workspace_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "笔记".to_string());
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "md".to_string());
+        let mut idx = 1usize;
+        let dest = loop {
+            let candidate = if idx == 1 {
+                parent.join(format!("{stem}-副本.{ext}"))
+            } else {
+                parent.join(format!("{stem}-副本-{idx}.{ext}"))
+            };
+            if !candidate.exists() {
+                break candidate;
+            }
+            idx += 1;
+        };
+        match std::fs::copy(path, &dest) {
+            Ok(_) => {
+                self.refresh_workspace();
+                cx.emit(EditorEvent::OpenPath(dest));
+            }
+            Err(err) => self.set_note(Some(format!("创建副本失败：{err}")), cx),
+        }
+    }
+
+    pub(super) fn delete_workspace_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Err(err) = std::fs::remove_file(path) {
+            self.set_note(Some(format!("删除文件失败：{err}")), cx);
+            return;
+        }
+        if let Some(tab_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_deref() == Some(path))
+        {
+            // 文件已物理删除：直接清掉脏标记避免抢救写回已删文件
+            if tab_idx == self.active_tab {
+                self.dirty = false;
+            } else {
+                self.tabs[tab_idx].dirty = false;
+            }
+            self.close_tab(tab_idx, cx);
+        } else if self.path.as_deref() == Some(path) {
+            self.dirty = false;
+            self.set_document(None, "", cx);
+        }
+        self.refresh_workspace();
+        cx.notify();
+    }
+
+    pub(super) fn refresh_workspace(&mut self) {
+        if let Some(dir) = self.workspace_dir.clone() {
+            let mut files = Vec::new();
+            scan_markdown_files(&dir, &mut files);
+            files.sort();
+            self.workspace_files = files;
+        }
+    }
+
+    pub(super) fn refresh_workspace_button(
+        &mut self,
+        _: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_workspace();
+        cx.notify();
+    }
+
+    /// pub 接口：app 层启动时注入设置。
+    /// 打开工作区：注入目录与文件列表。
+    pub fn set_workspace(&mut self, dir: PathBuf, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.expanded_folders.insert(dir.clone());
+        self.workspace_dir = Some(dir);
+        self.workspace_files = files;
+        self.workspace.show_tree = true;
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Files;
+        cx.notify();
+    }
+
+    pub fn workspace_dir(&self) -> Option<&Path> {
+        self.workspace_dir.as_deref()
+    }
+
+    /// 当前文档的标签快照（含独立撤销栈与滚动位置）。
+    pub(super) fn current_snapshot(&self) -> TabSnapshot {
+        TabSnapshot {
+            path: self.path.clone(),
+            content: self.doc.to_markdown(),
+            cursor: self.sel.head.min(self.doc.len_bytes()),
+            dirty: self.dirty,
+            history: self.history.clone(),
+            scroll_y: f32::from(self.scroll_handle.offset().y),
+            disk_mtime: self.disk_mtime,
+        }
+    }
+
+    /// 新建或切换标签：若路径已在标签中则直接切换聚焦；若当前为空白未修改文档则就地替换；否则新建标签。
+    pub fn new_tab_with(&mut self, path: Option<&Path>, content: &str, cx: &mut Context<Self>) {
+        // 1. 如果该路径已在某个已有标签中打开，直接切换过去，避免重复创建相同标签
+        if let Some(target_path) = path
+            && let Some(slot) = self
+                .tabs
+                .iter()
+                .position(|t| t.path.as_deref() == Some(target_path))
+        {
+            self.switch_tab(slot, cx);
+            return;
+        }
+
+        // 2. 如果当前仅有一个未命名且无任何修改的初始空白标签，直接就地载入该文档
+        let is_empty_initial =
+            self.tabs.len() <= 1 && self.path.is_none() && !self.dirty && self.doc.is_empty();
+        if is_empty_initial {
+            self.set_document(path, content, cx);
+            let snap = TabSnapshot {
+                path: path.map(PathBuf::from),
+                content: content.to_string(),
+                cursor: 0,
+                dirty: false,
+                history: History::new(),
+                scroll_y: 0.0,
+                disk_mtime: self.disk_mtime,
+            };
+            if self.tabs.is_empty() {
+                self.tabs.push(snap);
+            } else {
+                self.tabs[0] = snap;
+            }
+            self.active_tab = 0;
+            self.scroll_handle.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+            return;
+        }
+
+        // 正常新建标签：快照当前标签并切换
+        let snapshot = self.current_snapshot();
+        let len = self.tabs.len();
+        if len > 0 {
+            let slot = self.active_tab.min(len - 1);
+            self.tabs[slot] = snapshot;
+        } else {
+            self.tabs.push(snapshot);
+        }
+        self.set_document(path, content, cx);
+        self.tabs.push(TabSnapshot {
+            path: path.map(PathBuf::from),
+            content: content.to_string(),
+            cursor: 0,
+            dirty: false,
+            history: History::new(),
+            scroll_y: 0.0,
+            disk_mtime: self.disk_mtime,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.scroll_handle.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    /// 切换标签：快照当前 → 恢复目标（保留脏标记、撤销栈与滚动位置）。
+    pub fn switch_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.dismiss_overlays();
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        // 快照当前（仅当 active_tab 有效时）
+        if self.active_tab < self.tabs.len() {
+            self.tabs[self.active_tab] = self.current_snapshot();
+        }
+        // 恢复目标
+        let target = self.tabs[index].clone();
+        self.set_document(target.path.as_deref(), &target.content, cx);
+        self.disk_mtime = target
+            .disk_mtime
+            .or_else(|| Self::read_disk_mtime(target.path.as_deref()));
+        self.history = target.history;
+        self.sel = Selection::collapsed(target.cursor.min(self.doc.len_bytes()));
+        self.dirty = target.dirty;
+        self.active_tab = index;
+        self.sync_col();
+        self.scroll_caret = false;
+        self.scroll_handle
+            .set_offset(point(px(0.), px(target.scroll_y)));
+        cx.notify();
+    }
+
+    /// 请求关闭标签：若有未保存修改则弹出确认对话框，否则直接关闭。
+    pub fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.dismiss_overlays();
+        if index >= self.tabs.len() {
+            return;
+        }
+        let dirty = if index == self.active_tab {
+            self.dirty
+        } else {
+            self.tabs[index].dirty
+        };
+        if dirty {
+            self.pending_close = Some(PendingClose::Tab(index));
+            cx.notify();
+            return;
+        }
+        self.force_close_tab(index, cx);
+    }
+
+    /// 无确认直接移除标签（非脏标签关闭、确认保存/放弃或物理删除文件时调用）。
+    pub fn force_close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.dismiss_overlays();
+        if index >= self.tabs.len() {
+            return;
+        }
+        let is_active = index == self.active_tab;
+        self.tabs.remove(index);
+
+        if self.tabs.is_empty() {
+            self.set_document(None, "", cx);
+            self.active_tab = 0;
+            self.dirty = false;
+            self.scroll_handle.set_offset(point(px(0.), px(0.)));
+        } else if is_active {
+            // 被关闭的是当前正在编辑的标签，直接恢复相邻标签，避免对已关闭标签的反向快照
+            let next = if index >= self.tabs.len() {
+                self.tabs.len() - 1
+            } else {
+                index
+            };
+            let target = self.tabs[next].clone();
+            self.set_document(target.path.as_deref(), &target.content, cx);
+            self.disk_mtime = target
+                .disk_mtime
+                .or_else(|| Self::read_disk_mtime(target.path.as_deref()));
+            self.history = target.history;
+            self.sel = Selection::collapsed(target.cursor.min(self.doc.len_bytes()));
+            self.dirty = target.dirty;
+            self.active_tab = next;
+            self.sync_col();
+            self.scroll_caret = false;
+            self.scroll_handle
+                .set_offset(point(px(0.), px(target.scroll_y)));
+        } else {
+            // 被关闭的是后台非活动标签
+            if index < self.active_tab {
+                self.active_tab = self.active_tab.saturating_sub(1);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 批量关闭除指定标签之外的其余未修改标签。
+    pub fn close_other_tabs(&mut self, keep_idx: usize, cx: &mut Context<Self>) {
+        let mut skipped_dirty = 0usize;
+        for i in (0..self.tabs.len()).rev() {
+            if i == keep_idx {
+                continue;
+            }
+            let dirty = if i == self.active_tab {
+                self.dirty
+            } else {
+                self.tabs[i].dirty
+            };
+            if dirty {
+                skipped_dirty += 1;
+            } else {
+                self.force_close_tab(i, cx);
+            }
+        }
+        if skipped_dirty > 0 {
+            self.set_note(Some(format!("已保留 {skipped_dirty} 个未保存标签页")), cx);
+        }
+    }
+
+    /// 批量关闭指定标签右侧的所有未修改标签。
+    pub fn close_tabs_to_right(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let mut skipped_dirty = 0usize;
+        for i in ((idx + 1)..self.tabs.len()).rev() {
+            let dirty = if i == self.active_tab {
+                self.dirty
+            } else {
+                self.tabs[i].dirty
+            };
+            if dirty {
+                skipped_dirty += 1;
+            } else {
+                self.force_close_tab(i, cx);
+            }
+        }
+        if skipped_dirty > 0 {
+            self.set_note(
+                Some(format!("右侧有 {skipped_dirty} 个未保存标签页未关闭")),
+                cx,
+            );
+        }
+    }
+
+    /// 窗口关闭拦截入口：若无未保存内容返回 `true` 放行，否则弹窗确认并返回 `false`。
+    pub fn request_window_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.allow_window_close {
+            return true;
+        }
+        let any_dirty = self.dirty
+            || self
+                .tabs
+                .iter()
+                .enumerate()
+                .any(|(i, tab)| i != self.active_tab && tab.dirty);
+        if !any_dirty {
+            return true;
+        }
+        self.pending_close = Some(PendingClose::Window);
+        cx.notify();
+        false
+    }
+
+    pub(super) fn confirm_pending_close_save(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_close.take() else {
+            return;
+        };
+        match pending {
+            PendingClose::Tab(idx) => {
+                if idx >= self.tabs.len() {
+                    return;
+                }
+                let is_active = idx == self.active_tab;
+                let (path, content) = if is_active {
+                    (self.path.clone(), self.doc.to_markdown())
+                } else {
+                    (self.tabs[idx].path.clone(), self.tabs[idx].content.clone())
+                };
+                if let Some(path) = path {
+                    cx.emit(EditorEvent::SaveSnapshot {
+                        path: Some(path),
+                        content,
+                    });
+                    self.force_close_tab(idx, cx);
+                } else {
+                    if !is_active {
+                        self.switch_tab(idx, cx);
+                    }
+                    cx.emit(EditorEvent::SaveAsRequested);
+                }
+            }
+            PendingClose::Window => {
+                let mut to_save: Vec<(PathBuf, String)> = Vec::new();
+                let mut first_untitled: Option<usize> = None;
+                for (i, tab) in self.tabs.iter().enumerate() {
+                    let (dirty, path, content) = if i == self.active_tab {
+                        (self.dirty, self.path.clone(), self.doc.to_markdown())
+                    } else {
+                        (tab.dirty, tab.path.clone(), tab.content.clone())
+                    };
+                    if dirty {
+                        if let Some(p) = path {
+                            to_save.push((p, content));
+                        } else if first_untitled.is_none() {
+                            first_untitled = Some(i);
+                        }
+                    }
+                }
+                if self.tabs.is_empty() && self.dirty {
+                    if let Some(p) = self.path.clone() {
+                        to_save.push((p, self.doc.to_markdown()));
+                    } else {
+                        first_untitled = Some(0);
+                    }
+                }
+                if let Some(idx) = first_untitled {
+                    if !self.tabs.is_empty() && idx != self.active_tab {
+                        self.switch_tab(idx, cx);
+                    }
+                    cx.emit(EditorEvent::SaveAsRequested);
+                    return;
+                }
+                self.allow_window_close = true;
+                self.dirty = false;
+                for tab in &mut self.tabs {
+                    tab.dirty = false;
+                }
+                cx.emit(EditorEvent::SaveAndCloseWindow(to_save));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn confirm_pending_close_discard(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_close.take() else {
+            return;
+        };
+        match pending {
+            PendingClose::Tab(idx) => {
+                self.force_close_tab(idx, cx);
+            }
+            PendingClose::Window => {
+                self.allow_window_close = true;
+                self.dirty = false;
+                for tab in &mut self.tabs {
+                    tab.dirty = false;
+                }
+                cx.emit(EditorEvent::CloseWindow);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_pending_close(&mut self, cx: &mut Context<Self>) {
+        self.pending_close = None;
+        cx.notify();
+    }
+
+    pub fn tabs(&self) -> &[TabSnapshot] {
+        &self.tabs
+    }
+
+    pub fn active_tab(&self) -> usize {
+        self.active_tab
+    }
+
+    pub fn workspace_files(&self) -> &[PathBuf] {
+        &self.workspace_files
+    }
+
+    pub fn recents(&self) -> &[PathBuf] {
+        &self.recents
+    }
+
+    pub fn workspace_dir_path(&self) -> Option<&Path> {
+        self.workspace_dir.as_deref()
+    }
+
+    /// 导出当前编辑器完整会话快照（多标签 + 工作区 + 侧栏与预览开关状态）。
+    pub fn export_session(&self) -> UiSessionSnapshot {
+        let mut tabs: Vec<UiSessionTab> = Vec::with_capacity(self.tabs.len().max(1));
+        if self.tabs.is_empty() {
+            let cur = self.current_snapshot();
+            tabs.push(UiSessionTab {
+                path: cur.path,
+                content: cur.content,
+                cursor: cur.cursor,
+                scroll_y: cur.scroll_y,
+                dirty: cur.dirty,
+            });
+        } else {
+            for (i, tab) in self.tabs.iter().enumerate() {
+                if i == self.active_tab {
+                    let cur = self.current_snapshot();
+                    tabs.push(UiSessionTab {
+                        path: cur.path,
+                        content: cur.content,
+                        cursor: cur.cursor,
+                        scroll_y: cur.scroll_y,
+                        dirty: cur.dirty,
+                    });
+                } else {
+                    tabs.push(UiSessionTab {
+                        path: tab.path.clone(),
+                        content: tab.content.clone(),
+                        cursor: tab.cursor,
+                        scroll_y: tab.scroll_y,
+                        dirty: tab.dirty,
+                    });
+                }
+            }
+        }
+        UiSessionSnapshot {
+            tabs,
+            active_tab: self.active_tab,
+            workspace_dir: self.workspace_dir.clone(),
+            sidebar_open: self.sidebar_open,
+            sidebar_tab: self.sidebar_tab,
+            preview_mode: self.preview_mode,
+            expanded_folders: self.expanded_folders.iter().cloned().collect(),
+        }
+    }
+
+    /// 从持久化会话快照恢复多标签、工作区文件夹与面板状态。
+    pub fn restore_session(
+        &mut self,
+        session: UiSessionSnapshot,
+        workspace_files: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_open = session.sidebar_open;
+        self.sidebar_tab = session.sidebar_tab;
+        self.preview_mode = session.preview_mode;
+        self.expanded_folders.clear();
+        for dir in session.expanded_folders {
+            if dir.is_dir() {
+                self.expanded_folders.insert(dir);
+            }
+        }
+        if let Some(ws_dir) = session.workspace_dir
+            && ws_dir.is_dir()
+        {
+            self.expanded_folders.insert(ws_dir.clone());
+            self.workspace_dir = Some(ws_dir);
+            self.workspace_files = workspace_files;
+            self.workspace.show_tree = true;
+        }
+        if !session.tabs.is_empty() {
+            self.tabs = session
+                .tabs
+                .into_iter()
+                .map(|t| {
+                    let mtime = Self::read_disk_mtime(t.path.as_deref());
+                    TabSnapshot {
+                        path: t.path,
+                        content: t.content,
+                        cursor: t.cursor,
+                        dirty: t.dirty,
+                        history: History::new(),
+                        scroll_y: t.scroll_y,
+                        disk_mtime: mtime,
+                    }
+                })
+                .collect();
+            let slot = session.active_tab.min(self.tabs.len() - 1);
+            let target = self.tabs[slot].clone();
+            self.set_document(target.path.as_deref(), &target.content, cx);
+            self.disk_mtime = target
+                .disk_mtime
+                .or_else(|| Self::read_disk_mtime(target.path.as_deref()));
+            self.sel = Selection::collapsed(target.cursor.min(self.doc.len_bytes()));
+            self.dirty = target.dirty;
+            self.active_tab = slot;
+            self.tabs[slot].dirty = target.dirty;
+            self.tabs[slot].cursor = self.sel.head;
+            self.tabs[slot].scroll_y = target.scroll_y;
+            self.sync_col();
+            self.scroll_caret = false;
+            self.scroll_handle
+                .set_offset(point(px(0.), px(target.scroll_y)));
+        }
+        cx.notify();
+    }
+}

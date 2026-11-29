@@ -7,7 +7,9 @@
 //! * 引用（连续 `>` 行合为一块）、列表项（无序/有序/任务，每行一项）
 //! * 段落（连续非空、非特殊行合为一块；空行结束段落）
 //!
-//! 简化项（M1 后续补齐）：无缩进续行归并、setext 标题、嵌套结构。
+//! 简化项（Phase 3 部分已补齐）：setext 标题与列表缩进深度
+//! （`ListItem { depth }`，按绝对缩进折算）已支持；仍无 List 容器聚合、
+//! 嵌套引用（Quote 为扁平块）、HTML 块与缩进续行归并。
 
 use std::ops::Range;
 
@@ -17,6 +19,7 @@ use crate::block::{BlockKind, ListMarker, TableAlignment};
 pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
     let mut blocks: Vec<(Range<usize>, BlockKind)> = Vec::new();
     let mut open: Option<(usize, BlockKind)> = None;
+    let mut open_fence: Option<(char, usize)> = None;
 
     let mut line_start = 0;
     loop {
@@ -25,10 +28,11 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
             .map_or(text.len(), |pos| line_start + pos);
         let line = &text[line_start..line_end];
 
-        // 代码块内：一切行都是内容，只识别围栏关闭
+        // 代码块内：一切行都是内容，只识别匹配的同字符且不少于开启长度的围栏关闭
         if let Some((_, BlockKind::CodeBlock { .. })) = &open {
-            if is_closing_fence(line) {
+            if is_closing_fence_matching(line, open_fence) {
                 close_open(&mut blocks, &mut open, line_end);
+                open_fence = None;
             }
             if line_end == text.len() {
                 break;
@@ -74,8 +78,9 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
         } else if is_opening_math(trimmed, indent) {
             close_before(&mut blocks, &mut open, line_start);
             open = Some((line_start, BlockKind::MathBlock));
-        } else if let Some(info) = opening_fence(trimmed, indent) {
+        } else if let Some((fence_char, fence_len, info)) = parse_fence_open(trimmed, indent) {
             close_before(&mut blocks, &mut open, line_start);
+            open_fence = Some((fence_char, fence_len));
             open = Some((
                 line_start,
                 BlockKind::CodeBlock {
@@ -287,8 +292,8 @@ fn is_thematic_break(trimmed: &str) -> bool {
     count >= 3
 }
 
-/// 围栏开启行：返回语言信息串（可为空）。缩进限 3 空格（CommonMark）。
-fn opening_fence(trimmed: &str, indent: usize) -> Option<&str> {
+/// 围栏开启行：返回 `(围栏字符, 连续长度, 语言信息串)`。缩进限 3 空格（CommonMark）。
+fn parse_fence_open(trimmed: &str, indent: usize) -> Option<(char, usize, &str)> {
     if indent > 3 {
         return None;
     }
@@ -302,18 +307,49 @@ fn opening_fence(trimmed: &str, indent: usize) -> Option<&str> {
     }
     let info = &trimmed[run..];
     // 信息串不能包含反引号（CommonMark 规则）
-    (fence_char == '~' || !info.contains('`')).then_some(info.trim())
+    (fence_char == '~' || !info.contains('`')).then_some((fence_char, run, info.trim()))
 }
 
-/// 行是否为围栏关闭行（document 增量重解析判断未闭合代码块用）。
-pub fn is_closing_fence(line: &str) -> bool {
-    let trimmed = line.trim_matches([' ', '\t']);
+fn is_closing_fence_matching(line: &str, open: Option<(char, usize)>) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return false;
+    }
     let fence_char = match trimmed.chars().next() {
         Some(c @ ('`' | '~')) => c,
         _ => return false,
     };
     let run = trimmed.chars().take_while(|&c| c == fence_char).count();
-    run >= 3 && trimmed[run..].trim().is_empty()
+    if run < 3 || !trimmed[run..].trim().is_empty() {
+        return false;
+    }
+    match open {
+        Some((open_char, open_len)) => fence_char == open_char && run >= open_len,
+        None => true,
+    }
+}
+
+/// 行是否为围栏关闭行。
+pub fn is_closing_fence(line: &str) -> bool {
+    is_closing_fence_matching(line, None)
+}
+
+/// 判断围栏代码块全文是否已由匹配的同字符且不少于开启长度的围栏闭合（document 增量重解析用）。
+pub fn is_code_block_closed(block_text: &str) -> bool {
+    let mut lines = block_text.split('\n');
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let Some(last) = lines.next_back() else {
+        return false;
+    };
+    let trimmed = first.trim_start_matches([' ', '\t']);
+    let indent = first.len() - trimmed.len();
+    let Some((open_char, open_len, _)) = parse_fence_open(trimmed, indent) else {
+        return is_closing_fence(last);
+    };
+    is_closing_fence_matching(last, Some((open_char, open_len)))
 }
 
 /// Setext 标题下划线行：`===+` → H1，`---+` → H2（至少 1 个 `=` 或 `---` 仅在前接段落时生效）。
@@ -725,5 +761,77 @@ mod tests {
             ]
         );
         doc_check(text);
+    }
+
+    #[test]
+    fn fenced_code_longer_fence_and_char_mismatch() {
+        let nested_md = "````markdown\n```rust\nlet x = 1;\n```\n~~~~\n````\n\n后文";
+        assert_eq!(
+            kinds(nested_md),
+            vec![
+                BlockKind::CodeBlock {
+                    info: Some("markdown".into())
+                },
+                BlockKind::Paragraph,
+            ]
+        );
+        doc_check(nested_md);
+
+        let tilde_fence = "~~~~\n~~~\n```\n内容\n~~~~";
+        let blocks = parse_blocks(tilde_fence);
+        assert_eq!(blocks.len(), 1);
+        assert!(is_code_block_closed(tilde_fence));
+
+        // 缩进 >= 4 个空格的围栏既不能开启也不能闭合代码块
+        let indented_fence = "    ```rust\n正文\n\n````\n    ````\n结尾\n````";
+        let blocks2 = parse_blocks(indented_fence);
+        assert_eq!(
+            kinds(indented_fence),
+            vec![BlockKind::Paragraph, BlockKind::CodeBlock { info: None }]
+        );
+        assert!(is_code_block_closed(&indented_fence[blocks2[1].0.clone()]));
+        assert!(!is_code_block_closed("````\n    ````"));
+    }
+
+    #[test]
+    fn nested_quotes_and_setext_vs_thematic_break() {
+        let quoted = "> 一层引用\n>> 二层引用\n> - 内含列表样式行\n\n正文";
+        assert_eq!(kinds(quoted), vec![BlockKind::Quote, BlockKind::Paragraph]);
+        doc_check(quoted);
+
+        let setext_mix = "主标题\n===\n\n副标题\n---\n\n段落一\n\n---";
+        assert_eq!(
+            kinds(setext_mix),
+            vec![
+                BlockKind::Heading { level: 1 },
+                BlockKind::Heading { level: 2 },
+                BlockKind::Paragraph,
+                BlockKind::ThematicBreak,
+            ]
+        );
+        doc_check(setext_mix);
+    }
+
+    #[test]
+    fn gfm_table_alignments_and_escaped_pipes() {
+        let table =
+            "| 左 | 中\\|管道 | 右 | 默认 |\n| :--- | :---: | ---: | --- |\n| a | b\\|c | 12 | d |";
+        let blocks = parse_blocks(table);
+        assert_eq!(
+            blocks[0].1,
+            BlockKind::Table {
+                alignments: vec![
+                    TableAlignment::Left,
+                    TableAlignment::Center,
+                    TableAlignment::Right,
+                    TableAlignment::None,
+                ]
+            }
+        );
+        assert_eq!(
+            split_table_cells("| 左 | 中\\|管道 | 右 |"),
+            vec!["左", "中|管道", "右"]
+        );
+        doc_check(table);
     }
 }

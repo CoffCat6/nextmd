@@ -303,13 +303,23 @@ impl Document {
     /// * ± 1 块的安全边界吸收类型翻转（如行首敲 `#` 让段落变标题）、
     ///   相邻块的合并/分裂；窗口内是完整块，围栏状态自洽。
     fn reparse_around(&mut self, offset: usize, delta: isize, line_delta: isize) {
-        if self.text.len_bytes() == 0 {
-            self.blocks.clear();
-            self.block_revisions.clear();
-            return;
-        }
         let len = self.text.len_bytes();
         let offset = offset.min(len);
+        if len == 0 {
+            // 空文档（如删空全文）：块映射清空，但仍要记录编辑——渲染层的
+            // 增量行缓存（visual_counts splice）依赖 EditLog，提前 return 会
+            // 让这次编辑对布局静默失效。
+            self.blocks.clear();
+            self.block_revisions.clear();
+            self.push_edit_record(EditRecord {
+                offset: 0,
+                byte_delta: delta,
+                line_delta,
+                first_line: 0,
+                last_line: 0,
+            });
+            return;
+        }
         let start_line = self.text.byte_to_line(offset);
         // 编辑影响的另一端：位移量决定波及的行范围（删除后行合并）
         let end_offset = (offset as isize + delta.abs()).max(0) as usize;
@@ -384,10 +394,7 @@ impl Document {
             let unclosed = match &last.kind {
                 BlockKind::CodeBlock { .. } => {
                     let block_text = &window[last.start - start..last.end - start];
-                    !block_text
-                        .rsplit('\n')
-                        .next()
-                        .is_some_and(parser::is_closing_fence)
+                    !parser::is_code_block_closed(block_text)
                 }
                 BlockKind::MathBlock => {
                     let block_text = &window[last.start - start..last.end - start];
@@ -459,8 +466,10 @@ impl Document {
             assert!(block.end >= block.start && block.end <= self.text.len_bytes());
             for byte in cursor..block.start {
                 assert!(
-                    matches!(self.text.byte(byte), b'\n' | b'\r'),
-                    "块间分隔必须是换行"
+                    // 空白行本身不产生块，可能以空格/Tab 混入间隙（parser 把
+                    // 纯空白行当空行处理），不能只允许换行。
+                    self.text.byte(byte).is_ascii_whitespace(),
+                    "块间分隔必须是空白字符（换行/空格/Tab）"
                 );
             }
             cursor = block.end;
@@ -722,6 +731,43 @@ mod tests {
         // Setext 升级与回退
         let mut doc2 = Document::from_markdown("标题正文\n\n后段");
         doc2.insert(12, "\n===");
+        doc2.check_invariants();
+    }
+
+    #[test]
+    fn delete_all_text_still_records_edit_log() {
+        let mut doc = Document::from_markdown("甲段\n\n乙段\n\n丙段");
+        let removed = doc.delete(0..doc.len_bytes());
+        assert_eq!(removed, "甲段\n\n乙段\n\n丙段");
+        assert!(doc.is_empty());
+        assert!(doc.blocks.is_empty());
+        // 全清编辑必须进 EditLog，否则渲染层增量行缓存会静默漏掉
+        let log = doc.take_edit_log();
+        assert_eq!(log.records.len(), 1);
+        assert!(log.records[0].line_delta < 0);
+        assert_eq!(log.records[0].first_line, 0);
+        assert_eq!(log.records[0].last_line, 0);
+    }
+
+    #[test]
+    fn insert_into_empty_document_records_edit_log() {
+        let mut doc = Document::from_markdown("");
+        doc.insert(0, "hello");
+        assert_eq!(doc.block_count(), 1);
+        let log = doc.take_edit_log();
+        assert_eq!(log.records.len(), 1);
+    }
+
+    #[test]
+    fn check_invariants_allows_whitespace_only_blank_lines() {
+        // 纯空格/Tab 行是空行：不产生块、留在块间隙里，不变量必须接受
+        let doc = Document::from_markdown("甲段\n   \n乙段");
+        doc.check_invariants();
+        assert_eq!(
+            kinds(&doc),
+            vec![BlockKind::Paragraph, BlockKind::Paragraph]
+        );
+        let doc2 = Document::from_markdown("# 标题\n\t\n正文");
         doc2.check_invariants();
     }
 }

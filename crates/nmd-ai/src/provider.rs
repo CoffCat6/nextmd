@@ -68,6 +68,16 @@ struct StreamDelta {
 #[derive(Debug, Clone)]
 pub struct AiError(pub String);
 
+/// 用户主动取消（Esc 放弃 / 切换请求）对应的错误文案。
+pub const CANCELLED_MSG: &str = "已取消";
+
+impl AiError {
+    /// 是否为用户主动取消，而非真实失败（调用方据此决定是否提示）。
+    pub fn is_cancelled(&self) -> bool {
+        self.0 == CANCELLED_MSG
+    }
+}
+
 impl std::fmt::Display for AiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
@@ -102,7 +112,7 @@ pub fn stream_chat_cancellable(
     on_chunk: &mut ChunkCallback<'_>,
 ) -> Result<String, AiError> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(AiError("已取消".into()));
+        return Err(AiError(CANCELLED_MSG.into()));
     }
     let url = format!("{}/chat/completions", config.endpoint.trim_end_matches('/'));
     let request = ChatRequest {
@@ -115,6 +125,10 @@ pub fn stream_chat_cancellable(
 
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        // blocking 客户端无 per-read timeout：以总时长上限兜底，防止服务端
+        // 停滞导致后台线程无限挂起（取消令牌最迟在请求超时返回后生效）。
+        // ghost 文本正常生成为秒级，远小于该上限。
+        .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| AiError(format!("客户端构建失败: {e}")))?;
     let response = client
@@ -140,7 +154,7 @@ pub fn stream_chat_cancellable(
     use std::io::Read;
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(AiError("已取消".into()));
+            return Err(AiError(CANCELLED_MSG.into()));
         }
         let n = match reader.read(&mut byte_buf) {
             Ok(0) => break,
@@ -157,7 +171,7 @@ pub fn stream_chat_cancellable(
         // 按行分割，处理完整的 SSE 事件
         while let Some(pos) = buffer.find('\n') {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err(AiError("已取消".into()));
+                return Err(AiError(CANCELLED_MSG.into()));
             }
             let line = buffer[..pos].to_string();
             buffer.drain(..=pos);
@@ -177,8 +191,10 @@ pub fn stream_chat_cancellable(
 }
 
 /// 解析 SSE `data: {...}` 行，提取 delta content。
+/// SSE 规范允许 `data:` 后无空格（`data:foo` 与 `data: foo` 等价）。
 fn parse_sse_line(line: &str) -> Option<String> {
-    let data = line.strip_prefix("data: ")?.trim();
+    let rest = line.strip_prefix("data:")?;
+    let data = rest.strip_prefix(' ').unwrap_or(rest).trim();
     if data == "[DONE]" {
         return None;
     }
@@ -246,9 +262,22 @@ mod tests {
             parse_sse_line(r#"data: {"choices":[{"delta":{"content":"你好"}}]}"#),
             Some("你好".into())
         );
+        // SSE 规范：字段名后空格可省略
+        assert_eq!(
+            parse_sse_line(r#"data:{"choices":[{"delta":{"content":"hi"}}]}"#),
+            Some("hi".into())
+        );
         assert_eq!(parse_sse_line("data: [DONE]"), None);
+        assert_eq!(parse_sse_line("data:[DONE]"), None);
         assert_eq!(parse_sse_line(""), None);
         assert_eq!(parse_sse_line("event: ping"), None);
+    }
+
+    #[test]
+    fn cancelled_error_is_typed() {
+        let err = AiError(CANCELLED_MSG.into());
+        assert!(err.is_cancelled());
+        assert!(!AiError("HTTP 429: rate limited".into()).is_cancelled());
     }
 
     #[test]

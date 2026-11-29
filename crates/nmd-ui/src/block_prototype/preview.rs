@@ -287,19 +287,29 @@ impl Element for PreviewPane {
                             }
                         };
                         let text = doc.text_slice(line_start..line_end);
-                        table_rows.push(TableRowPaint {
-                            row_bounds: Bounds::new(
-                                point(bounds.origin.x, y),
-                                size(bounds.size.width, px(line_h)),
-                            ),
-                            cells: split_table_cells(&text),
-                            alignments: alignments.clone(),
-                            is_header: line_in_block == 0,
-                            row_index: line_in_block,
-                            separator_row: false,
+                        table_rows.push(prepaint_table_row(
+                            bounds.origin.x,
+                            bounds.size.width,
+                            y,
+                            line_h,
+                            &text,
+                            line_start,
+                            alignments,
                             col_widths,
-                            active_cell: None,
-                        });
+                            line_in_block == 0,
+                            line_in_block,
+                            &base_font,
+                            &mono_font,
+                            font_size,
+                            dark,
+                            &theme,
+                            None,
+                            math_cache,
+                            has_math_renderer,
+                            &mut math_requests,
+                            &mut images,
+                            window,
+                        ));
                     }
                     BlockKind::Image { alt, url } => {
                         if line_in_block == 0 {
@@ -686,13 +696,12 @@ impl Element for PreviewPane {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (theme, body_font, mono_font, font_size, copied_state, hovered_copy) = {
+        let (theme, body_font, mono_font, copied_state, hovered_copy) = {
             let view = self.view.read(cx);
             (
                 theme_of_window(window, &view.settings),
                 view.settings.body_font.clone(),
                 view.settings.mono_font.clone(),
-                px(view.settings.base_font_size),
                 view.copied_code_block,
                 view.hovered_copy_block,
             )
@@ -702,7 +711,7 @@ impl Element for PreviewPane {
             window.paint_quad(quad);
         }
         for row in &prepaint.table_rows {
-            paint_table_row(row, window, cx, &theme, &body_font, &mono_font, font_size);
+            paint_table_row(row, window, cx, &theme);
         }
         for entry in &prepaint.entries {
             paint_clipped_entry(entry, window, cx);

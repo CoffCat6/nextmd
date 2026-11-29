@@ -634,6 +634,8 @@ pub(super) fn render_command_palette(
                             "down" => {
                                 this.command_palette_selected =
                                     (this.command_palette_selected + 1) % count;
+                                this.popup_scroll_handle
+                                    .scroll_to_item(this.command_palette_selected);
                                 cx.notify();
                             }
                             "up" => {
@@ -643,6 +645,8 @@ pub(super) fn render_command_palette(
                                     } else {
                                         this.command_palette_selected - 1
                                     };
+                                this.popup_scroll_handle
+                                    .scroll_to_item(this.command_palette_selected);
                                 cx.notify();
                             }
                             _ => {}
