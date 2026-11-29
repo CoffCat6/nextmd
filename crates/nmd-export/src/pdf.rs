@@ -734,10 +734,11 @@ pub fn markdown_to_typst_with_options(
                         escape_typst(&dest_url)
                     ));
                 } else {
-                    out.push_str(&format!(
-                        "#image(\"{}\", width: 80%)\n\n",
-                        escape_typst(&resolved)
-                    ));
+                    // typst 字符串字面量只须转义 " 与 \；不能套用 markup 级
+                    // 转义（# ~ % 等），否则含特殊字符的合法路径被破坏——
+                    // 如 Windows 短路径 RUNNER~1 会变成 RUNNER\~1
+                    let literal = resolved.replace('\\', "/").replace('"', "\\\"");
+                    out.push_str(&format!("#image(\"{literal}\", width: 80%)\n\n"));
                 }
             }
             Event::End(TagEnd::Image) => {
@@ -1093,6 +1094,16 @@ mod tests {
         let src = markdown_to_typst("![图](pic.png)", Some(&base));
         let expected = format!("{}/pic.png", base.to_string_lossy().replace('\\', "/"));
         assert!(src.contains(&expected), "缺绝对路径：{src}");
+    }
+
+    #[test]
+    fn image_paths_keep_special_chars_unescaped() {
+        // 路径处于 typst 字符串字面量中，~ % # 不得被 markup 转义破坏
+        // （真实场景：Windows 短路径 RUNNER~1、目录名含 % 等）
+        let base = std::env::temp_dir().join("nextmd 100% pdf~test");
+        let src = markdown_to_typst("![图](pic.png)", Some(&base));
+        let expected = format!("{}/pic.png", base.to_string_lossy().replace('\\', "/"));
+        assert!(src.contains(&expected), "特殊字符被转义破坏路径：{src}");
     }
 
     #[test]
