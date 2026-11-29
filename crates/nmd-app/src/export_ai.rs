@@ -10,9 +10,7 @@ use nmd_export::{docx, export, pdf};
 use nmd_ui::block_prototype::BlockPrototype;
 
 fn default_export_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    nmd_platform::home_dir()
 }
 
 /// 导出 HTML：与文档同目录同名 .html（未命名走另存为）。
@@ -63,13 +61,10 @@ pub(crate) fn export_html(
             .detach();
         }
         None => prompt_and_write_export(root, cx, "未命名.html", "HTML", move || {
-            Ok(export::markdown_to_html_with_options(
-                &title,
-                &markdown,
-                doc_dir.as_deref(),
-                opts,
+            Ok(
+                export::markdown_to_html_with_options(&title, &markdown, doc_dir.as_deref(), opts)
+                    .into_bytes(),
             )
-            .into_bytes())
         }),
     }
 }
@@ -198,8 +193,7 @@ pub(crate) fn export_docx(root: &Entity<BlockPrototype>, cx: &mut App) {
         .as_ref()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let generate = move || {
-        docx::markdown_to_docx_with_base(&markdown, doc_dir.as_deref())
-            .map_err(|e| e.to_string())
+        docx::markdown_to_docx_with_base(&markdown, doc_dir.as_deref()).map_err(|e| e.to_string())
     };
     match doc_path {
         Some(doc) => {

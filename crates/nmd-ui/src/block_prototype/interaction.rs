@@ -74,6 +74,8 @@ impl BlockPrototype {
             return;
         };
         if let Some(text) = item.text() {
+            // 换行归一（跨平台适配 §3.2）：剪贴板可能带 CRLF，内存统一 LF
+            let text = nmd_core::normalize_to_lf(&text);
             self.commit_mark();
             let now = self.now();
             if !self.in_grid_table()

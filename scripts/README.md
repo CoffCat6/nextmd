@@ -1,0 +1,22 @@
+# 打包脚本（跨平台适配 Batch 6）
+
+对应 [docs/跨平台适配方案.md](../docs/跨平台适配方案.md) §3.5。全部脚本从仓库根目录运行，产物在 `target/` 下。
+
+| 平台 | 命令 | 依赖 | 产物 |
+|---|---|---|---|
+| Linux deb | `./scripts/package-deb.sh` | cargo-deb（自动安装） | `target/debian/*.deb` |
+| Linux rpm | `./scripts/package-rpm.sh` | rpm-build | `target/rpm/RPMS/<arch>/*.rpm` |
+| Linux AppImage | `./scripts/package-appimage.sh` | curl（自动下载 appimagetool） | `target/nextmd-*-x86_64.AppImage` |
+| macOS | `./scripts/package-macos.sh` | Xcode CLT；双架构需两个 rust target | `target/NextMD.app` |
+| Windows | `pwsh ./scripts/package-windows.ps1` | 无 | `target/nextmd-*-windows-x64.zip`（便携） |
+
+## 尚未启用（待决策项，见方案 §6）
+
+- **签名**：macOS 公证（Apple Developer $99/年）与 Windows 代码签名（SmartScreen）未配置；
+  `package-macos.sh` 预留 `CODESIGN_ID` 环境变量入口。
+- **Windows 安装器**：当前为便携 zip；MSI（cargo-wix）/ winget manifest 待签名决策后补。
+- **真实安装冒烟**：方案 Batch 6 验收 gate 要求三渠道真实安装各一次——需在对应平台环境执行。
+
+## CI
+
+`.github/workflows/ci.yml` 已扩展三平台测试矩阵（Linux 另跑 fmt/clippy）。

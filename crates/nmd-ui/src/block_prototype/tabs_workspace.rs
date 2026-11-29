@@ -95,7 +95,13 @@ impl BlockPrototype {
             return;
         };
         let new_name = self.rename_input.read(cx).content().trim().to_string();
-        if new_name.is_empty() || new_name.contains(['/', '\\']) {
+        // 平台化校验（跨平台适配 D5）：Windows 保留名/非法字符等在统一入口拦截
+        if let Err(reason) = nmd_platform::validate_filename(&new_name) {
+            self.set_note(Some(format!("重命名失败：{reason}")), cx);
+            window.focus(&self.focus.clone());
+            return;
+        }
+        if new_name.contains('\\') {
             window.focus(&self.focus.clone());
             cx.notify();
             return;
@@ -243,6 +249,8 @@ impl BlockPrototype {
 
     /// 新建或切换标签：若路径已在标签中则直接切换聚焦；若当前为空白未修改文档则就地替换；否则新建标签。
     pub fn new_tab_with(&mut self, path: Option<&Path>, content: &str, cx: &mut Context<Self>) {
+        // 换行归一（跨平台适配 §3.2）：内存统一 LF，快照与正文保持一致
+        let content = &nmd_core::normalize_to_lf(content);
         // 1. 如果该路径已在某个已有标签中打开，直接切换过去，避免重复创建相同标签
         if let Some(target_path) = path
             && let Some(slot) = self

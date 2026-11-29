@@ -6,6 +6,18 @@ use gpui::{App, Entity, PathPromptOptions, WindowBounds};
 use nmd_ui::block_prototype::{BlockPrototype, SidebarTab, UiSessionSnapshot, UiSessionTab};
 
 use crate::storage;
+use crate::watcher;
+
+/// 检测磁盘文件的换行风格（前 8KB 采样；不存在/不可读视为 Lf）。
+pub(crate) fn detect_disk_line_ending(path: &Path) -> nmd_core::LineEnding {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return nmd_core::LineEnding::Lf;
+    };
+    let mut buf = Vec::new();
+    let _ = file.take(8192).read_to_end(&mut buf);
+    nmd_core::detect_line_ending(&String::from_utf8_lossy(&buf))
+}
 
 /// 自动保存：恢复快照总是写；有路径时后台原子写盘，**写盘成功后才清 dirty**，
 /// 失败在顶栏提示——磁盘满/权限等写盘错误不再静默丢弃。
@@ -22,10 +34,19 @@ pub(crate) fn autosave_now(root: &Entity<BlockPrototype>, cx: &mut App) {
             .spawn(async move {
                 let _ = storage::write_recovery(path.as_deref(), &content);
                 path.as_deref()
-                    .map(|p| storage::save_atomic(p, &content))
+                    .map(|p| {
+                        // 换行还原（跨平台适配 §3.2）：按磁盘文件既有风格写回
+                        let text =
+                            nmd_core::apply_line_ending(&content, detect_disk_line_ending(p));
+                        storage::save_atomic(p, &text)
+                    })
                     .unwrap_or(Ok(()))
             })
             .await;
+        if outcome.is_ok() {
+            // 通知 watcher 快速通道跳过本次自家写盘事件（D8 防误报）
+            watcher::note_self_write();
+        }
         let _ = root.update(cx, |view, cx| match outcome {
             // set_saved 内部会刷新 disk_mtime 并清 external_modified
             Ok(()) => view.set_saved(cx),
@@ -60,11 +81,14 @@ pub(crate) fn finish_save(
     content: String,
 ) {
     let migrated = storage::migrate_temp_assets(&path, &content);
-    let result = storage::save_atomic(&path, &migrated);
+    // 换行还原：按目标文件既有风格写回（跨平台适配 §3.2）
+    let text = nmd_core::apply_line_ending(&migrated, detect_disk_line_ending(&path));
+    let result = storage::save_atomic(&path, &text);
     match result {
         Ok(()) => {
             let _ = storage::push_recent(&path);
             storage::clear_recovery(); // 已落盘，快照不再需要
+            watcher::note_self_write();
             root.update(cx, |view, cx| {
                 view.apply_saved_migration(path, &migrated, cx);
                 view.set_note(None, cx);
@@ -83,9 +107,7 @@ pub(crate) fn finish_save(
 /// 另存为：对话框选路径 → 原子写盘 → 记入最近文件。
 pub(crate) fn prompt_save_as(root: &Entity<BlockPrototype>, cx: &mut App) {
     let root = root.clone();
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let home = nmd_platform::home_dir();
     let receiver = cx.prompt_for_new_path(&home, Some("未命名.md"));
     cx.spawn(async move |cx| {
         if let Ok(Ok(Some(path))) = receiver.await {
@@ -93,13 +115,16 @@ pub(crate) fn prompt_save_as(root: &Entity<BlockPrototype>, cx: &mut App) {
                 return;
             };
             let migrated = storage::migrate_temp_assets(&path, &content);
-            if let Err(err) = storage::save_atomic(&path, &migrated) {
+            // 换行还原：覆盖已存在文件时按其既有风格写回（跨平台适配 §3.2）
+            let text = nmd_core::apply_line_ending(&migrated, detect_disk_line_ending(&path));
+            if let Err(err) = storage::save_atomic(&path, &text) {
                 eprintln!("保存失败：{err}");
                 let _ = root.update(cx, |view, cx| {
                     view.set_note(Some(format!("保存失败：{err}")), cx);
                 });
                 return;
             }
+            watcher::note_self_write();
             let _ = storage::push_recent(&path);
             storage::clear_recovery();
             if let Err(err) = root.update(cx, |view, cx| {
@@ -364,6 +389,7 @@ pub(crate) fn open_wiki_link(root: &Entity<BlockPrototype>, target: &str, cx: &m
                 .is_ok()
                 && storage::save_atomic(&new_path, &initial).is_ok();
             if write_ok {
+                watcher::note_self_write();
                 let _ = storage::push_recent(&new_path);
                 let recents = storage::load_recents();
                 let opened = new_path.clone();
@@ -391,6 +417,7 @@ pub(crate) fn start_workspace_and_file_watcher(
     win_handle: gpui::WindowHandle<BlockPrototype>,
     cx: &mut App,
 ) {
+    let fast_root = root.clone();
     let root = root.clone();
     cx.spawn(async move |cx| {
         let mut last_saved_session: Option<storage::SessionState> = None;
@@ -415,6 +442,8 @@ pub(crate) fn start_workspace_and_file_watcher(
             else {
                 break;
             };
+            // 跨平台适配 D8：把工作区与活动文档加入 notify 监听（已加过的跳过）
+            watcher::retarget(active_path.as_deref(), ws_dir.as_deref());
             let wb = win_handle.update(cx, |_, win, _| win.window_bounds()).ok();
             let session_now = build_session_state(ui_snap, wb);
             if last_saved_session.as_ref() != Some(&session_now) {
@@ -475,6 +504,85 @@ pub(crate) fn start_workspace_and_file_watcher(
                 last_ws_root_mtime = new_root_mtime;
                 ticks_since_ws_scan = 0;
             }
+            let _ = root.update(cx, |view, cx| {
+                if !already_flagged
+                    && view.path() == active_path.as_deref()
+                    && let (Some(old_t), Some(new_t)) = (recorded_mtime, disk_mtime)
+                    && new_t != old_t
+                {
+                    view.set_external_modified(true, cx);
+                }
+                if view.workspace_dir_path() == ws_dir.as_deref()
+                    && let Some(files) = ws_files
+                {
+                    view.update_workspace_files(files, cx);
+                }
+            });
+        }
+    })
+    .detach();
+
+    // 跨平台适配 D8：notify 快速通道——外部修改/工作区变更秒级响应；
+    // notify 未就绪时仅靠上方 1.5s 轮询兜底
+    start_notify_fast_path(fast_root, cx);
+}
+
+/// notify 事件快速通道：事件代次变化 → 外部修改检测 + 工作区刷新。
+/// 自家写盘（self_epoch 变化）跳过一次事件，避免误报"外部修改"。
+fn start_notify_fast_path(root: Entity<BlockPrototype>, cx: &mut App) {
+    if !watcher::is_active() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let mut last_event_epoch = 0u64;
+        let mut last_self_epoch = 0u64;
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(300))
+                .await;
+            let (event_epoch, self_epoch) = watcher::epochs();
+            if event_epoch == last_event_epoch {
+                continue;
+            }
+            last_event_epoch = event_epoch;
+            if self_epoch != last_self_epoch {
+                // 本次事件来自本应用的写盘：记录代次即可，不检查
+                last_self_epoch = self_epoch;
+                continue;
+            }
+            let Ok((active_path, recorded_mtime, already_flagged, ws_dir)) =
+                root.update(cx, |view, _| {
+                    (
+                        view.path().map(Path::to_path_buf),
+                        view.disk_mtime(),
+                        view.external_modified(),
+                        view.workspace_dir_path().map(Path::to_path_buf),
+                    )
+                })
+            else {
+                break;
+            };
+            let check_path = active_path.clone();
+            let check_dir = ws_dir.clone();
+            let (disk_mtime, ws_files) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mtime = if !already_flagged {
+                        check_path
+                            .as_deref()
+                            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
+                    } else {
+                        None
+                    };
+                    let files = check_dir.as_deref().map(|dir| {
+                        let mut out = Vec::new();
+                        collect_markdown_files(dir, 0, &mut out);
+                        out.sort();
+                        out
+                    });
+                    (mtime, files)
+                })
+                .await;
             let _ = root.update(cx, |view, cx| {
                 if !already_flagged
                     && view.path() == active_path.as_deref()

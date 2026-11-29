@@ -53,11 +53,33 @@ pub struct Settings {
     pub ai_custom_system: String,
 }
 
+/// 平台默认正文字体（跨平台适配 D7）：缺字体时由渲染回退链兜底。
+fn default_body_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "PingFang SC"
+    } else if cfg!(target_os = "windows") {
+        "Microsoft YaHei"
+    } else {
+        "Noto Sans CJK SC"
+    }
+}
+
+/// 平台默认等宽字体（跨平台适配 D7）。
+fn default_mono_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(target_os = "windows") {
+        "Cascadia Code"
+    } else {
+        "Maple Mono NF CN"
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            body_font: "Noto Sans CJK SC".into(),
-            mono_font: "Maple Mono NF CN".into(),
+            body_font: default_body_font().into(),
+            mono_font: default_mono_font().into(),
             base_font_size: 18.0,
             line_height: 1.45,
             editor_max_width: 920.0,
@@ -129,28 +151,14 @@ impl Settings {
     }
 }
 
-/// 配置目录（`$XDG_CONFIG_HOME/nextmd`）。
+/// 配置目录（委托 nmd-platform 的平台约定，Linux 为 `$XDG_CONFIG_HOME/nextmd`）。
 pub fn config_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join(".config"))
-                .unwrap_or_else(|| PathBuf::from(".config"))
-        });
-    base.join("nextmd")
+    nmd_platform::config_dir()
 }
 
-/// 密钥目录（`$XDG_DATA_HOME/nextmd`，回退 `~/.local/share/nextmd`）。
+/// 密钥目录（委托 nmd-platform 的平台约定，Linux 为 `$XDG_DATA_HOME/nextmd`）。
 pub fn secret_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join(".local/share"))
-                .unwrap_or_else(|| PathBuf::from(".local/share"))
-        });
-    base.join("nextmd")
+    nmd_platform::data_dir()
 }
 
 /// 读取设置；缺失/损坏回退默认，并读取/迁移隔离密钥文件。
@@ -194,9 +202,7 @@ fn write_secret_file(dir: &Path, key: &str) -> std::io::Result<()> {
 fn write_settings_json(dir: &Path, settings: &Settings) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let json = serde_json::to_string_pretty(settings)?;
-    let tmp = dir.join("settings.json.tmp");
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, settings_file(dir))
+    crate::storage::atomic_write_bytes(&settings_file(dir), json.as_bytes())
 }
 
 #[allow(dead_code)]

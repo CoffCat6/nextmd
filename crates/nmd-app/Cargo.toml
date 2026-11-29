@@ -13,6 +13,7 @@ path = "src/main.rs"
 gpui.workspace = true
 smallvec = "1"
 nmd-ai.workspace = true
+nmd-platform.workspace = true
 nmd-export.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,6 +21,10 @@ serde_json = "1"
 nmd-core.workspace = true
 nmd-ui.workspace = true
 unicode-segmentation = "1"
+# 文件监听（跨平台适配 D8）：inotify / FSEvents / ReadDirectoryChangesW 自动分发
+notify = "8"
+# 单实例（跨平台适配 D9）：OS 级文件锁，进程退出自动释放
+fd-lock = "4"
 
 [package.metadata.deb]
 maintainer = "CoffCat <82816266+CoffCat6@users.noreply.github.com>"

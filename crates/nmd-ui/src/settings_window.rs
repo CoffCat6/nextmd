@@ -298,14 +298,7 @@ impl Focusable for SettingsWindow {
 }
 
 fn config_dir_hint() -> String {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(|h| std::path::PathBuf::from(h).join(".config"))
-                .unwrap_or_else(|| std::path::PathBuf::from(".config"))
-        });
-    base.join("nextmd").to_string_lossy().into_owned()
+    nmd_platform::config_dir().to_string_lossy().into_owned()
 }
 
 fn chip_button(label: impl Into<String>, active: bool, theme: &Theme) -> gpui::Div {

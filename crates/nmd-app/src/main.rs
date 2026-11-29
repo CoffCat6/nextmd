@@ -11,7 +11,9 @@ mod export_ai;
 mod file_ops;
 mod ime_sandbox;
 mod settings;
+mod single_instance;
 mod storage;
+mod watcher;
 
 use export_ai::{
     ai_continue_handler, ai_custom_handler, ai_polish_handler, export_docx, export_html, export_pdf,
@@ -84,10 +86,10 @@ fn main() {
             KeyBinding::new("pagedown", BlockPageDown, Some("BlockEditor")),
             KeyBinding::new("shift-pageup", BlockSelectPageUp, Some("BlockEditor")),
             KeyBinding::new("shift-pagedown", BlockSelectPageDown, Some("BlockEditor")),
-            KeyBinding::new("ctrl-a", ime_sandbox::SelectAll, Some("TextInput")),
-            KeyBinding::new("ctrl-v", ime_sandbox::Paste, Some("TextInput")),
-            KeyBinding::new("ctrl-c", ime_sandbox::Copy, Some("TextInput")),
-            KeyBinding::new("ctrl-x", ime_sandbox::Cut, Some("TextInput")),
+            KeyBinding::new("platform-a", ime_sandbox::SelectAll, Some("TextInput")),
+            KeyBinding::new("platform-v", ime_sandbox::Paste, Some("TextInput")),
+            KeyBinding::new("platform-c", ime_sandbox::Copy, Some("TextInput")),
+            KeyBinding::new("platform-x", ime_sandbox::Cut, Some("TextInput")),
             KeyBinding::new("home", ime_sandbox::Home, Some("TextInput")),
             KeyBinding::new("end", ime_sandbox::End, Some("TextInput")),
             // 块数组原型（key context: BlockEditor）
@@ -99,62 +101,82 @@ fn main() {
             KeyBinding::new("down", BlockDown, Some("BlockEditor")),
             KeyBinding::new("home", BlockHome, Some("BlockEditor")),
             KeyBinding::new("end", BlockEnd, Some("BlockEditor")),
-            KeyBinding::new("ctrl-z", BlockUndo, Some("BlockEditor")),
-            KeyBinding::new("ctrl-y", BlockRedo, Some("BlockEditor")),
-            KeyBinding::new("ctrl-shift-z", BlockRedo, Some("BlockEditor")),
+            KeyBinding::new("platform-z", BlockUndo, Some("BlockEditor")),
+            KeyBinding::new("platform-y", BlockRedo, Some("BlockEditor")),
+            KeyBinding::new("platform-shift-z", BlockRedo, Some("BlockEditor")),
             KeyBinding::new("delete", BlockDelete, Some("BlockEditor")),
-            KeyBinding::new("ctrl-left", BlockWordLeft, Some("BlockEditor")),
-            KeyBinding::new("ctrl-right", BlockWordRight, Some("BlockEditor")),
-            KeyBinding::new("ctrl-shift-left", BlockSelectWordLeft, Some("BlockEditor")),
+            KeyBinding::new("platform-left", BlockWordLeft, Some("BlockEditor")),
+            KeyBinding::new("platform-right", BlockWordRight, Some("BlockEditor")),
             KeyBinding::new(
-                "ctrl-shift-right",
+                "platform-shift-left",
+                BlockSelectWordLeft,
+                Some("BlockEditor"),
+            ),
+            KeyBinding::new(
+                "platform-shift-right",
                 BlockSelectWordRight,
                 Some("BlockEditor"),
             ),
-            KeyBinding::new("ctrl-a", BlockSelectAll, Some("BlockEditor")),
-            KeyBinding::new("ctrl-c", BlockCopy, Some("BlockEditor")),
-            KeyBinding::new("ctrl-x", BlockCut, Some("BlockEditor")),
-            KeyBinding::new("ctrl-v", BlockPaste, Some("BlockEditor")),
-            KeyBinding::new("ctrl-b", BlockToggleBold, Some("BlockEditor")),
-            KeyBinding::new("ctrl-i", BlockToggleItalic, Some("BlockEditor")),
-            KeyBinding::new("ctrl-`", BlockToggleInlineCode, Some("BlockEditor")),
+            KeyBinding::new("platform-a", BlockSelectAll, Some("BlockEditor")),
+            KeyBinding::new("platform-c", BlockCopy, Some("BlockEditor")),
+            KeyBinding::new("platform-x", BlockCut, Some("BlockEditor")),
+            KeyBinding::new("platform-v", BlockPaste, Some("BlockEditor")),
+            KeyBinding::new("platform-b", BlockToggleBold, Some("BlockEditor")),
+            KeyBinding::new("platform-i", BlockToggleItalic, Some("BlockEditor")),
+            KeyBinding::new("platform-`", BlockToggleInlineCode, Some("BlockEditor")),
             KeyBinding::new(
-                "ctrl-shift-x",
+                "platform-shift-x",
                 BlockToggleStrikethrough,
                 Some("BlockEditor"),
             ),
-            KeyBinding::new("ctrl-shift-h", BlockToggleHighlight, Some("BlockEditor")),
-            KeyBinding::new("ctrl-l", BlockInsertLink, Some("BlockEditor")),
-            KeyBinding::new("ctrl-shift-c", BlockInsertCodeBlock, Some("BlockEditor")),
-            KeyBinding::new("ctrl-shift-8", BlockToggleBulletList, Some("BlockEditor")),
-            KeyBinding::new("ctrl-shift-7", BlockToggleOrderedList, Some("BlockEditor")),
-            KeyBinding::new("ctrl-shift-9", BlockToggleTaskList, Some("BlockEditor")),
-            KeyBinding::new("ctrl-shift-q", BlockToggleQuote, Some("BlockEditor")),
+            KeyBinding::new(
+                "platform-shift-h",
+                BlockToggleHighlight,
+                Some("BlockEditor"),
+            ),
+            KeyBinding::new("platform-l", BlockInsertLink, Some("BlockEditor")),
+            KeyBinding::new(
+                "platform-shift-c",
+                BlockInsertCodeBlock,
+                Some("BlockEditor"),
+            ),
+            KeyBinding::new(
+                "platform-shift-8",
+                BlockToggleBulletList,
+                Some("BlockEditor"),
+            ),
+            KeyBinding::new(
+                "platform-shift-7",
+                BlockToggleOrderedList,
+                Some("BlockEditor"),
+            ),
+            KeyBinding::new("platform-shift-9", BlockToggleTaskList, Some("BlockEditor")),
+            KeyBinding::new("platform-shift-q", BlockToggleQuote, Some("BlockEditor")),
             KeyBinding::new("alt-up", BlockMoveLineUp, Some("BlockEditor")),
             KeyBinding::new("alt-down", BlockMoveLineDown, Some("BlockEditor")),
-            KeyBinding::new("ctrl-d", BlockDuplicateLine, Some("BlockEditor")),
-            KeyBinding::new("ctrl-shift-e", BlockExportHtml, None),
-            KeyBinding::new("ctrl-shift-o", BlockOpenFolder, None),
-            KeyBinding::new("ctrl-w", BlockCloseTab, None),
-            KeyBinding::new("ctrl-tab", BlockNextTab, None),
-            KeyBinding::new("ctrl-shift-tab", BlockPrevTab, None),
-            KeyBinding::new("ctrl-k", BlockQuickOpen, None),
+            KeyBinding::new("platform-d", BlockDuplicateLine, Some("BlockEditor")),
+            KeyBinding::new("platform-shift-e", BlockExportHtml, None),
+            KeyBinding::new("platform-shift-o", BlockOpenFolder, None),
+            KeyBinding::new("platform-w", BlockCloseTab, None),
+            KeyBinding::new("platform-tab", BlockNextTab, None),
+            KeyBinding::new("platform-shift-tab", BlockPrevTab, None),
+            KeyBinding::new("platform-k", BlockQuickOpen, None),
             KeyBinding::new("f1", BlockCommandPalette, None),
-            KeyBinding::new("ctrl-shift-space", BlockCommandPalette, None),
-            KeyBinding::new("ctrl-shift-d", BlockExportDocx, None),
-            KeyBinding::new("ctrl-shift-p", BlockExportPdf, None),
-            KeyBinding::new("ctrl-p", BlockTogglePreview, None),
-            KeyBinding::new("ctrl-e", BlockToggleSourceMode, None),
-            KeyBinding::new("ctrl-\\", BlockToggleSidebar, None),
-            KeyBinding::new("ctrl-shift-l", BlockToggleSidebar, None),
-            KeyBinding::new("ctrl-,", BlockOpenSettings, None),
-            KeyBinding::new("ctrl-j", BlockAiContinue, Some("BlockEditor")),
-            KeyBinding::new("ctrl-shift-j", BlockAiPolish, Some("BlockEditor")),
-            KeyBinding::new("ctrl-shift-i", BlockAiCustomOpen, None),
-            KeyBinding::new("ctrl-shift-a", BlockAiContinue, Some("BlockEditor")),
-            KeyBinding::new("ctrl-shift-r", BlockAiPolish, Some("BlockEditor")),
-            KeyBinding::new("ctrl-f", BlockSearchOpen, None),
-            KeyBinding::new("ctrl-shift-f", BlockWorkspaceSearchOpen, None),
+            KeyBinding::new("platform-shift-space", BlockCommandPalette, None),
+            KeyBinding::new("platform-shift-d", BlockExportDocx, None),
+            KeyBinding::new("platform-shift-p", BlockExportPdf, None),
+            KeyBinding::new("platform-p", BlockTogglePreview, None),
+            KeyBinding::new("platform-e", BlockToggleSourceMode, None),
+            KeyBinding::new("platform-\\", BlockToggleSidebar, None),
+            KeyBinding::new("platform-shift-l", BlockToggleSidebar, None),
+            KeyBinding::new("platform-,", BlockOpenSettings, None),
+            KeyBinding::new("platform-j", BlockAiContinue, Some("BlockEditor")),
+            KeyBinding::new("platform-shift-j", BlockAiPolish, Some("BlockEditor")),
+            KeyBinding::new("platform-shift-i", BlockAiCustomOpen, None),
+            KeyBinding::new("platform-shift-a", BlockAiContinue, Some("BlockEditor")),
+            KeyBinding::new("platform-shift-r", BlockAiPolish, Some("BlockEditor")),
+            KeyBinding::new("platform-f", BlockSearchOpen, None),
+            KeyBinding::new("platform-shift-f", BlockWorkspaceSearchOpen, None),
             KeyBinding::new("escape", BlockSearchClose, Some("BlockEditor")),
             KeyBinding::new("escape", BlockSearchClose, Some("TextInput")),
             KeyBinding::new("enter", BlockSearchNext, Some("TextInput")),
@@ -162,13 +184,13 @@ fn main() {
             // 帧耗时 overlay（Phase 1 度量）
             KeyBinding::new("f12", BlockTogglePerf, Some("BlockEditor")),
             // 标题级别（Typora 行为）
-            KeyBinding::new("ctrl-1", BlockHeading1, Some("BlockEditor")),
-            KeyBinding::new("ctrl-2", BlockHeading2, Some("BlockEditor")),
-            KeyBinding::new("ctrl-3", BlockHeading3, Some("BlockEditor")),
-            KeyBinding::new("ctrl-4", BlockHeading4, Some("BlockEditor")),
-            KeyBinding::new("ctrl-5", BlockHeading5, Some("BlockEditor")),
-            KeyBinding::new("ctrl-6", BlockHeading6, Some("BlockEditor")),
-            KeyBinding::new("ctrl-0", BlockBodyText, Some("BlockEditor")),
+            KeyBinding::new("platform-1", BlockHeading1, Some("BlockEditor")),
+            KeyBinding::new("platform-2", BlockHeading2, Some("BlockEditor")),
+            KeyBinding::new("platform-3", BlockHeading3, Some("BlockEditor")),
+            KeyBinding::new("platform-4", BlockHeading4, Some("BlockEditor")),
+            KeyBinding::new("platform-5", BlockHeading5, Some("BlockEditor")),
+            KeyBinding::new("platform-6", BlockHeading6, Some("BlockEditor")),
+            KeyBinding::new("platform-0", BlockBodyText, Some("BlockEditor")),
             // 列表/代码缩进（Tab / Shift+Tab）
             KeyBinding::new("tab", BlockIndent, Some("BlockEditor")),
             KeyBinding::new("shift-tab", BlockOutdent, Some("BlockEditor")),
@@ -191,22 +213,29 @@ fn main() {
                 nmd_ui::text_input::SelectRight,
                 Some("TextInput"),
             ),
-            KeyBinding::new("ctrl-a", nmd_ui::text_input::SelectAll, Some("TextInput")),
+            KeyBinding::new(
+                "platform-a",
+                nmd_ui::text_input::SelectAll,
+                Some("TextInput"),
+            ),
             KeyBinding::new("home", nmd_ui::text_input::Home, Some("TextInput")),
             KeyBinding::new("end", nmd_ui::text_input::End, Some("TextInput")),
-            KeyBinding::new("ctrl-v", nmd_ui::text_input::Paste, Some("TextInput")),
-            KeyBinding::new("ctrl-c", nmd_ui::text_input::Copy, Some("TextInput")),
-            KeyBinding::new("ctrl-x", nmd_ui::text_input::Cut, Some("TextInput")),
+            KeyBinding::new("platform-v", nmd_ui::text_input::Paste, Some("TextInput")),
+            KeyBinding::new("platform-c", nmd_ui::text_input::Copy, Some("TextInput")),
+            KeyBinding::new("platform-x", nmd_ui::text_input::Cut, Some("TextInput")),
             KeyBinding::new("tab", nmd_ui::text_input::TabNext, Some("TextInput")),
-            KeyBinding::new("ctrl-s", BlockSave, None),
-            KeyBinding::new("ctrl-shift-s", BlockSaveAs, None),
-            KeyBinding::new("ctrl-o", BlockOpen, None),
-            KeyBinding::new("ctrl-n", BlockNew, None),
+            KeyBinding::new("platform-s", BlockSave, None),
+            KeyBinding::new("platform-shift-s", BlockSaveAs, None),
+            KeyBinding::new("platform-o", BlockOpen, None),
+            KeyBinding::new("platform-n", BlockNew, None),
             // 通用
-            KeyBinding::new("ctrl-q", ime_sandbox::Quit, None),
+            KeyBinding::new("platform-q", ime_sandbox::Quit, None),
         ]);
 
         let ime_mode = std::env::var_os("NMD_VIEW").is_some_and(|v| v == "ime");
+
+        // 文件监听信号源（跨平台适配 D8）：notify 不可用时轮询兜底
+        watcher::init();
 
         // syntect 语法集后台预热：首个代码块渲染不再一次性加载 100+ 语法
         // （原懒加载在编辑器内首次出现代码块时产生可感知卡顿）
@@ -255,6 +284,11 @@ fn main() {
                 .update(cx, |root, window, cx| window.focus(&root.focus_handle(cx)))
                 .unwrap();
         } else {
+            // 单实例（跨平台适配 D9）：已有实例在运行时只弹提示窗
+            if !single_instance::acquire() {
+                open_already_running_window(cx);
+                return;
+            }
             let startup_settings = settings::load_settings();
             let saved_session = if startup_settings.restore_session {
                 storage::load_session()
@@ -313,7 +347,11 @@ fn main() {
                 // 启动恢复检查：若磁盘内容与快照一致，说明是正常退出或已保存，静默清理快照
                 let is_real_crash = if let Some(path) = &recovery.doc_path {
                     match std::fs::read_to_string(path) {
-                        Ok(disk_content) => disk_content != recovery.content,
+                        // 快照存的是内存 LF 形态：比对前先把磁盘内容归一，
+                        // 否则 CRLF 文件每次启动都会误报"已从崩溃快照恢复"
+                        Ok(disk_content) => {
+                            nmd_core::normalize_to_lf(&disk_content) != recovery.content
+                        }
                         Err(_) => true,
                     }
                 } else {
@@ -511,4 +549,30 @@ fn window_options(title: &'static str, bounds: Bounds<gpui::Pixels>) -> WindowOp
         }),
         ..Default::default()
     }
+}
+
+/// 已有实例在运行：仅显示一个提示窗口（跨平台适配 D9）。
+fn open_already_running_window(cx: &mut App) {
+    struct AlreadyRunning;
+    impl gpui::Render for AlreadyRunning {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgb(0x1e1e2e))
+                .text_color(gpui::rgb(0xcdd6f4))
+                .text_size(px(15.))
+                .child("NextMD 已在运行——请使用已打开的窗口")
+        }
+    }
+    let bounds = Bounds::centered(None, size(px(420.), px(150.)), cx);
+    let _ = cx.open_window(window_options("NextMD", bounds), |_, cx| {
+        cx.new(|_| AlreadyRunning)
+    });
 }

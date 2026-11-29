@@ -57,8 +57,10 @@ impl BlockPrototype {
             .trim()
             .to_lowercase();
         let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut seen_keys: Vec<String> = Vec::new();
         // 候选来源：已打开标签（最常见的切换目标，含工作区外文件）→ 工作区 → 最近文件；
-        // 无路径的未保存新文档跳过（快速切换按路径打开）
+        // 无路径的未保存新文档跳过（快速切换按路径打开）。
+        // 去重按平台比较键（Windows/macOS 大小写不敏感文件系统）
         let sources = self
             .tabs
             .iter()
@@ -66,9 +68,11 @@ impl BlockPrototype {
             .chain(self.workspace_files.iter().cloned())
             .chain(self.recents.iter().cloned());
         for p in sources {
-            if !candidates.contains(&p)
+            let key = nmd_platform::normalize_path_key(&p);
+            if !seen_keys.contains(&key)
                 && (query.is_empty() || p.to_string_lossy().to_lowercase().contains(&query))
             {
+                seen_keys.push(key);
                 candidates.push(p);
             }
         }

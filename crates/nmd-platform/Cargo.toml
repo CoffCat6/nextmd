@@ -1,0 +1,8 @@
+[package]
+name = "nmd-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NextMD 平台约定：用户目录、系统字体路径、文件名校验与路径比较键"
+
+[dependencies]

@@ -1056,6 +1056,8 @@ impl BlockPrototype {
         cx: &mut Context<Self>,
     ) {
         self.ai_cancel.store(true, Ordering::Relaxed);
+        // 换行归一（跨平台适配 §3.2）：内存统一 LF，写盘时按文件现状还原
+        let content = &nmd_core::normalize_to_lf(content);
         self.doc = Document::from_markdown(content);
         self.path = path.map(std::path::PathBuf::from);
         self.disk_mtime = Self::read_disk_mtime(path);

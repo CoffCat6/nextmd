@@ -832,20 +832,11 @@ impl TypstWorld {
     }
 }
 
-/// 递归收集系统字体（Fedora/Linux 常规目录，全局仅执行一次）。
+/// 递归收集系统字体（平台目录由 nmd-platform 提供，全局仅执行一次）。
 fn collect_system_fonts() -> (Vec<Font>, FontBook) {
     let mut fonts = Vec::new();
     let mut book = FontBook::new();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut roots = vec![
-        PathBuf::from("/usr/share/fonts"),
-        PathBuf::from("/usr/local/share/fonts"),
-    ];
-    if let Some(home) = home {
-        roots.push(home.join(".local/share/fonts"));
-        roots.push(home.join(".fonts"));
-    }
-    let mut queue: Vec<PathBuf> = roots;
+    let mut queue: Vec<PathBuf> = nmd_platform::font_dirs();
     while let Some(dir) = queue.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;

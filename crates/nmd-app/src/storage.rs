@@ -28,8 +28,16 @@ const RECENTS_CAP: usize = 10;
 // 原子写盘
 // ---------------------------------------------------------------------------
 
-/// 原子写盘：临时文件 → fsync → rename。
+/// 原子写盘：临时文件 → fsync → rename 覆盖，任何一步失败都不会破坏原文件。
+/// 四处持久化（文档/快照/会话/最近文件）与 settings 均走本入口。
 pub fn save_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    atomic_write_bytes(path, content.as_bytes())
+}
+
+/// 原子写字节（跨平台适配 D4 收敛点）。
+/// Windows 上 rename 可能因杀毒/索引器占用目标句柄而短暂失败，
+/// 按方案做退避重试（50/200/800ms ×3）；Unix 保持直接 rename。
+pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path
         .file_name()
@@ -38,10 +46,32 @@ pub fn save_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     let tmp = parent.join(format!(".{stem}.nextmd-tmp"));
     {
         let mut file = fs::File::create(&tmp)?;
-        file.write_all(content.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
     }
-    fs::rename(&tmp, path)
+    rename_over(&tmp, path)
+}
+
+/// rename 覆盖目标；Windows 分支带共享冲突退避重试（方案 §3.1 D4）。
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut last_err = None;
+        for delay_ms in [50u64, 200, 800] {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename 失败")))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(from, to)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -56,12 +86,9 @@ pub struct Recovery {
     pub content: String,
 }
 
-/// 用户缓存目录。
+/// 用户缓存目录（委托 nmd-platform 的平台约定，Linux 为 `$XDG_CACHE_HOME/nextmd`）。
 pub fn cache_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".cache"));
-    base.join("nextmd")
+    nmd_platform::cache_dir()
 }
 
 /// 写崩溃恢复快照。
@@ -84,14 +111,10 @@ fn write_recovery_in(dir: &Path, doc_path: Option<&Path>, content: &str) -> std:
     let meta = doc_path
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!("{RECOVERY_FILE}.tmp"));
-    {
-        let mut file = fs::File::create(&tmp)?;
-        writeln!(file, "{meta}")?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, dir.join(RECOVERY_FILE))
+    atomic_write_bytes(
+        &dir.join(RECOVERY_FILE),
+        format!("{meta}\n{content}").as_bytes(),
+    )
 }
 
 fn load_recovery_in(dir: &Path) -> Option<Recovery> {
@@ -229,13 +252,7 @@ pub fn load_session() -> Option<SessionState> {
 fn save_session_in(dir: &Path, session: &SessionState) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let json = serde_json::to_string_pretty(session)?;
-    let tmp = dir.join(format!("{SESSION_FILE}.tmp"));
-    {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(json.as_bytes())?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, dir.join(SESSION_FILE))
+    atomic_write_bytes(&dir.join(SESSION_FILE), json.as_bytes())
 }
 
 fn load_session_in(dir: &Path) -> Option<SessionState> {
@@ -246,18 +263,17 @@ fn load_session_in(dir: &Path) -> Option<SessionState> {
 fn push_recent_in(dir: &Path, path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut recents = load_recents_in(dir);
-    recents.retain(|p| p != path);
+    let key = nmd_platform::normalize_path_key(path);
+    // 大小写不敏感文件系统（Windows/macOS）上同文件不同写法视为同一路径
+    recents.retain(|p| nmd_platform::normalize_path_key(p) != key);
     recents.insert(0, path.to_path_buf());
     recents.truncate(RECENTS_CAP);
-    let tmp = dir.join(format!("{RECENTS_FILE}.tmp"));
-    {
-        let mut file = fs::File::create(&tmp)?;
-        for p in &recents {
-            writeln!(file, "{}", p.to_string_lossy())?;
-        }
-        file.sync_all()?;
+    let mut payload = String::new();
+    for p in &recents {
+        payload.push_str(&p.to_string_lossy());
+        payload.push('\n');
     }
-    fs::rename(&tmp, dir.join(RECENTS_FILE))
+    atomic_write_bytes(&dir.join(RECENTS_FILE), payload.as_bytes())
 }
 
 fn load_recents_in(dir: &Path) -> Vec<PathBuf> {
@@ -267,12 +283,6 @@ fn load_recents_in(dir: &Path) -> Vec<PathBuf> {
         .filter(|line| !line.is_empty())
         .map(PathBuf::from)
         .collect()
-}
-
-fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 // ---------------------------------------------------------------------------

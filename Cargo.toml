@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/nmd-core",
     "crates/nmd-engine",
+    "crates/nmd-platform",
     "crates/nmd-ui",
     "crates/nmd-ai",
     "crates/nmd-export",
@@ -19,6 +20,7 @@ gpui = "0.2"
 
 nmd-core = { path = "crates/nmd-core" }
 nmd-engine = { path = "crates/nmd-engine" }
+nmd-platform = { path = "crates/nmd-platform" }
 nmd-ai = { path = "crates/nmd-ai" }
 nmd-export = { path = "crates/nmd-export" }
 nmd-ui = { path = "crates/nmd-ui" }
