@@ -146,6 +146,8 @@ struct DocxExportState<'a> {
     italic: bool,
     strike: bool,
     quote_depth: usize,
+    quote_callouts: Vec<Option<crate::CalloutSpec>>,
+    callout: crate::CalloutDetector,
     list_stack: Vec<ListLevel>,
     pending_item_prefix: Option<String>,
     pending_indent_twips: i32,
@@ -170,6 +172,8 @@ impl<'a> DocxExportState<'a> {
             italic: false,
             strike: false,
             quote_depth: 0,
+            quote_callouts: Vec::new(),
+            callout: crate::CalloutDetector::default(),
             list_stack: Vec::new(),
             pending_item_prefix: None,
             pending_indent_twips: 0,
@@ -221,8 +225,15 @@ impl<'a> DocxExportState<'a> {
             self.pending_indent_twips = 0;
             let mut pb = ParaBuilder::new(indent, InlineStyle::default());
             if self.quote_depth > 0 && self.table.is_none() {
+                let bar_color = self
+                    .quote_callouts
+                    .iter()
+                    .rev()
+                    .flatten()
+                    .next()
+                    .map_or("94A3B8", |spec| spec.hex);
                 pb.items.push(ParaItem::Run(Box::new(
-                    Run::new().add_text("▎ ").size(22).color("94A3B8"),
+                    Run::new().add_text("▎ ").size(22).color(bar_color),
                 )));
             }
             if let Some(prefix) = self.pending_item_prefix.take() {
@@ -477,100 +488,120 @@ pub fn markdown_to_docx_with_base(
             _ => {}
         }
         match event {
-            Event::Start(tag) => match tag {
-                Tag::Heading { level, .. } => {
-                    state.flush_para(false);
-                    let style = InlineStyle {
-                        bold: true,
-                        size_half_pt: heading_half_pt(level),
-                        ..InlineStyle::default()
-                    };
-                    let mut pb = ParaBuilder::new(state.effective_indent(), style);
-                    // Word 内置标题样式：导航窗格 / 自动目录 / 交叉引用可识别
-                    pb.style_id = Some(match level {
-                        HeadingLevel::H1 => "Heading1",
-                        HeadingLevel::H2 => "Heading2",
-                        HeadingLevel::H3 => "Heading3",
-                        HeadingLevel::H4 => "Heading4",
-                        HeadingLevel::H5 => "Heading5",
-                        HeadingLevel::H6 => "Heading6",
-                    });
-                    state.current_para = Some(pb);
+            Event::Start(tag) => {
+                if state.callout.awaiting
+                    && !matches!(tag, Tag::Paragraph | Tag::BlockQuote(_))
+                    && let Some(pending) = state.callout.cancel()
+                {
+                    let r = state.styled_run(&pending);
+                    state.push_run(r);
                 }
-                Tag::Paragraph => {
-                    state.flush_para(false);
-                    state.ensure_para();
-                }
-                Tag::BlockQuote(_) => {
-                    state.flush_para(false);
-                    state.quote_depth += 1;
-                }
-                Tag::CodeBlock(_) => {
-                    state.flush_para(false);
-                    state.in_code_block = true;
-                    state.code_buf.clear();
-                }
-                Tag::List(start) => {
-                    state.flush_para(false);
-                    state.list_stack.push(ListLevel {
-                        ordered_next: start,
-                    });
-                }
-                Tag::Item => {
-                    state.flush_para(false);
-                    let prefix = match state.list_stack.last_mut() {
-                        Some(ListLevel {
-                            ordered_next: Some(n),
-                        }) => {
-                            let label = format!("{n}. ");
-                            *n += 1;
-                            label
+                match tag {
+                    Tag::Heading { level, .. } => {
+                        state.flush_para(false);
+                        let style = InlineStyle {
+                            bold: true,
+                            size_half_pt: heading_half_pt(level),
+                            ..InlineStyle::default()
+                        };
+                        let mut pb = ParaBuilder::new(state.effective_indent(), style);
+                        // Word 内置标题样式：导航窗格 / 自动目录 / 交叉引用可识别
+                        pb.style_id = Some(match level {
+                            HeadingLevel::H1 => "Heading1",
+                            HeadingLevel::H2 => "Heading2",
+                            HeadingLevel::H3 => "Heading3",
+                            HeadingLevel::H4 => "Heading4",
+                            HeadingLevel::H5 => "Heading5",
+                            HeadingLevel::H6 => "Heading6",
+                        });
+                        state.current_para = Some(pb);
+                    }
+                    Tag::Paragraph => {
+                        state.flush_para(false);
+                        state.ensure_para();
+                    }
+                    Tag::BlockQuote(_) => {
+                        state.flush_para(false);
+                        state.quote_depth += 1;
+                        state.quote_callouts.push(None);
+                        state.callout.reset_for_quote();
+                    }
+                    Tag::CodeBlock(_) => {
+                        if let Some(pending) = state.callout.cancel() {
+                            let r = state.styled_run(&pending);
+                            state.push_run(r);
                         }
-                        _ => "• ".to_string(),
-                    };
-                    state.pending_item_prefix = Some(prefix);
-                    state.pending_indent_twips = state.effective_indent();
-                }
-                Tag::Table(_) => {
-                    state.flush_para(false);
-                    state.table = Some(TableBuilder::new());
-                }
-                Tag::TableHead => {
-                    if let Some(tbl) = state.table.as_mut() {
-                        tbl.in_head = true;
-                        tbl.current_row.clear();
+                        state.flush_para(false);
+                        state.in_code_block = true;
+                        state.code_buf.clear();
                     }
-                }
-                Tag::TableRow => {
-                    if let Some(tbl) = state.table.as_mut() {
-                        tbl.in_head = false;
-                        tbl.current_row.clear();
+                    Tag::List(start) => {
+                        state.flush_para(false);
+                        state.list_stack.push(ListLevel {
+                            ordered_next: start,
+                        });
                     }
-                }
-                Tag::TableCell => {
-                    if let Some(tbl) = state.table.as_mut() {
-                        tbl.in_cell = true;
-                        tbl.current_cell_paras.clear();
-                        state.current_para = Some(ParaBuilder::new(0, InlineStyle::default()));
+                    Tag::Item => {
+                        state.flush_para(false);
+                        let prefix = match state.list_stack.last_mut() {
+                            Some(ListLevel {
+                                ordered_next: Some(n),
+                            }) => {
+                                let label = format!("{n}. ");
+                                *n += 1;
+                                label
+                            }
+                            _ => "• ".to_string(),
+                        };
+                        state.pending_item_prefix = Some(prefix);
+                        state.pending_indent_twips = state.effective_indent();
                     }
+                    Tag::Table(_) => {
+                        state.flush_para(false);
+                        state.table = Some(TableBuilder::new());
+                    }
+                    Tag::TableHead => {
+                        if let Some(tbl) = state.table.as_mut() {
+                            tbl.in_head = true;
+                            tbl.current_row.clear();
+                        }
+                    }
+                    Tag::TableRow => {
+                        if let Some(tbl) = state.table.as_mut() {
+                            tbl.in_head = false;
+                            tbl.current_row.clear();
+                        }
+                    }
+                    Tag::TableCell => {
+                        if let Some(tbl) = state.table.as_mut() {
+                            tbl.in_cell = true;
+                            tbl.current_cell_paras.clear();
+                            state.current_para = Some(ParaBuilder::new(0, InlineStyle::default()));
+                        }
+                    }
+                    Tag::Strong => state.bold = true,
+                    Tag::Emphasis => state.italic = true,
+                    Tag::Strikethrough => state.strike = true,
+                    Tag::Link { dest_url, .. } => {
+                        state.current_link = Some((dest_url.to_string(), Vec::new()));
+                    }
+                    Tag::Image { dest_url, .. } => {
+                        state.current_image = Some((dest_url.to_string(), String::new()));
+                    }
+                    _ => {}
                 }
-                Tag::Strong => state.bold = true,
-                Tag::Emphasis => state.italic = true,
-                Tag::Strikethrough => state.strike = true,
-                Tag::Link { dest_url, .. } => {
-                    state.current_link = Some((dest_url.to_string(), Vec::new()));
-                }
-                Tag::Image { dest_url, .. } => {
-                    state.current_image = Some((dest_url.to_string(), String::new()));
-                }
-                _ => {}
-            },
+            }
             Event::End(tag_end) => match tag_end {
                 TagEnd::Heading(_) => state.flush_para(true),
                 TagEnd::Paragraph => state.flush_para(false),
                 TagEnd::BlockQuote(_) => {
+                    if let Some(pending) = state.callout.cancel() {
+                        let r = state.styled_run(&pending);
+                        state.push_run(r);
+                    }
                     state.flush_para(false);
                     state.quote_depth = state.quote_depth.saturating_sub(1);
+                    state.quote_callouts.pop();
                 }
                 TagEnd::CodeBlock => {
                     state.in_code_block = false;
@@ -639,25 +670,88 @@ pub fn markdown_to_docx_with_base(
                     state.code_buf.push_str(&text);
                     continue;
                 }
+                let emit_text: String = if state.callout.awaiting {
+                    match state.callout.feed_text(&text) {
+                        crate::CalloutStep::Buffer => continue,
+                        crate::CalloutStep::Detected { spec, rest } => {
+                            if let Some(slot) = state.quote_callouts.last_mut() {
+                                *slot = Some(spec);
+                            }
+                            if let Some(pb) = state.current_para.as_mut()
+                                && !pb.items.is_empty()
+                            {
+                                pb.items[0] = ParaItem::Run(Box::new(
+                                    Run::new().add_text("▎ ").size(22).color(spec.hex),
+                                ));
+                            }
+                            let mut badge_style = state.active_style();
+                            badge_style.bold = true;
+                            badge_style.italic = false;
+                            badge_style.color = Some(spec.hex);
+                            let badge = format!("{} {}", spec.icon, spec.title);
+                            state.push_run(make_run(&badge, badge_style));
+                            if rest.is_empty() {
+                                continue;
+                            }
+                            format!(" {rest}")
+                        }
+                        crate::CalloutStep::PassThrough(full) => full,
+                    }
+                } else {
+                    state.callout.skip_softbreak = false;
+                    text.to_string()
+                };
                 let run = if state.current_link.is_some() {
                     let mut style = state.active_style();
                     style.color = Some("2563EB");
-                    make_run(&text, style).underline("single")
+                    make_run(&emit_text, style).underline("single")
                 } else {
-                    state.styled_run(&text)
+                    state.styled_run(&emit_text)
                 };
                 state.push_run(run);
             }
             Event::Code(code) => {
+                if let Some(pending) = state.callout.cancel() {
+                    let r = state.styled_run(&pending);
+                    state.push_run(r);
+                }
                 let run = make_mono_run(&code, state.active_style());
                 state.push_run(run);
             }
-            Event::InlineMath(latex) | Event::DisplayMath(latex) => {
-                let mut style = state.active_style();
-                style.italic = true;
-                style.color = Some("4338CA");
-                let run = make_run(&latex, style);
-                state.push_run(run);
+            Event::InlineMath(ref latex) | Event::DisplayMath(ref latex) => {
+                if let Some(pending) = state.callout.cancel() {
+                    let r = state.styled_run(&pending);
+                    state.push_run(r);
+                }
+                let is_display = matches!(event, Event::DisplayMath(_));
+                let font_size = if is_display { 16.0 } else { 13.0 };
+                if let Some((png, pw, ph)) =
+                    crate::pdf::render_math_png_colored(latex, is_display, 0x1E293B, font_size)
+                {
+                    let logical_w = (pw / 2).max(1);
+                    let logical_h = (ph / 2).max(1);
+                    let (w, h) = if logical_w > MAX_IMAGE_PX {
+                        let scaled_h = ((logical_h as u64 * MAX_IMAGE_PX as u64) / logical_w as u64)
+                            .max(1) as u32;
+                        (MAX_IMAGE_PX, scaled_h)
+                    } else {
+                        (logical_w, logical_h)
+                    };
+                    if is_display {
+                        state.flush_para(false);
+                    }
+                    let pic = Pic::new_with_dimensions(png, w, h);
+                    state.push_run(Run::new().add_image(pic));
+                    if is_display {
+                        state.flush_para(false);
+                    }
+                } else {
+                    let mut style = state.active_style();
+                    style.italic = true;
+                    style.color = Some("4338CA");
+                    let run = make_run(latex, style);
+                    state.push_run(run);
+                }
             }
             Event::TaskListMarker(checked) => {
                 state.pending_item_prefix = None;
@@ -670,8 +764,14 @@ pub fn markdown_to_docx_with_base(
                 state.push_run(make_run(symbol, style));
             }
             Event::SoftBreak => {
-                if state.in_code_block {
+                if let Some(pending) = state.callout.cancel() {
+                    let r = state.styled_run(&pending);
+                    state.push_run(r);
+                } else if state.in_code_block {
                     state.code_buf.push('\n');
+                } else if state.callout.skip_softbreak {
+                    state.callout.skip_softbreak = false;
+                    state.flush_para(false);
                 } else {
                     state.push_run(state.styled_run(" "));
                 }
@@ -827,5 +927,16 @@ mod tests {
             "zip 内应包含 word/media/ 图片文件"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn docx_embeds_math_png_and_styles_callouts() {
+        let md = "> [!NOTE]\n> 提示正文\n\n行内 $x^2 + 1$ 与块级：\n\n$$\n\\frac{1}{2}\n$$\n";
+        let bytes = markdown_to_docx(md).expect("docx with math and callout");
+        let doc_xml = read_docx_xml(&bytes);
+        assert!(doc_xml.contains("NOTE"), "DOCX 应导出 Callout 标题");
+        assert!(doc_xml.contains("2563EB"), "NOTE Callout 应带蓝色强调色");
+        assert!(doc_xml.contains("提示正文"));
+        assert!(doc_xml.contains("w:drawing"), "公式应渲染为 PNG 内嵌");
     }
 }

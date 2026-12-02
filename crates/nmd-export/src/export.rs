@@ -97,6 +97,12 @@ pub fn markdown_to_html_with_options(
         std::collections::HashMap::new();
     let mut in_heading: Option<(u8, String, String)> = None;
     let mut in_code: Option<(String, String)> = None;
+    struct QuoteFrame {
+        start_idx: usize,
+        is_callout: bool,
+    }
+    let mut quote_stack: Vec<QuoteFrame> = Vec::new();
+    let mut callout = crate::CalloutDetector::default();
     let mut mapped_events: Vec<Event<'_>> = Vec::new();
 
     for event in Parser::new_ext(markdown, options) {
@@ -117,7 +123,40 @@ pub fn markdown_to_html_with_options(
         }
 
         match event {
+            Event::Start(Tag::BlockQuote(kind)) => {
+                quote_stack.push(QuoteFrame {
+                    start_idx: mapped_events.len(),
+                    is_callout: false,
+                });
+                callout.reset_for_quote();
+                mapped_events.push(Event::Start(Tag::BlockQuote(kind)));
+            }
+            Event::End(TagEnd::BlockQuote(kind)) => {
+                if let Some(pending) = callout.cancel() {
+                    mapped_events.push(Event::Text(pending.into()));
+                }
+                if let Some(frame) = quote_stack.pop()
+                    && frame.is_callout
+                {
+                    mapped_events.push(Event::Html("</blockquote>\n".into()));
+                } else {
+                    mapped_events.push(Event::End(TagEnd::BlockQuote(kind)));
+                }
+            }
+            Event::End(TagEnd::Paragraph)
+                if matches!(mapped_events.last(), Some(Event::Start(Tag::Paragraph))) =>
+            {
+                if let Some(pending) = callout.cancel() {
+                    mapped_events.push(Event::Text(pending.into()));
+                    mapped_events.push(Event::End(TagEnd::Paragraph));
+                } else {
+                    mapped_events.pop();
+                }
+            }
             Event::Start(Tag::CodeBlock(kind)) => {
+                if let Some(pending) = callout.cancel() {
+                    mapped_events.push(Event::Text(pending.into()));
+                }
                 let lang = match kind {
                     CodeBlockKind::Fenced(info) => {
                         info.split_whitespace().next().unwrap_or("").to_string()
@@ -127,6 +166,9 @@ pub fn markdown_to_html_with_options(
                 in_code = Some((lang, String::new()));
             }
             Event::Start(Tag::Heading { level, .. }) => {
+                if let Some(pending) = callout.cancel() {
+                    mapped_events.push(Event::Text(pending.into()));
+                }
                 in_heading = Some((level as u8, String::new(), String::new()));
             }
             Event::End(TagEnd::Heading(_level)) => {
@@ -151,10 +193,48 @@ pub fn markdown_to_html_with_options(
                     ));
                 }
             }
+            Event::SoftBreak if callout.skip_softbreak => {
+                callout.skip_softbreak = false;
+            }
             Event::Text(t) if in_heading.is_some() => {
                 if let Some((_, _, buf)) = in_heading.as_mut() {
                     buf.push_str(&t);
                 }
+            }
+            Event::Text(t) if callout.awaiting && !quote_stack.is_empty() => {
+                match callout.feed_text(&t) {
+                    crate::CalloutStep::Buffer => {}
+                    crate::CalloutStep::Detected { spec, rest } => {
+                        if let Some(frame) = quote_stack.last_mut() {
+                            frame.is_callout = true;
+                            let start_idx = frame.start_idx;
+                            mapped_events[start_idx] = Event::Html(
+                                format!("<blockquote class=\"callout callout-{}\">\n", spec.class)
+                                    .into(),
+                            );
+                            mapped_events.insert(
+                                start_idx + 1,
+                                Event::Html(
+                                    format!(
+                                        "<div class=\"callout-title\"><span>{}</span> {}</div>\n",
+                                        spec.icon, spec.title
+                                    )
+                                    .into(),
+                                ),
+                            );
+                        }
+                        if !rest.is_empty() {
+                            mapped_events.push(Event::Text(rest.into()));
+                        }
+                    }
+                    crate::CalloutStep::PassThrough(full) => {
+                        mapped_events.push(Event::Text(full.into()));
+                    }
+                }
+            }
+            Event::Text(t) => {
+                callout.skip_softbreak = false;
+                mapped_events.push(Event::Text(t));
             }
             Event::Code(t) if in_heading.is_some() => {
                 if let Some((_, _, buf)) = in_heading.as_mut() {
@@ -189,7 +269,14 @@ pub fn markdown_to_html_with_options(
                 };
                 mapped_events.push(Event::Html(html.into()));
             }
-            other => mapped_events.push(other),
+            other => {
+                if !matches!(other, Event::Start(Tag::Paragraph))
+                    && let Some(pending) = callout.cancel()
+                {
+                    mapped_events.push(Event::Text(pending.into()));
+                }
+                mapped_events.push(other);
+            }
         }
     }
 
@@ -226,6 +313,12 @@ pub fn markdown_to_html_with_options(
     a { color: #89b4fa; }
     code { background: #313244; }
     .toc, .math-block { background: #181825; border-color: #45475a; }
+    .callout { background: #181825; color: #cdd6f4; }
+    .callout-note { background: rgba(137, 180, 250, 0.12); }
+    .callout-tip { background: rgba(166, 227, 161, 0.12); }
+    .callout-important { background: rgba(203, 166, 247, 0.12); }
+    .callout-warning { background: rgba(249, 226, 175, 0.12); }
+    .callout-caution { background: rgba(243, 139, 168, 0.12); }
     .math-svg svg { filter: invert(0.88) hue-rotate(180deg); }
     th { background: #313244; }
     table, th, td { border-color: #6c7086; }
@@ -286,6 +379,21 @@ pub fn markdown_to_html_with_options(
     margin: 1.5rem 0; padding: 0.2rem 1.2rem;
     border-left: 4px solid #9ca0b0; color: #555;
   }}
+  blockquote.callout {{
+    padding: 0.75rem 1.1rem; border-radius: 6px; color: inherit;
+    background: #f8fafc; border-left-width: 4px;
+  }}
+  .callout-title {{ font-weight: 700; margin-bottom: 0.35rem; }}
+  .callout-note {{ border-left-color: #2563eb; background: #eff6ff; }}
+  .callout-note .callout-title {{ color: #2563eb; }}
+  .callout-tip {{ border-left-color: #16a34a; background: #f0fdf4; }}
+  .callout-tip .callout-title {{ color: #16a34a; }}
+  .callout-important {{ border-left-color: #7c3aed; background: #f5f3ff; }}
+  .callout-important .callout-title {{ color: #7c3aed; }}
+  .callout-warning {{ border-left-color: #d97706; background: #fffbeb; }}
+  .callout-warning .callout-title {{ color: #d97706; }}
+  .callout-caution {{ border-left-color: #dc2626; background: #fef2f2; }}
+  .callout-caution .callout-title {{ color: #dc2626; }}
   img {{ max-width: 100%; border-radius: 6px; }}
   ul.task-list {{ list-style: none; padding-left: 1.2rem; }}
 {custom_css}
@@ -433,6 +541,12 @@ mod tests {
             no_toc_light.contains("h1 { color: crimson; }"),
             "自定义 CSS 应注入"
         );
+
+        let callout_html = markdown_to_html("提示", "> [!WARNING]\n> 小心操作\n\n> 普通引用\n");
+        assert!(callout_html.contains("class=\"callout callout-warning\""));
+        assert!(callout_html.contains("class=\"callout-title\""));
+        assert!(callout_html.contains("小心操作"));
+        assert!(callout_html.contains("<blockquote>\n<p>普通引用</p>"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

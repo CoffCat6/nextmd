@@ -1091,16 +1091,16 @@ pub fn render_math_svg(latex: &str, display: bool, font_size_pt: f32) -> Option<
     render_math_svg_styled(latex, display, font_size_pt, "#1f2430", margin)
 }
 
-fn render_math_bgra_inner(
+fn render_math_rgba_inner(
     latex: &str,
-    dark: bool,
+    fg_rgb: u32,
     font_size: f32,
     display: bool,
     margin: &str,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    let fg_hex = if dark { "#cdd6f4" } else { "#1f2430" };
+    let fg_hex = format!("#{fg_rgb:06x}");
     let pt = (font_size * 0.85).clamp(10.0, 24.0);
-    let svg_str = render_math_svg_styled(latex, display, pt, fg_hex, margin)?;
+    let svg_str = render_math_svg_styled(latex, display, pt, &fg_hex, margin)?;
     let tree = resvg::usvg::Tree::from_str(&svg_str, &resvg::usvg::Options::default()).ok()?;
     let sz = tree.size();
     let scale = 2.0f32;
@@ -1115,9 +1115,9 @@ fn render_math_bgra_inner(
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    let mut bgra = pixmap.take();
-    // tiny_skia 输出预乘 RGBA，转为非预乘 BGRA 供 GPUI RenderImage 使用
-    for px in bgra.as_chunks_mut::<4>().0 {
+    let mut rgba = pixmap.take();
+    // tiny_skia 输出预乘 RGBA，转为非预乘 RGBA 供上层转换 BGRA 或编码 PNG
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a > 0 && a < 255 {
             let af = 255.0 / a as f32;
@@ -1125,9 +1125,57 @@ fn render_math_bgra_inner(
             px[1] = (px[1] as f32 * af).min(255.0) as u8;
             px[2] = (px[2] as f32 * af).min(255.0) as u8;
         }
+    }
+    Some((rgba, pw, ph))
+}
+
+fn render_math_bgra_inner(
+    latex: &str,
+    fg_rgb: u32,
+    font_size: f32,
+    display: bool,
+    margin: &str,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let (mut buf, pw, ph) = render_math_rgba_inner(latex, fg_rgb, font_size, display, margin)?;
+    for px in buf.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
-    Some((bgra, pw, ph))
+    Some((buf, pw, ph))
+}
+
+/// 按指定前景色将块级 LaTeX 编译为 BGRA 像素缓冲（供多主题编辑器按 `theme.fg` 渲染）。
+pub fn render_math_block_bgra_colored(
+    latex: &str,
+    fg_rgb: u32,
+    font_size: f32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    render_math_bgra_inner(latex, fg_rgb, font_size, true, "6pt")
+}
+
+/// 按指定前景色将行内 `$...$` LaTeX 编译为 BGRA 像素缓冲。
+pub fn render_inline_math_bgra_colored(
+    latex: &str,
+    fg_rgb: u32,
+    font_size: f32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    render_math_bgra_inner(latex, fg_rgb, font_size, false, "(x: 1pt, y: 2pt)")
+}
+
+/// 将 LaTeX 公式光栅化为 PNG 字节与像素宽高（供 DOCX 内嵌高清公式图片）。
+pub fn render_math_png_colored(
+    latex: &str,
+    display: bool,
+    fg_rgb: u32,
+    font_size: f32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let margin = if display { "6pt" } else { "(x: 1pt, y: 2pt)" };
+    let (rgba, pw, ph) = render_math_rgba_inner(latex, fg_rgb, font_size, display, margin)?;
+    let img = image::RgbaImage::from_raw(pw, ph, rgba)?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .ok()?;
+    Some((out.into_inner(), pw, ph))
 }
 
 /// 将块级 LaTeX 数学公式编译为 SVG 再光栅化为 BGRA 像素缓冲（用于 GPUI 渲染排版公式）。
@@ -1136,7 +1184,8 @@ pub fn render_math_block_bgra(
     dark: bool,
     font_size: f32,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    render_math_bgra_inner(latex, dark, font_size, true, "6pt")
+    let fg_rgb = if dark { 0xcdd6f4 } else { 0x1f2430 };
+    render_math_block_bgra_colored(latex, fg_rgb, font_size)
 }
 
 /// 将行内 `$...$` LaTeX 公式编译为紧凑型 BGRA 像素缓冲（供编辑器行内排版嵌入）。
@@ -1145,7 +1194,8 @@ pub fn render_inline_math_bgra(
     dark: bool,
     font_size: f32,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    render_math_bgra_inner(latex, dark, font_size, false, "(x: 1pt, y: 2pt)")
+    let fg_rgb = if dark { 0xcdd6f4 } else { 0x1f2430 };
+    render_inline_math_bgra_colored(latex, fg_rgb, font_size)
 }
 
 /// Markdown → PDF 字节流（编译约数十到数百毫秒，建议后台线程调用）。
