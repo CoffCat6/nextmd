@@ -211,6 +211,42 @@ pub fn normalize_path_key(path: &Path) -> String {
     key
 }
 
+/// 在系统文件管理器中显示指定文件或文件夹（后台拉起进程，不阻塞 UI）。
+pub fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if path.is_dir() {
+            cmd.arg(path);
+        } else {
+            cmd.arg("-R").arg(path);
+        }
+        cmd.spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer");
+        if path.is_dir() {
+            cmd.arg(path);
+        } else {
+            cmd.arg("/select,").arg(path);
+        }
+        cmd.spawn()?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        std::process::Command::new("xdg-open").arg(target).spawn()?;
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
