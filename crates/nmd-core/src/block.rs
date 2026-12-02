@@ -28,6 +28,12 @@ pub enum BlockKind {
         url: String,
         size: Option<ImageSize>,
     },
+    /// 原生 HTML 块（CommonMark type 1–7，如 `<div>`、`<!-- ... -->`）。
+    HtmlBlock,
+    /// 链接引用定义（`[label]: url "title"`）。
+    LinkDef,
+    /// 脚注定义块（`[^label]: 内容`）。
+    FootnoteDef { label: String },
 }
 
 /// 图片显示尺寸标注（Typora 语法 `![alt](url =WxH)`；宽高均可省略，缺省按比例补齐）。

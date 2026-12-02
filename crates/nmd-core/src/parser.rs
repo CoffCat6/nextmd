@@ -20,6 +20,7 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
     let mut blocks: Vec<(Range<usize>, BlockKind)> = Vec::new();
     let mut open: Option<(usize, BlockKind)> = None;
     let mut open_fence: Option<(char, usize)> = None;
+    let mut open_html: Option<HtmlBlockEnd> = None;
 
     let mut line_start = 0;
     loop {
@@ -53,13 +54,45 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
             continue;
         }
 
+        // HTML 块内（CommonMark type 1–7）
+        if let (Some((_, BlockKind::HtmlBlock)), Some(cond)) = (&open, open_html) {
+            if cond == HtmlBlockEnd::BlankLine {
+                if line.trim_matches([' ', '\t']).is_empty() {
+                    close_before(&mut blocks, &mut open, line_start);
+                    open_html = None;
+                } else {
+                    if line_end == text.len() {
+                        break;
+                    }
+                    line_start = line_end + 1;
+                    continue;
+                }
+            } else {
+                if html_end_matches_line(line, cond) {
+                    close_open(&mut blocks, &mut open, line_end);
+                    open_html = None;
+                }
+                if line_end == text.len() {
+                    break;
+                }
+                line_start = line_end + 1;
+                continue;
+            }
+        }
+
         // 只裁行首：行尾空白不能参与分类（"- " 是空列表项，不是 "-"）
         let trimmed = line.trim_start_matches([' ', '\t']);
         let indent = line.len() - trimmed.len();
+        let can_interrupt_para = !matches!(
+            &open,
+            Some((_, BlockKind::Paragraph | BlockKind::FootnoteDef { .. }))
+        );
 
         if trimmed.is_empty() {
             // 空行：结束段落等开着的块，自身不产生块
             close_before(&mut blocks, &mut open, line_start);
+        } else if indent >= 4 && matches!(&open, Some((_, BlockKind::FootnoteDef { .. }))) {
+            // 脚注定义内的缩进续行归入同一脚注块
         } else if let Some(level) = setext_heading_level(trimmed)
             && matches!(&open, Some((_, BlockKind::Paragraph)))
         {
@@ -87,6 +120,14 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
                     info: (!info.is_empty()).then(|| info.to_string()),
                 },
             ));
+        } else if let Some(end_cond) = parse_html_block_open(trimmed, indent, can_interrupt_para) {
+            close_before(&mut blocks, &mut open, line_start);
+            if end_cond != HtmlBlockEnd::BlankLine && html_end_matches_line(trimmed, end_cond) {
+                blocks.push((line_start..line_end, BlockKind::HtmlBlock));
+            } else {
+                open_html = Some(end_cond);
+                open = Some((line_start, BlockKind::HtmlBlock));
+            }
         } else if trimmed.starts_with('|') && is_table_delimiter(trimmed) && line_start > 0 {
             // 表格：前一行是表头（含 |），当前行是分隔行 → 回溯收编全部行
             let header_start = prev_line_start(text, line_start);
@@ -132,6 +173,12 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
         } else if let Some((marker, depth, _)) = list_item_prefix(line) {
             close_before(&mut blocks, &mut open, line_start);
             blocks.push((line_start..line_end, BlockKind::ListItem { marker, depth }));
+        } else if let Some(label) = parse_footnote_def(trimmed, indent) {
+            close_before(&mut blocks, &mut open, line_start);
+            open = Some((line_start, BlockKind::FootnoteDef { label }));
+        } else if can_interrupt_para && is_link_def(trimmed, indent) {
+            close_before(&mut blocks, &mut open, line_start);
+            blocks.push((line_start..line_end, BlockKind::LinkDef));
         } else if let Some((alt, url, size)) = standalone_image(trimmed) {
             close_before(&mut blocks, &mut open, line_start);
             blocks.push((line_start..line_end, BlockKind::Image { alt, url, size }));
@@ -178,16 +225,262 @@ fn close_before(
     close_open(blocks, open, line_start.saturating_sub(1));
 }
 
-/// 普通行：延续段落或开启新段落。
+/// 普通行：延续段落/脚注定义或开启新段落。
 fn open_paragraph_or_extend(
     blocks: &mut Vec<(Range<usize>, BlockKind)>,
     open: &mut Option<(usize, BlockKind)>,
     line_start: usize,
 ) {
-    if !matches!(&open, Some((_, BlockKind::Paragraph))) {
+    if !matches!(
+        &open,
+        Some((_, BlockKind::Paragraph | BlockKind::FootnoteDef { .. }))
+    ) {
         close_before(blocks, open, line_start);
         *open = Some((line_start, BlockKind::Paragraph));
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HtmlBlockEnd {
+    ClosingTag(&'static str),
+    Comment,
+    ProcessingInstr,
+    Declaration,
+    Cdata,
+    BlankLine,
+}
+
+const HTML_TYPE6_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "base",
+    "basefont",
+    "blockquote",
+    "body",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hr",
+    "html",
+    "iframe",
+    "legend",
+    "li",
+    "link",
+    "main",
+    "menu",
+    "menuitem",
+    "nav",
+    "noframes",
+    "ol",
+    "optgroup",
+    "option",
+    "p",
+    "param",
+    "search",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "ul",
+];
+
+fn parse_html_block_open(
+    trimmed: &str,
+    indent: usize,
+    can_interrupt_para: bool,
+) -> Option<HtmlBlockEnd> {
+    if indent > 3 || !trimmed.starts_with('<') {
+        return None;
+    }
+    if trimmed.starts_with("<!--") {
+        return Some(HtmlBlockEnd::Comment);
+    }
+    if trimmed.starts_with("<?") {
+        return Some(HtmlBlockEnd::ProcessingInstr);
+    }
+    if trimmed.starts_with("<![CDATA[") {
+        return Some(HtmlBlockEnd::Cdata);
+    }
+    if trimmed
+        .strip_prefix("<!")
+        .is_some_and(|r| r.as_bytes().first().is_some_and(u8::is_ascii_uppercase))
+    {
+        return Some(HtmlBlockEnd::Declaration);
+    }
+
+    let after_lt = trimmed[1..].strip_prefix('/').unwrap_or(&trimmed[1..]);
+    let name_len = after_lt
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .count();
+    if name_len == 0 {
+        return None;
+    }
+    let name = &after_lt[..name_len];
+    let rest = &after_lt[name_len..];
+    let valid_boundary =
+        rest.is_empty() || rest.starts_with([' ', '\t', '>']) || rest.starts_with("/>");
+    if !valid_boundary {
+        return None;
+    }
+
+    // Type 1: <pre>/<script>/<style>/<textarea> 开启标签（非闭合标签 `</...>`）
+    if !trimmed[1..].starts_with('/') {
+        let lower = name.to_ascii_lowercase();
+        let closing = match lower.as_str() {
+            "pre" => Some("</pre>"),
+            "script" => Some("</script>"),
+            "style" => Some("</style>"),
+            "textarea" => Some("</textarea>"),
+            _ => None,
+        };
+        if let Some(tag) = closing {
+            return Some(HtmlBlockEnd::ClosingTag(tag));
+        }
+    }
+
+    // Type 6: CommonMark 标准块级标签
+    if HTML_TYPE6_TAGS.iter().any(|t| t.eq_ignore_ascii_case(name)) {
+        return Some(HtmlBlockEnd::BlankLine);
+    }
+
+    // Type 7: 独立成行的完整开/闭 HTML 标签（不可打断段落；排除 autolink）
+    if can_interrupt_para && name.as_bytes()[0].is_ascii_alphabetic() {
+        let line_trimmed = trimmed.trim_end_matches([' ', '\t']);
+        if let Some(inside) = line_trimmed
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            && !inside.contains('<')
+            && !inside.contains("://")
+        {
+            return Some(HtmlBlockEnd::BlankLine);
+        }
+    }
+    None
+}
+
+fn html_end_matches_line(line: &str, cond: HtmlBlockEnd) -> bool {
+    match cond {
+        HtmlBlockEnd::ClosingTag(tag) => line.to_ascii_lowercase().contains(tag),
+        HtmlBlockEnd::Comment => line.contains("-->"),
+        HtmlBlockEnd::ProcessingInstr => line.contains("?>"),
+        HtmlBlockEnd::Declaration => line.contains('>'),
+        HtmlBlockEnd::Cdata => line.contains("]]>"),
+        HtmlBlockEnd::BlankLine => line.trim_matches([' ', '\t']).is_empty(),
+    }
+}
+
+/// 判断 CommonMark HTML 块是否已在块尾显式闭合（供文档增量重解析用）。
+pub fn is_html_block_closed(block_text: &str) -> bool {
+    let Some(first) = block_text.split('\n').next() else {
+        return true;
+    };
+    let trimmed = first.trim_start_matches([' ', '\t']);
+    let indent = first.len() - trimmed.len();
+    let Some(cond) = parse_html_block_open(trimmed, indent, true) else {
+        return true;
+    };
+    match cond {
+        HtmlBlockEnd::BlankLine => true,
+        _ => block_text
+            .split('\n')
+            .any(|line| html_end_matches_line(line, cond)),
+    }
+}
+
+/// Footnote 定义头：`[^label]:` 或 `[^label]: 内容`。
+fn parse_footnote_def(trimmed: &str, indent: usize) -> Option<String> {
+    if indent > 3 {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("[^")?;
+    let close = rest.find("]:")?;
+    let label = &rest[..close];
+    if label.is_empty()
+        || label
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '[' | ']' | '^' | '\\'))
+    {
+        return None;
+    }
+    let after = &rest[close + 2..];
+    (after.is_empty() || after.starts_with([' ', '\t'])).then(|| label.to_string())
+}
+
+/// Link Reference Definition：`[label]: url` 或 `[label]: <url> "title"`。
+fn is_link_def(trimmed: &str, indent: usize) -> bool {
+    if indent > 3 || !trimmed.starts_with('[') || trimmed.starts_with("[^") {
+        return false;
+    }
+    let inner = &trimmed[1..];
+    let Some(close) = inner.find("]:") else {
+        return false;
+    };
+    let label = &inner[..close];
+    if label.trim().is_empty() || label.contains('[') || label.contains(']') {
+        return false;
+    }
+    let after_colon = inner[close + 2..].trim_start_matches([' ', '\t']);
+    if after_colon.is_empty() {
+        return false;
+    }
+    let after_dest = if let Some(rest) = after_colon.strip_prefix('<') {
+        let Some(end) = rest.find('>') else {
+            return false;
+        };
+        if rest[..end].contains('<') {
+            return false;
+        }
+        &rest[end + 1..]
+    } else {
+        let end = after_colon.find([' ', '\t']).unwrap_or(after_colon.len());
+        if end == 0 {
+            return false;
+        }
+        &after_colon[end..]
+    };
+    let tail = after_dest.trim();
+    if tail.is_empty() {
+        return true;
+    }
+    // 允许 destination 与 title 之间以空白分隔，title 使用 "..." / '...' / (...) 包裹
+    if after_dest.len() == after_dest.trim_start_matches([' ', '\t']).len() {
+        return false;
+    }
+    (tail.len() >= 2 && tail.starts_with('"') && tail.ends_with('"'))
+        || (tail.len() >= 2 && tail.starts_with('\'') && tail.ends_with('\''))
+        || (tail.len() >= 2 && tail.starts_with('(') && tail.ends_with(')'))
 }
 
 /// GFM 分隔行：只含 |、-、: 与空格，且至少一个分段有 '-'。
@@ -913,5 +1206,133 @@ mod tests {
             vec!["左", "中|管道", "右"]
         );
         doc_check(table);
+    }
+
+    #[test]
+    fn html_link_def_and_footnote_blocks() {
+        let md = "<!-- 注释单行 -->\n\n<div class=\"note\">\n<b>hi</b>\n</div>\n\n段落正文引用 [ref] 与脚注[^fn1]。\n\n[ref]: https://example.com \"示例\"\n\n[^fn1]: 第一行脚注\n    缩进续行\n\n[^fn2]: 第二个脚注";
+        assert_eq!(
+            kinds(md),
+            vec![
+                BlockKind::HtmlBlock,
+                BlockKind::HtmlBlock,
+                BlockKind::Paragraph,
+                BlockKind::LinkDef,
+                BlockKind::FootnoteDef {
+                    label: "fn1".into()
+                },
+                BlockKind::FootnoteDef {
+                    label: "fn2".into()
+                },
+            ]
+        );
+        doc_check(md);
+
+        // 段落紧跟 link def 不中断段落；multiline comment 跨越空行闭合
+        let inline_case =
+            "普通段落\n[not_a_def]: https://example.com\n\n<!-- open\n\nstill comment -->\n\n正文";
+        assert_eq!(
+            kinds(inline_case),
+            vec![
+                BlockKind::Paragraph,
+                BlockKind::HtmlBlock,
+                BlockKind::Paragraph,
+            ]
+        );
+        doc_check(inline_case);
+    }
+
+    #[test]
+    fn pulldown_cmark_block_consistency() {
+        use pulldown_cmark::{Event, Options, Parser, Tag};
+
+        let sample = "\
+# 标题一
+
+普通段落文本。
+
+- 列表项 A
+- 列表项 B
+
+> 引用内容
+
+```rust
+fn main() {}
+```
+
+$$
+x^2 + y^2 = z^2
+$$
+
+| col1 | col2 |
+| --- | --- |
+| 1 | 2 |
+
+<div>
+<span>raw</span>
+</div>
+
+[ref]: https://example.com
+
+[^note]: 脚注解释
+
+---
+";
+        let nmd_kinds = kinds(sample);
+        let opts = Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_MATH
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_STRIKETHROUGH;
+        let mut cmark_tops = Vec::new();
+        let mut depth = 0usize;
+        for event in Parser::new_ext(sample, opts) {
+            match event {
+                Event::Start(tag) => {
+                    if depth == 0 {
+                        match tag {
+                            Tag::Heading { level, .. } => {
+                                cmark_tops.push(format!("H{}", level as u8));
+                            }
+                            Tag::Paragraph => cmark_tops.push("P".into()),
+                            Tag::List(_) => cmark_tops.push("List".into()),
+                            Tag::BlockQuote(_) => cmark_tops.push("Quote".into()),
+                            Tag::CodeBlock(_) => cmark_tops.push("Code".into()),
+                            Tag::Table(_) => cmark_tops.push("Table".into()),
+                            Tag::HtmlBlock => cmark_tops.push("Html".into()),
+                            Tag::FootnoteDefinition(_) => cmark_tops.push("Footnote".into()),
+                            _ => {}
+                        }
+                    }
+                    depth += 1;
+                }
+                Event::End(_) => {
+                    depth = depth.saturating_sub(1);
+                }
+                Event::Rule if depth == 0 => cmark_tops.push("Rule".into()),
+                _ => {}
+            }
+        }
+        assert!(nmd_kinds.contains(&BlockKind::HtmlBlock));
+        assert!(nmd_kinds.contains(&BlockKind::LinkDef));
+        assert!(matches!(
+            nmd_kinds.iter().find(|k| matches!(k, BlockKind::FootnoteDef { .. })),
+            Some(BlockKind::FootnoteDef { label }) if label == "note"
+        ));
+        assert!(cmark_tops.contains(&"Html".to_string()));
+        assert!(cmark_tops.contains(&"Footnote".to_string()));
+        assert!(cmark_tops.contains(&"Code".to_string()));
+        assert!(cmark_tops.contains(&"Table".to_string()));
+        assert!(cmark_tops.contains(&"Rule".to_string()));
+        // LinkDef 不应变成多余 Paragraph：pulldown-cmark 只产出普通段落 + wrapped DisplayMath (共 2 个)，不包含 [ref]:
+        assert_eq!(cmark_tops.iter().filter(|t| *t == "P").count(), 2);
+        assert_eq!(
+            nmd_kinds
+                .iter()
+                .filter(|k| matches!(k, BlockKind::Paragraph))
+                .count(),
+            1
+        );
+        doc_check(sample);
     }
 }

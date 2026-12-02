@@ -418,6 +418,21 @@ impl Document {
                             .is_some_and(parser::is_closing_math);
                     !(single_line || multi_closed)
                 }
+                BlockKind::HtmlBlock => {
+                    let block_text = &window[last.start - start..last.end - start];
+                    if !parser::is_html_block_closed(block_text) {
+                        true
+                    } else if last.end == end && end < len {
+                        // Type 6/7 HTML 块遇空行闭合；若紧邻下一行非空，需扩展吞并
+                        let tail = self.text_slice(end..len.min(end + 256));
+                        tail.strip_prefix('\n').is_some_and(|after_nl| {
+                            let next_line = after_nl.split('\n').next().unwrap_or("");
+                            !next_line.trim_matches([' ', '\t']).is_empty()
+                        })
+                    } else {
+                        false
+                    }
+                }
                 _ => false,
             };
             if unclosed {
