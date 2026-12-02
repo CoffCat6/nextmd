@@ -2,3 +2,6 @@
 /result
 *.snap.tmp
 .DS_Store
+
+# AppImage 校验时的临时解包目录（*.AppImage --appimage-extract 产生）
+/squashfs-root

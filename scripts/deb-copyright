@@ -1,0 +1,10 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: nextmd
+Upstream-Contact: CoffCat <82816266+CoffCat6@users.noreply.github.com>
+Source: https://github.com/CoffCat6/nextmd
+Copyright: 2026, CoffCat
+License: MIT or Apache-2.0
+ This software is dual-licensed under MIT or Apache-2.0, at your option.
+ .
+ On Debian systems the full text of the Apache-2.0 license can be found in
+ /usr/share/common-licenses/Apache-2.0.

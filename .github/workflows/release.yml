@@ -7,12 +7,55 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # 允许在 Actions 页面手动预演打包（不创建 Release，仅产出 artifacts）
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # 前置门禁：tag 必须与 workspace 版本一致，否则产物版本号与 tag 不符
+  # （打包脚本都从 Cargo.toml 读版本，tag 只用于命名 Release）。
+  # 另外跑一次测试，避免 tag 打在未通过 CI 的提交上。
+  guard:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify tag matches Cargo.toml version
+        id: check
+        run: |
+          set -euo pipefail
+          PKG_VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          echo "workspace version: $PKG_VERSION"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            echo "tag: $TAG"
+            if [ "$TAG" != "v$PKG_VERSION" ]; then
+              echo "::error::tag '$TAG' 与 Cargo.toml 版本 '$PKG_VERSION' 不一致（应为 'v$PKG_VERSION'）"
+              exit 1
+            fi
+          fi
+          echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libfontconfig1-dev libfreetype-dev \
+            libvulkan-dev libwayland-dev libx11-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libssl-dev fonts-noto-cjk
+
+      - name: Test
+        run: cargo test --workspace
+
   linux:
+    needs: [guard]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -24,7 +67,8 @@ jobs:
             pkg-config libasound2-dev libfontconfig1-dev libfreetype-dev \
             libvulkan-dev libwayland-dev libx11-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libssl-dev fonts-noto-cjk
+            libssl-dev fonts-noto-cjk \
+            dpkg-dev rpm
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -36,6 +80,9 @@ jobs:
       - name: Package AppImage
         run: ./scripts/package-appimage.sh
 
+      - name: Package rpm
+        run: ./scripts/package-rpm.sh
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -43,9 +90,11 @@ jobs:
           path: |
             target/debian/*.deb
             target/*.AppImage
+            target/rpm/RPMS/**/*.rpm
           if-no-files-found: error
 
   macos:
+    needs: [guard]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -72,6 +121,7 @@ jobs:
           if-no-files-found: error
 
   windows:
+    needs: [guard]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -92,7 +142,9 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [linux, macos, windows]
+    needs: [guard, linux, macos, windows]
+    # 手动预演（workflow_dispatch）只产出 artifacts，不创建 Release
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -101,9 +153,34 @@ jobs:
           merge-multiple: true
           path: dist
 
+      - name: Verify expected artifacts
+        run: |
+          set -euo pipefail
+          echo "产物清单："
+          ls -la dist
+          fail=0
+          check() { ls dist/$1 >/dev/null 2>&1 || { echo "::error::缺少产物 $1"; fail=1; }; }
+          check '*.deb'
+          check '*.AppImage'
+          check '*.rpm'
+          check '*-macos-universal.zip'
+          check '*-windows-x64.zip'
+          [ "$fail" = 0 ] || exit 1
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true
+          # 未签名的三平台产物：在 Release 说明里明示，避免用户误判为损坏
+          body: |
+            > [!WARNING]
+            > 本版产物**未做代码签名**：macOS 首次打开需右键「打开」或
+            > `xattr -dr com.apple.quarantine NextMD.app`；Windows 会触发 SmartScreen
+            > 提示（「更多信息」→「仍要运行」）。签名与公证见
+            > [docs/跨平台适配方案.md](docs/跨平台适配方案.md) §6 决策点 2。
+
+            安装方式：deb `sudo apt install ./nextmd_*.deb` · rpm `sudo dnf install ./nextmd-*.rpm` ·
+            AppImage `chmod +x` 后直接运行 · macOS/Windows 解压即用。
+

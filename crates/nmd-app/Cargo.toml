@@ -27,6 +27,9 @@ notify = "8"
 fd-lock = "4"
 
 [package.metadata.deb]
+# 包名固定为 nextmd：默认取 crate 名（nmd-app），与二进制和 .desktop 名不一致，
+# 用户 `apt list` 看到的是 nmd-app。metadata 内可覆盖。
+name = "nextmd"
 maintainer = "CoffCat <82816266+CoffCat6@users.noreply.github.com>"
 copyright = "2026, CoffCat"
 extended-description = """NextMD — 本地优先、GPU 加速、中文友好的所见即所得 Markdown 编辑器。
@@ -34,11 +37,22 @@ extended-description = """NextMD — 本地优先、GPU 加速、中文友好的
 基于 Rust + GPUI（Zed 同款 GPU 渲染框架）。
 支持块级 WYSIWYG、双栏实时预览、GFM 表格、本地图片、
 代码高亮、PDF/HTML/DOCX 导出、AI 续写与润色。"""
-depends = "$auto"
+# 显式 depends：不用 $auto。原因有二——
+#   1. $auto 依赖 dpkg-shlibdeps 与宿主 dpkg 的 shlibs 数据库，在 Fedora 等
+#      RPM 系发行版上算不出（/lib64/libxcb.so.1 不在数据库中），只会静默产出
+#      Depends 为空的坏包；显式声明则任何发行版上重建结果一致。
+#   2. 本程序只用少量 C 库（见 readelf -d 的 NEEDED），且 Vulkan/字体/OpenSSL
+#      均为运行时 dlopen，缺失时由 GPUI/fontconfig 自行回退，无需硬依赖。
+# 映射依据：libxcb.so.1 → libxcb1、libxkbcommon{,-x11}.so.0 → libxkbcommon-x11-0
+# （该包依赖 libxkbcommon0 与 libxcb1，故无需重复列出）。
+depends = "libc6 (>= 2.35), libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0"
 section = "office"
 priority = "optional"
 assets = [
     ["target/release/nextmd", "usr/bin/", "755"],
     ["../../assets/nextmd.desktop", "usr/share/applications/", "644"],
     ["../../assets/nextmd.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    # 自定义 Debian copyright：覆盖 cargo-deb 自动生成的那份（默认会把
+    # Upstream-Name 写成 crate 名 nmd-app）。资产已存在时 cargo-deb 不再生成默认文件。
+    ["../../scripts/deb-copyright", "usr/share/doc/nextmd/copyright", "644"],
 ]
