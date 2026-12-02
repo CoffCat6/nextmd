@@ -89,7 +89,7 @@ jobs:
           name: linux-packages
           path: |
             target/debian/*.deb
-            target/*.AppImage
+            target/nextmd-*.AppImage
             target/rpm/RPMS/**/*.rpm
           if-no-files-found: error
 
@@ -117,7 +117,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: macos-bundle
-          path: target/*.zip
+          path: target/nextmd-*.zip
           if-no-files-found: error
 
   windows:
@@ -138,7 +138,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-portable
-          path: target/*.zip
+          path: target/nextmd-*.zip
           if-no-files-found: error
 
   publish:
@@ -153,11 +153,23 @@ jobs:
           merge-multiple: true
           path: dist
 
+      - name: Flatten artifacts
+        run: |
+          set -euo pipefail
+          # upload-artifact 会保留 glob 的目录层级（debian/、rpm/RPMS/x86_64/），
+          # download 后仍是嵌套结构；发布前统一摊平到 dist 顶层，
+          # 否则 ls dist/*.deb 这类检查找不到文件，Release 附件也会带目录。
+          find dist -mindepth 2 -type f \( -name '*.deb' -o -name '*.rpm' \
+            -o -name '*.AppImage' -o -name '*.zip' \) -exec mv -n {} dist/ \;
+          # 清理空目录与 AppImage 检查工具等非发布文件
+          find dist -mindepth 1 -type d -exec rm -rf {} + 2>/dev/null || true
+          rm -f dist/appimagetool-*.AppImage
+          echo "摊平后："
+          ls -la dist
+
       - name: Verify expected artifacts
         run: |
           set -euo pipefail
-          echo "产物清单："
-          ls -la dist
           fail=0
           check() { ls dist/$1 >/dev/null 2>&1 || { echo "::error::缺少产物 $1"; fail=1; }; }
           check '*.deb'
