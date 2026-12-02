@@ -430,6 +430,20 @@ pub fn enter(
                 insert_text(doc, sel, history, "\n\n", now);
             }
         }
+        Some(BlockKind::MathBlock) => {
+            // 独立 `$$` 行按下 Enter 自动补齐闭合围栏 `$$\n\n$$`，并将光标放在中间公式行
+            if let Some(idx) = doc.block_at(head)
+                && doc.block(idx).start == line_start
+                && doc.block_text(idx).trim() == "$$"
+                && head >= line_start + line_text.trim_end().len()
+            {
+                let inner_pos = head + 1;
+                insert_text(doc, sel, history, "\n\n$$", now);
+                *sel = Selection::collapsed(inner_pos);
+            } else {
+                insert_text(doc, sel, history, "\n", now);
+            }
+        }
         Some(kind) if kind.continues_with_newline() => {
             // 列表/引用续行标记、代码块续行
             insert_text(doc, sel, history, "\n", now);

@@ -147,26 +147,27 @@ pub fn insert_link(
     }
 }
 
-/// 插入围栏代码块：有选区则包裹选区，无选区则插入空围栏并将光标置于代码行。
-pub fn insert_code_block(
+fn insert_fenced_block(
     doc: &mut Document,
     sel: &mut Selection,
     history: &mut History,
+    fence: &str,
     now: std::time::Instant,
 ) {
     let range = sel.range();
     let line = doc.line_of(range.start.min(doc.len_bytes()));
     let at_line_start = range.start == doc.line_start(line);
     let lead = if at_line_start { "" } else { "\n" };
+    let open_len = lead.len() + fence.len() + 1;
     if range.is_empty() {
         let pos = range.start;
-        let snippet = format!("{lead}```\n\n```");
+        let snippet = format!("{lead}{fence}\n\n{fence}");
         insert_text(doc, sel, history, &snippet, now);
-        *sel = Selection::collapsed(pos + lead.len() + 4);
+        *sel = Selection::collapsed(pos + open_len);
     } else {
         let inner = doc.text_slice(range.clone());
-        let snippet = format!("{lead}```\n{inner}\n```");
-        let inner_start = range.start + lead.len() + 4;
+        let snippet = format!("{lead}{fence}\n{inner}\n{fence}");
+        let inner_start = range.start + open_len;
         let inner_len = inner.len();
         replace_range(doc, sel, history, range, &snippet, now);
         *sel = Selection {
@@ -174,6 +175,26 @@ pub fn insert_code_block(
             head: inner_start + inner_len,
         };
     }
+}
+
+/// 插入围栏代码块：有选区则包裹选区，无选区则插入空围栏并将光标置于代码行。
+pub fn insert_code_block(
+    doc: &mut Document,
+    sel: &mut Selection,
+    history: &mut History,
+    now: std::time::Instant,
+) {
+    insert_fenced_block(doc, sel, history, "```", now);
+}
+
+/// 插入 `$$ ... $$` 块级数学公式：有选区则包裹选区，无选区则插入空围栏并将光标置于公式行。
+pub fn insert_math_block(
+    doc: &mut Document,
+    sel: &mut Selection,
+    history: &mut History,
+    now: std::time::Instant,
+) {
+    insert_fenced_block(doc, sel, history, "$$", now);
 }
 
 /// 块级行首前缀切换模式。

@@ -18,8 +18,8 @@ pub use editing::{
     smart_backspace,
 };
 pub use formatting::{
-    LinePrefixMode, duplicate_lines, insert_code_block, insert_link, move_lines_down,
-    move_lines_up, toggle_line_prefix, wrap_or_insert_pair, wrap_selection,
+    LinePrefixMode, duplicate_lines, insert_code_block, insert_link, insert_math_block,
+    move_lines_down, move_lines_up, toggle_line_prefix, wrap_or_insert_pair, wrap_selection,
 };
 pub use table::{
     TableAlignment, parse_table_cell_spans, sanitize_table_cell_text, table_backspace,
@@ -702,5 +702,28 @@ mod tests {
             "| C1 | C2 |   |\n| --- | --- | --- |\n| x1 | x2 | x3 |\n| y1 | y2 | y3 |"
         );
         doc_grid.check_invariants();
+    }
+
+    #[test]
+    fn math_block_insert_and_enter_auto_close() {
+        let mut doc = Document::from_markdown("正文");
+        let mut hist = History::new();
+        let mut sel = Selection::collapsed(doc.len_bytes());
+        insert_math_block(&mut doc, &mut sel, &mut hist, t(0));
+        assert_eq!(doc.to_markdown(), "正文\n$$\n\n$$");
+        assert_eq!(sel.head, "正文\n$$\n".len());
+        doc.check_invariants();
+
+        // 在独立 `$$` 行按 Enter 自动补全闭合围栏并将光标停在公式行
+        let mut doc2 = Document::from_markdown("$$");
+        let mut hist2 = History::new();
+        let mut sel2 = Selection::collapsed(2);
+        enter(&mut doc2, &mut sel2, &mut hist2, t(10));
+        assert_eq!(doc2.to_markdown(), "$$\n\n$$");
+        assert_eq!(sel2.head, 3);
+        // 在已闭合数学块内继续按 Enter 只换行，不重复插 `$$`
+        enter(&mut doc2, &mut sel2, &mut hist2, t(20));
+        assert_eq!(doc2.to_markdown(), "$$\n\n\n$$");
+        doc2.check_invariants();
     }
 }
