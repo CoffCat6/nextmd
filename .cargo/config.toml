@@ -1,0 +1,24 @@
+# 本机构建配置：控制 target/ 体积。
+#
+# 背景：此前 target/ 峰值 48G，其中 target/debug 占 45G——
+#   61 份带完整调试符号的 nextmd 测试二进制 ≈ 18G（单个 0.7~1.1G）
+#   target/debug/deps（rlib/rmeta）          ≈ 37G
+#   target/debug/incremental                 ≈ 6.7G
+#
+# 日常构建请走 release（见 README «构建与运行» 与下方 alias）；
+# 万一需要 debug 构建，这里的配置保证它不再是几十 G 的灾难。
+
+[profile.dev]
+# 不生成调试符号。测试二进制的体积主要来自 DWARF，去掉后从 ~1G 降到几十 MB。
+# 偶尔真要 gdb/backtrace 行号时，临时覆盖：CARGO_PROFILE_DEV_DEBUG=2 cargo build
+debug = 0
+# 关闭增量编译缓存（target/debug/incremental 曾单独涨到 6.7G）。
+incremental = false
+
+# 注：profile.test / profile.bench 继承 dev，同样生效；
+#     profile.release 保持默认（本身无 debuginfo），本文件不改动它。
+
+[alias]
+# 日常流程：只产生 target/release
+app = "run --release -p nmd-app"
+test-all = "test --release --workspace"
