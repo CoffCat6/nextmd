@@ -97,6 +97,13 @@ pub(super) const SLASH_ITEMS: &[SlashItem] = &[
         keywords: "code block fence daima",
     },
     SlashItem {
+        id: "image",
+        icon: "🖼",
+        title: "图片",
+        subtitle: "![alt](path) 插入图片",
+        keywords: "image picture tupian photo",
+    },
+    SlashItem {
         id: "table",
         icon: "⊞",
         title: "插入 3×3 表格",
@@ -143,6 +150,7 @@ pub(super) fn slash_snippet(id: &str) -> (&'static str, usize) {
         "math_block" => ("$$\n\n$$", 3),
         "inline_math" => ("$$", 1),
         "code" => ("```rust\n\n```", "```rust\n".len()),
+        "image" => ("![图片]()", "![".len()),
         "table" => ("| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|  |  |  |", 2),
         "hr" => ("---\n\n", 5),
         _ => ("", 0),
@@ -219,8 +227,22 @@ pub(super) const PALETTE_COMMANDS: &[PaletteCommand] = &[
         id: "insert_math",
         label: "插入块级数学公式",
         category: "插入",
-        shortcut: "",
+        shortcut: "Ctrl+Shift+M",
         keywords: "math latex formula equation",
+    },
+    PaletteCommand {
+        id: "toggle_inline_math",
+        label: "行内数学公式 ($...$)",
+        category: "插入",
+        shortcut: "Alt+M",
+        keywords: "inline math latex formula dollar",
+    },
+    PaletteCommand {
+        id: "insert_image",
+        label: "插入本地图片…",
+        category: "插入",
+        shortcut: "",
+        keywords: "image picture photo png jpg",
     },
     PaletteCommand {
         id: "insert_table",
@@ -1293,6 +1315,7 @@ impl Default for ExportDialogState {
 pub(super) fn render_export_dialog(
     theme: &Theme,
     state: ExportDialogState,
+    html_custom_css_input: &Entity<TextInput>,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
     fn chip(
@@ -1370,6 +1393,18 @@ pub(super) fn render_export_dialog(
                     },
                     cx,
                 ))
+                .into_any_element(),
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme.muted))
+                        .child("自定义 CSS（可选）"),
+                )
+                .child(html_custom_css_input.clone())
                 .into_any_element(),
         ],
         ExportFormat::Pdf => vec![
@@ -1475,7 +1510,7 @@ pub(super) fn render_export_dialog(
             div()
                 .text_xs()
                 .text_color(rgb(theme.muted))
-                .child("Word (.docx) 导出将保留标题层级、表格、任务列表勾选符号、引用块、代码块与本地嵌入图片。")
+                .child("Word (.docx) 导出将保留标题层级、Callout 提示框、表格、任务列表、引用块、代码块、高清公式图片与本地图片。")
                 .into_any_element(),
         ],
     };

@@ -2,11 +2,13 @@
 
 use super::*;
 
-/// 下拉菜单条目：支持文本、可选快捷键提示、鼠标悬浮高亮、点击执行后关闭菜单。
-pub(super) fn render_menu_item<F>(
+/// 下拉菜单条目构建实现：`closes_submenu = true` 用于一级菜单项（悬浮时收起其他子菜单），
+/// `false` 用于二级子菜单内部条目（悬浮时不销毁当前子菜单）。
+fn render_menu_item_inner<F>(
     label: &'static str,
     shortcut: Option<&'static str>,
     theme: &Theme,
+    closes_submenu: bool,
     handler: F,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement
@@ -32,13 +34,62 @@ where
             }),
         )
         .on_mouse_move(cx.listener(move |this, _, _, cx| {
-            if this.active_submenu.is_some() {
+            if closes_submenu && this.active_submenu.is_some() {
                 this.active_submenu = None;
                 cx.notify();
             }
         }))
         .child(div().text_xs().text_color(rgb(theme.fg)).child(label))
         .children(shortcut.map(|sc| div().text_xs().text_color(rgb(theme.muted)).child(sc)))
+        .into_any_element()
+}
+
+/// 一级下拉/右键菜单条目：支持文本、快捷键提示、鼠标悬浮高亮，并在悬浮时收起相邻二级菜单。
+pub(super) fn render_menu_item<F>(
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    theme: &Theme,
+    handler: F,
+    cx: &mut Context<BlockPrototype>,
+) -> gpui::AnyElement
+where
+    F: Fn(&mut BlockPrototype, &mut Window, &mut Context<BlockPrototype>) + 'static,
+{
+    render_menu_item_inner(label, shortcut, theme, true, handler, cx)
+}
+
+/// 二级子菜单内部条目：点击执行后关闭整套菜单，悬浮保持当前子菜单展开。
+fn render_submenu_item<F>(
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    theme: &Theme,
+    handler: F,
+    cx: &mut Context<BlockPrototype>,
+) -> gpui::AnyElement
+where
+    F: Fn(&mut BlockPrototype, &mut Window, &mut Context<BlockPrototype>) + 'static,
+{
+    render_menu_item_inner(label, shortcut, theme, false, handler, cx)
+}
+
+fn render_submenu_container(
+    theme: &Theme,
+    width_px: f32,
+    items: Vec<gpui::AnyElement>,
+) -> gpui::AnyElement {
+    div()
+        .w(px(width_px))
+        .py_1()
+        .px_1()
+        .bg(rgb(theme.surface))
+        .border_1()
+        .border_color(rgb(theme.overlay))
+        .rounded_md()
+        .shadow_md()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .children(items)
         .into_any_element()
 }
 
@@ -103,7 +154,8 @@ pub(super) fn render_submenu_parent_item(
         .children(is_open.then(|| {
             anchored()
                 .anchor(Corner::TopLeft)
-                .offset(point(px(210.), px(-4.)))
+                .offset(point(px(214.), px(-4.)))
+                .snap_to_window_with_margin(px(8.))
                 .child(submenu_content)
         }))
         .into_any_element()
@@ -230,21 +282,21 @@ pub(super) fn render_export_submenu(
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
     let items = vec![
-        render_menu_item(
+        render_submenu_item(
             "HTML 网页 (.html)",
             None,
             theme,
             |_, _, cx| cx.emit(EditorEvent::ExportHtml),
             cx,
         ),
-        render_menu_item(
+        render_submenu_item(
             "PDF 文档 (.pdf)",
             None,
             theme,
             |_, _, cx| cx.emit(EditorEvent::ExportPdf),
             cx,
         ),
-        render_menu_item(
+        render_submenu_item(
             "Word 文档 (.docx)",
             None,
             theme,
@@ -252,7 +304,7 @@ pub(super) fn render_export_submenu(
             cx,
         ),
         render_menu_separator(theme),
-        render_menu_item(
+        render_submenu_item(
             "导出设置与定制…",
             None,
             theme,
@@ -264,20 +316,455 @@ pub(super) fn render_export_submenu(
         ),
     ];
 
-    div()
-        .w(px(180.))
-        .py_1()
-        .px_1()
-        .bg(rgb(theme.surface))
-        .border_1()
-        .border_color(rgb(theme.overlay))
-        .rounded_md()
-        .shadow_md()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .children(items)
-        .into_any_element()
+    render_submenu_container(theme, 180.0, items)
+}
+
+/// 二级子菜单：标题级别（H1–H6 与正文段落）。
+fn render_heading_submenu(theme: &Theme, cx: &mut Context<BlockPrototype>) -> gpui::AnyElement {
+    let mut items: Vec<gpui::AnyElement> = [
+        ("一级标题", Some("Ctrl+1"), 1u8),
+        ("二级标题", Some("Ctrl+2"), 2u8),
+        ("三级标题", Some("Ctrl+3"), 3u8),
+        ("四级标题", Some("Ctrl+4"), 4u8),
+        ("五级标题", Some("Ctrl+5"), 5u8),
+        ("六级标题", Some("Ctrl+6"), 6u8),
+    ]
+    .into_iter()
+    .map(|(label, shortcut, level)| {
+        render_submenu_item(
+            label,
+            shortcut,
+            theme,
+            move |this, _, cx| this.set_heading_level(level, cx),
+            cx,
+        )
+    })
+    .collect();
+    items.push(render_menu_separator(theme));
+    items.push(render_submenu_item(
+        "正文段落",
+        Some("Ctrl+0"),
+        theme,
+        |this, _, cx| this.set_heading_level(0, cx),
+        cx,
+    ));
+    render_submenu_container(theme, 180.0, items)
+}
+
+/// 二级子菜单：插入常用元素（链接、图片、公式、代码块、分割线）。
+fn render_insert_submenu(theme: &Theme, cx: &mut Context<BlockPrototype>) -> gpui::AnyElement {
+    let items = vec![
+        render_submenu_item(
+            "超链接",
+            Some("Ctrl+L"),
+            theme,
+            |this, window, cx| this.insert_link_action(&InsertLink, window, cx),
+            cx,
+        ),
+        render_submenu_item(
+            "本地图片…",
+            None,
+            theme,
+            |this, window, cx| this.insert_image_action(&InsertImage, window, cx),
+            cx,
+        ),
+        render_submenu_item(
+            "行内公式 ($...$)",
+            Some("Alt+M"),
+            theme,
+            |this, window, cx| this.toggle_inline_math(&ToggleInlineMath, window, cx),
+            cx,
+        ),
+        render_menu_separator(theme),
+        render_submenu_item(
+            "围栏代码块",
+            Some("Ctrl+Shift+C"),
+            theme,
+            |this, window, cx| this.insert_code_block_action(&InsertCodeBlock, window, cx),
+            cx,
+        ),
+        render_submenu_item(
+            "数学公式块",
+            Some("Ctrl+Shift+M"),
+            theme,
+            |this, window, cx| this.insert_math_block_action(&InsertMathBlock, window, cx),
+            cx,
+        ),
+        render_submenu_item(
+            "水平分割线",
+            None,
+            theme,
+            |this, window, cx| {
+                this.commit_mark();
+                let now = this.now();
+                commands::insert_text(
+                    &mut this.doc,
+                    &mut this.sel,
+                    &mut this.history,
+                    "\n---\n",
+                    now,
+                );
+                this.mark_dirty(cx);
+                this.schedule_autosave(cx);
+                this.sync_col();
+                window.invalidate_character_coordinates();
+                cx.notify();
+            },
+            cx,
+        ),
+    ];
+    render_submenu_container(theme, 215.0, items)
+}
+
+/// 二级子菜单：表格相关功能（4×5 网格快速插入；位于表格内时提供完整行列/对齐/整理/删除）。
+fn render_table_submenu(
+    in_table: bool,
+    table_grid_hover: Option<(usize, usize)>,
+    theme: &Theme,
+    cx: &mut Context<BlockPrototype>,
+) -> gpui::AnyElement {
+    let mut items: Vec<gpui::AnyElement> = Vec::new();
+    if !in_table {
+        let (hover_r, hover_c) = table_grid_hover.unwrap_or((1, 2));
+        let title = format!("插入 {}×{} 表格", hover_r + 1, hover_c + 1);
+        let mut rows_el = Vec::with_capacity(4);
+        for r in 0..4usize {
+            let mut cells_el = Vec::with_capacity(5);
+            for c in 0..5usize {
+                let lit = r <= hover_r && c <= hover_c;
+                cells_el.push(
+                    div()
+                        .w(px(22.))
+                        .h(px(15.))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if lit {
+                            rgb(theme.blue)
+                        } else {
+                            rgb(theme.overlay)
+                        })
+                        .bg(if lit {
+                            rgba(theme.selection)
+                        } else {
+                            rgb(theme.body_bg)
+                        })
+                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                            if this.table_grid_hover != Some((r, c)) {
+                                this.table_grid_hover = Some((r, c));
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.dismiss_overlays();
+                                this.commit_mark();
+                                let now = this.now();
+                                commands::table_insert_grid(
+                                    &mut this.doc,
+                                    &mut this.sel,
+                                    &mut this.history,
+                                    r + 1,
+                                    c + 1,
+                                    now,
+                                );
+                                this.mark_dirty(cx);
+                                this.schedule_autosave(cx);
+                                this.sync_col();
+                                window.invalidate_character_coordinates();
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                );
+            }
+            rows_el.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .children(cells_el)
+                    .into_any_element(),
+            );
+        }
+        items.push(
+            div()
+                .px_2p5()
+                .py_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().text_color(rgb(theme.fg)).child(title))
+                .child(div().flex().flex_col().gap_1().children(rows_el))
+                .into_any_element(),
+        );
+        items.push(
+            div()
+                .px_2p5()
+                .py_0p5()
+                .text_xs()
+                .text_color(rgb(theme.muted))
+                .child("光标置于表格内可编辑行列与对齐")
+                .into_any_element(),
+        );
+        return render_submenu_container(theme, 200.0, items);
+    }
+
+    items.push(render_submenu_item(
+        "上方插入行",
+        None,
+        theme,
+        |this, window, cx| this.apply_table_command(commands::table_insert_row_above, window, cx),
+        cx,
+    ));
+    items.push(render_submenu_item(
+        "下方插入行",
+        Some("Enter"),
+        theme,
+        |this, window, cx| this.apply_table_command(commands::table_insert_row_below, window, cx),
+        cx,
+    ));
+    items.push(render_submenu_item(
+        "左侧插入列",
+        None,
+        theme,
+        |this, window, cx| this.apply_table_command(commands::table_insert_col_left, window, cx),
+        cx,
+    ));
+    items.push(render_submenu_item(
+        "右侧插入列",
+        None,
+        theme,
+        |this, window, cx| this.apply_table_command(commands::table_insert_col_right, window, cx),
+        cx,
+    ));
+    items.push(render_menu_separator(theme));
+    items.push(render_submenu_item(
+        "上移当前行",
+        Some("Alt+↑"),
+        theme,
+        |this, window, cx| this.apply_table_command(commands::table_move_row_up, window, cx),
+        cx,
+    ));
+    items.push(render_submenu_item(
+        "下移当前行",
+        Some("Alt+↓"),
+        theme,
+        |this, window, cx| this.apply_table_command(commands::table_move_row_down, window, cx),
+        cx,
+    ));
+    items.push(render_submenu_item(
+        "左移当前列",
+        None,
+        theme,
+        |this, window, cx| this.apply_table_command(commands::table_move_col_left, window, cx),
+        cx,
+    ));
+    items.push(render_submenu_item(
+        "右移当前列",
+        None,
+        theme,
+        |this, window, cx| this.apply_table_command(commands::table_move_col_right, window, cx),
+        cx,
+    ));
+    items.push(render_menu_separator(theme));
+    items.push(render_submenu_item(
+        "复制当前行",
+        None,
+        theme,
+        |this, window, cx| this.apply_table_command(commands::table_duplicate_row, window, cx),
+        cx,
+    ));
+    items.push(render_submenu_item(
+        "清空单元格",
+        None,
+        theme,
+        |this, window, cx| this.apply_table_command(commands::table_clear_cell, window, cx),
+        cx,
+    ));
+    items.push(render_submenu_item(
+        "删除当前行",
+        None,
+        theme,
+        |this, window, cx| {
+            this.apply_table_command(commands::table_delete_current_row, window, cx);
+        },
+        cx,
+    ));
+    items.push(render_submenu_item(
+        "删除当前列",
+        None,
+        theme,
+        |this, window, cx| {
+            this.apply_table_command(commands::table_delete_current_col, window, cx);
+        },
+        cx,
+    ));
+    items.push(render_menu_separator(theme));
+    // 一行紧凑列对齐胶囊栏，避免 4 行垂直拉高子菜单
+    items.push(
+        div()
+            .px_2p5()
+            .py_1()
+            .flex()
+            .flex_row()
+            .justify_between()
+            .items_center()
+            .gap_1()
+            .child(div().text_xs().text_color(rgb(theme.muted)).child("对齐"))
+            .child(
+                div().flex().flex_row().gap_1().children(
+                    [
+                        ("左", commands::TableAlignment::Left),
+                        ("中", commands::TableAlignment::Center),
+                        ("右", commands::TableAlignment::Right),
+                        ("默认", commands::TableAlignment::None),
+                    ]
+                    .into_iter()
+                    .map(|(label, align)| {
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(rgb(theme.body_bg))
+                            .text_color(rgb(theme.fg))
+                            .hover(|s| s.bg(rgba(theme.selection)).text_color(rgb(theme.blue)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.dismiss_overlays();
+                                    this.apply_table_alignment(align, window, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(label)
+                    }),
+                ),
+            )
+            .into_any_element(),
+    );
+    items.push(render_submenu_item(
+        "对齐整理源码",
+        None,
+        theme,
+        |this, window, cx| this.apply_table_command(commands::table_format, window, cx),
+        cx,
+    ));
+    items.push(render_submenu_item(
+        "复制整张表格",
+        None,
+        theme,
+        |this, window, cx| this.copy_current_table(window, cx),
+        cx,
+    ));
+    items.push(render_submenu_item(
+        "删除整张表格",
+        None,
+        theme,
+        |this, window, cx| this.apply_table_command(commands::table_delete_table, window, cx),
+        cx,
+    ));
+    render_submenu_container(theme, 215.0, items)
+}
+
+/// 二级子菜单：AI 写作辅助指令。
+fn render_ai_submenu(
+    has_selection: bool,
+    theme: &Theme,
+    cx: &mut Context<BlockPrototype>,
+) -> gpui::AnyElement {
+    let mut items = vec![
+        render_submenu_item(
+            "AI 续写",
+            Some("Ctrl+J"),
+            theme,
+            |this, window, cx| this.ai_continue_action(&AiContinue, window, cx),
+            cx,
+        ),
+        render_submenu_item(
+            "AI 自定义指令…",
+            Some("Ctrl+Shift+I"),
+            theme,
+            |this, window, cx| this.ai_custom_open_action(&AiCustomOpen, window, cx),
+            cx,
+        ),
+        render_menu_separator(theme),
+    ];
+    if has_selection {
+        items.push(render_submenu_item(
+            "AI 润色",
+            Some("Ctrl+Shift+J"),
+            theme,
+            |this, window, cx| this.ai_polish_action(&AiPolish, window, cx),
+            cx,
+        ));
+        items.push(render_submenu_item(
+            "转为 LaTeX 公式",
+            None,
+            theme,
+            |this, _, cx| {
+                this.ai_custom_action(
+                    "将选中内容转换为规范的 Markdown LaTeX 公式（$...$ 或 $$...$$）。",
+                    true,
+                    cx,
+                );
+            },
+            cx,
+        ));
+        items.push(render_submenu_item(
+            "转为 Markdown 表格",
+            None,
+            theme,
+            |this, _, cx| {
+                this.ai_custom_action("将选中内容整理成结构清晰的 GFM Markdown 表格。", true, cx);
+            },
+            cx,
+        ));
+        items.push(render_submenu_item(
+            "翻译为英文",
+            None,
+            theme,
+            |this, _, cx| {
+                this.ai_custom_action(
+                    "Translate the selected text into natural idiomatic English.",
+                    true,
+                    cx,
+                );
+            },
+            cx,
+        ));
+        items.push(render_submenu_item(
+            "精简总结选区",
+            None,
+            theme,
+            |this, _, cx| {
+                this.ai_custom_action(
+                    "Summarize the selected text concisely using bullet points in the same language.",
+                    true,
+                    cx,
+                );
+            },
+            cx,
+        ));
+    } else {
+        items.push(render_submenu_item(
+            "AI 总结全文要点",
+            None,
+            theme,
+            |this, _, cx| {
+                this.ai_custom_action(
+                    "Summarize the document into a concise Markdown bulleted summary at the cursor in the same language.",
+                    false,
+                    cx,
+                );
+            },
+            cx,
+        ));
+    }
+    render_submenu_container(theme, 210.0, items)
 }
 
 /// 根据菜单分类渲染对应的下拉菜单面板（带独立边框与内边距）。
@@ -286,6 +773,7 @@ pub(super) fn render_menu_dropdown(
     active_submenu: Option<SubMenuCategory>,
     recents: &[std::path::PathBuf],
     table_grid_hover: Option<(usize, usize)>,
+    in_table: bool,
     theme: &Theme,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
@@ -498,39 +986,12 @@ pub(super) fn render_menu_dropdown(
             ),
         ],
         MenuCategory::Format => vec![
-            render_menu_item(
-                "一级标题",
-                Some("Ctrl+1"),
+            render_submenu_parent_item(
+                "标题级别",
+                SubMenuCategory::Heading,
+                active_submenu,
                 theme,
-                |this, _, cx| this.set_heading_level(1, cx),
-                cx,
-            ),
-            render_menu_item(
-                "二级标题",
-                Some("Ctrl+2"),
-                theme,
-                |this, _, cx| this.set_heading_level(2, cx),
-                cx,
-            ),
-            render_menu_item(
-                "三级标题",
-                Some("Ctrl+3"),
-                theme,
-                |this, _, cx| this.set_heading_level(3, cx),
-                cx,
-            ),
-            render_menu_item(
-                "四级标题",
-                Some("Ctrl+4"),
-                theme,
-                |this, _, cx| this.set_heading_level(4, cx),
-                cx,
-            ),
-            render_menu_item(
-                "正文段落",
-                Some("Ctrl+0"),
-                theme,
-                |this, _, cx| this.set_heading_level(0, cx),
+                render_heading_submenu(theme, cx),
                 cx,
             ),
             render_menu_separator(theme),
@@ -569,13 +1030,6 @@ pub(super) fn render_menu_dropdown(
                 |this, window, cx| this.toggle_highlight(&ToggleHighlight, window, cx),
                 cx,
             ),
-            render_menu_item(
-                "插入链接",
-                Some("Ctrl+L"),
-                theme,
-                |this, window, cx| this.insert_link_action(&InsertLink, window, cx),
-                cx,
-            ),
             render_menu_separator(theme),
             render_menu_item(
                 "无序列表",
@@ -605,11 +1059,21 @@ pub(super) fn render_menu_dropdown(
                 |this, window, cx| this.toggle_quote(&ToggleQuote, window, cx),
                 cx,
             ),
-            render_menu_item(
-                "代码块",
-                Some("Ctrl+Shift+C"),
+            render_menu_separator(theme),
+            render_submenu_parent_item(
+                "插入元素",
+                SubMenuCategory::Insert,
+                active_submenu,
                 theme,
-                |this, window, cx| this.insert_code_block_action(&InsertCodeBlock, window, cx),
+                render_insert_submenu(theme, cx),
+                cx,
+            ),
+            render_submenu_parent_item(
+                "表格工具",
+                SubMenuCategory::Table,
+                active_submenu,
+                theme,
+                render_table_submenu(in_table, table_grid_hover, theme, cx),
                 cx,
             ),
             render_menu_separator(theme),
@@ -640,136 +1104,6 @@ pub(super) fn render_menu_dropdown(
                     this.sync_col();
                     window.invalidate_character_coordinates();
                     cx.notify();
-                },
-                cx,
-            ),
-            render_menu_separator(theme),
-            {
-                let (hover_r, hover_c) = table_grid_hover.unwrap_or((1, 2));
-                let title = format!("插入 {}×{} 表格", hover_r + 1, hover_c + 1);
-                let mut rows_el = Vec::with_capacity(4);
-                for r in 0..4usize {
-                    let mut cells_el = Vec::with_capacity(5);
-                    for c in 0..5usize {
-                        let lit = r <= hover_r && c <= hover_c;
-                        cells_el.push(
-                            div()
-                                .w(px(18.))
-                                .h(px(14.))
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(if lit {
-                                    rgb(theme.blue)
-                                } else {
-                                    rgb(theme.overlay)
-                                })
-                                .bg(if lit {
-                                    rgba(theme.selection)
-                                } else {
-                                    rgb(theme.body_bg)
-                                })
-                                .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                    if this.table_grid_hover != Some((r, c)) {
-                                        this.table_grid_hover = Some((r, c));
-                                        cx.notify();
-                                    }
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dismiss_overlays();
-                                        this.commit_mark();
-                                        let now = this.now();
-                                        commands::table_insert_grid(
-                                            &mut this.doc,
-                                            &mut this.sel,
-                                            &mut this.history,
-                                            r + 1,
-                                            c + 1,
-                                            now,
-                                        );
-                                        this.mark_dirty(cx);
-                                        this.schedule_autosave(cx);
-                                        this.sync_col();
-                                        window.invalidate_character_coordinates();
-                                        cx.notify();
-                                    }),
-                                )
-                                .into_any_element(),
-                        );
-                    }
-                    rows_el.push(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_1()
-                            .children(cells_el)
-                            .into_any_element(),
-                    );
-                }
-                div()
-                    .px_2p5()
-                    .py_1()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_xs().text_color(rgb(theme.fg)).child(title))
-                    .child(div().flex().flex_col().gap_1().children(rows_el))
-                    .into_any_element()
-            },
-            render_menu_separator(theme),
-            render_menu_item(
-                "表格：上方插入行",
-                None,
-                theme,
-                |this, window, cx| {
-                    this.apply_table_command(commands::table_insert_row_above, window, cx);
-                },
-                cx,
-            ),
-            render_menu_item(
-                "表格：下方插入行",
-                Some("Enter"),
-                theme,
-                |this, window, cx| {
-                    this.apply_table_command(commands::table_insert_row_below, window, cx);
-                },
-                cx,
-            ),
-            render_menu_item(
-                "表格：左侧插入列",
-                None,
-                theme,
-                |this, window, cx| {
-                    this.apply_table_command(commands::table_insert_col_left, window, cx);
-                },
-                cx,
-            ),
-            render_menu_item(
-                "表格：右侧插入列",
-                None,
-                theme,
-                |this, window, cx| {
-                    this.apply_table_command(commands::table_insert_col_right, window, cx);
-                },
-                cx,
-            ),
-            render_menu_item(
-                "表格：对齐整理表格",
-                None,
-                theme,
-                |this, window, cx| {
-                    this.apply_table_command(commands::table_format, window, cx);
-                },
-                cx,
-            ),
-            render_menu_item(
-                "表格：删除整张表格",
-                None,
-                theme,
-                |this, window, cx| {
-                    this.apply_table_command(commands::table_delete_table, window, cx);
                 },
                 cx,
             ),
@@ -892,6 +1226,8 @@ pub(super) fn render_menu_dropdown(
 /// 渲染编辑区 / 侧边栏右键上下文菜单（复用菜单条目组件）。
 pub(super) fn render_context_menu(
     kind: &ContextMenuKind,
+    active_submenu: Option<SubMenuCategory>,
+    table_grid_hover: Option<(usize, usize)>,
     theme: &Theme,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
@@ -957,45 +1293,26 @@ pub(super) fn render_context_menu(
                     |this, window, cx| this.toggle_inline_code(&ToggleInlineCode, window, cx),
                     cx,
                 ),
-                render_menu_item(
-                    "插入链接",
-                    Some("Ctrl+L"),
+                render_submenu_parent_item(
+                    "插入元素",
+                    SubMenuCategory::Insert,
+                    active_submenu,
                     theme,
-                    |this, window, cx| this.insert_link_action(&InsertLink, window, cx),
+                    render_insert_submenu(theme, cx),
                     cx,
                 ),
-                render_menu_item(
-                    "插入代码块",
-                    Some("Ctrl+Shift+C"),
+                render_submenu_parent_item(
+                    "表格工具",
+                    SubMenuCategory::Table,
+                    active_submenu,
                     theme,
-                    |this, window, cx| this.insert_code_block_action(&InsertCodeBlock, window, cx),
-                    cx,
-                ),
-                render_menu_item(
-                    "插入表格",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.commit_mark();
-                        let now = this.now();
-                        commands::insert_text(
-                            &mut this.doc,
-                            &mut this.sel,
-                            &mut this.history,
-                            "| 标题 1 | 标题 2 | 标题 3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n",
-                            now,
-                        );
-                        this.mark_dirty(cx);
-                        this.schedule_autosave(cx);
-                        this.sync_col();
-                        window.invalidate_character_coordinates();
-                        cx.notify();
-                    },
+                    render_table_submenu(*in_table, table_grid_hover, theme, cx),
                     cx,
                 ),
             ];
             if let Some(latex) = math_latex {
                 let latex = latex.clone();
+                v.push(render_menu_separator(theme));
                 v.push(render_menu_item(
                     "复制 LaTeX 源码",
                     None,
@@ -1044,244 +1361,15 @@ pub(super) fn render_context_menu(
                     cx,
                 ));
             }
-            if *in_table {
-                v.push(render_menu_separator(theme));
-                v.push(render_menu_item(
-                    "对齐整理表格",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_format, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：上方插入行",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_insert_row_above, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：下方插入行",
-                    Some("Enter"),
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_insert_row_below, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：左侧插入列",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_insert_col_left, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：右侧插入列",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_insert_col_right, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：上移当前行",
-                    Some("Alt+↑"),
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_move_row_up, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：下移当前行",
-                    Some("Alt+↓"),
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_move_row_down, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：左移当前列",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_move_col_left, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：右移当前列",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_move_col_right, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：复制当前行",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_duplicate_row, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：清空当前单元格",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_clear_cell, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：删除当前行",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_delete_current_row, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：删除当前列",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_delete_current_col, window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_separator(theme));
-                for (label, align) in [
-                    ("表格：列左对齐", commands::TableAlignment::Left),
-                    ("表格：列居中对齐", commands::TableAlignment::Center),
-                    ("表格：列右对齐", commands::TableAlignment::Right),
-                    ("表格：列默认对齐", commands::TableAlignment::None),
-                ] {
-                    v.push(render_menu_item(
-                        label,
-                        None,
-                        theme,
-                        move |this, window, cx| {
-                            this.apply_table_alignment(align, window, cx);
-                        },
-                        cx,
-                    ));
-                }
-                v.push(render_menu_separator(theme));
-                v.push(render_menu_item(
-                    "表格：复制整张表格",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.copy_current_table(window, cx);
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "表格：删除整张表格",
-                    None,
-                    theme,
-                    |this, window, cx| {
-                        this.apply_table_command(commands::table_delete_table, window, cx);
-                    },
-                    cx,
-                ));
-            }
             v.push(render_menu_separator(theme));
-            v.push(render_menu_item(
-                "AI 续写",
-                Some("Ctrl+J"),
+            v.push(render_submenu_parent_item(
+                "AI 写作",
+                SubMenuCategory::Ai,
+                active_submenu,
                 theme,
-                |this, window, cx| this.ai_continue_action(&AiContinue, window, cx),
+                render_ai_submenu(*has_selection, theme, cx),
                 cx,
             ));
-            v.push(render_menu_item(
-                "AI 自定义指令…",
-                Some("Ctrl+Shift+I"),
-                theme,
-                |this, window, cx| this.ai_custom_open_action(&AiCustomOpen, window, cx),
-                cx,
-            ));
-            if *has_selection {
-                v.push(render_menu_item(
-                    "AI 润色",
-                    Some("Ctrl+Shift+J"),
-                    theme,
-                    |this, window, cx| this.ai_polish_action(&AiPolish, window, cx),
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "AI 转为 LaTeX 公式",
-                    None,
-                    theme,
-                    |this, _, cx| {
-                        this.ai_custom_action(
-                            "将选中内容转换为规范的 Markdown LaTeX 公式（$...$ 或 $$...$$）。",
-                            true,
-                            cx,
-                        );
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "AI 转为 Markdown 表格",
-                    None,
-                    theme,
-                    |this, _, cx| {
-                        this.ai_custom_action(
-                            "将选中内容整理成结构清晰的 GFM Markdown 表格。",
-                            true,
-                            cx,
-                        );
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "AI 翻译为英文",
-                    None,
-                    theme,
-                    |this, _, cx| {
-                        this.ai_custom_action(
-                            "Translate the selected text into natural idiomatic English.",
-                            true,
-                            cx,
-                        );
-                    },
-                    cx,
-                ));
-                v.push(render_menu_item(
-                    "AI 精简总结选区",
-                    None,
-                    theme,
-                    |this, _, cx| {
-                        this.ai_custom_action("Summarize the selected text concisely using bullet points in the same language.", true, cx);
-                    },
-                    cx,
-                ));
-            } else {
-                v.push(render_menu_item(
-                    "AI 总结全文要点",
-                    None,
-                    theme,
-                    |this, _, cx| {
-                        this.ai_custom_action("Summarize the document into a concise Markdown bulleted summary at the cursor in the same language.", false, cx);
-                    },
-                    cx,
-                ));
-            }
             v
         }
         ContextMenuKind::Tab { index } => {
@@ -1314,6 +1402,8 @@ pub(super) fn render_context_menu(
             let p_open = path.clone();
             let p_dup = path.clone();
             let p_ren = path.clone();
+            let p_rel = path.clone();
+            let p_reveal = path.clone();
             let p_del = path.clone();
             vec![
                 render_menu_item(
@@ -1337,6 +1427,20 @@ pub(super) fn render_context_menu(
                     move |this, window, cx| this.begin_rename(p_ren.clone(), window, cx),
                     cx,
                 ),
+                render_menu_item(
+                    "复制相对路径",
+                    None,
+                    theme,
+                    move |this, _, cx| this.copy_relative_path(&p_rel, cx),
+                    cx,
+                ),
+                render_menu_item(
+                    "在文件管理器中显示",
+                    None,
+                    theme,
+                    move |_, _, cx| cx.emit(EditorEvent::RevealPath(p_reveal.clone())),
+                    cx,
+                ),
                 render_menu_separator(theme),
                 render_menu_item(
                     "删除文件…",
@@ -1350,6 +1454,8 @@ pub(super) fn render_context_menu(
         ContextMenuKind::SidebarDir { path } => {
             let d_file = path.clone();
             let d_dir = path.clone();
+            let d_rel = path.clone();
+            let d_reveal = path.clone();
             vec![
                 render_menu_item(
                     "在此新建笔记",
@@ -1363,6 +1469,21 @@ pub(super) fn render_context_menu(
                     None,
                     theme,
                     move |this, _, cx| this.new_workspace_folder_in(&d_dir, cx),
+                    cx,
+                ),
+                render_menu_separator(theme),
+                render_menu_item(
+                    "复制相对路径",
+                    None,
+                    theme,
+                    move |this, _, cx| this.copy_relative_path(&d_rel, cx),
+                    cx,
+                ),
+                render_menu_item(
+                    "在文件管理器中显示",
+                    None,
+                    theme,
+                    move |_, _, cx| cx.emit(EditorEvent::RevealPath(d_reveal.clone())),
                     cx,
                 ),
                 render_menu_separator(theme),
@@ -1381,7 +1502,7 @@ pub(super) fn render_context_menu(
     };
 
     div()
-        .w(px(210.))
+        .w(px(220.))
         .py_1()
         .px_1()
         .bg(rgb(theme.surface))
@@ -1396,19 +1517,29 @@ pub(super) fn render_context_menu(
         .into_any_element()
 }
 
+/// 顶部菜单栏渲染共享状态（避免各按钮重复传递相同字段）。
+#[derive(Clone, Copy)]
+pub(super) struct MenuBarState<'a> {
+    pub active_menu: Option<MenuCategory>,
+    pub active_submenu: Option<SubMenuCategory>,
+    pub recents: &'a [std::path::PathBuf],
+    pub table_grid_hover: Option<(usize, usize)>,
+    pub in_table: bool,
+}
+
 /// 顶部菜单项按钮：支持激活态展示与 hover 自动切换。
 pub(super) fn render_menu_button(
     category: MenuCategory,
-    active_menu: Option<MenuCategory>,
-    active_submenu: Option<SubMenuCategory>,
-    recents: &[std::path::PathBuf],
-    table_grid_hover: Option<(usize, usize)>,
+    state: MenuBarState<'_>,
     theme: &Theme,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
-    let is_open = active_menu == Some(category);
+    let is_open = state.active_menu == Some(category);
+    let active_submenu = state.active_submenu;
+    let table_grid_hover = state.table_grid_hover;
+    let in_table = state.in_table;
     let theme_clone = *theme;
-    let recents_clone = recents.to_vec();
+    let recents_clone = state.recents.to_vec();
     div()
         .relative()
         .child(
@@ -1458,11 +1589,13 @@ pub(super) fn render_menu_button(
                 anchored()
                     .anchor(Corner::TopLeft)
                     .offset(point(px(0.), px(28.)))
+                    .snap_to_window_with_margin(px(8.))
                     .child(render_menu_dropdown(
                         category,
                         active_submenu,
                         &recents_clone,
                         table_grid_hover,
+                        in_table,
                         &theme_clone,
                         cx,
                     )),

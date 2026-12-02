@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::text_input::{TabNext, TextInput, TextInputChanged, TextInputSubmitted};
-use crate::theme::{Theme, UiSettings, theme_for_mode, theme_for_settings};
+use crate::theme::{Theme, UiSettings, theme_for_settings};
 use gpui::{
     AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, Corner, Corners, CursorStyle,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, ExternalPaths,
@@ -77,6 +77,9 @@ actions!(
         ToggleHighlight,
         InsertLink,
         InsertCodeBlock,
+        ToggleInlineMath,
+        InsertMathBlock,
+        InsertImage,
         ToggleBulletList,
         ToggleOrderedList,
         ToggleTaskList,
@@ -149,7 +152,11 @@ pub enum EditorEvent {
     /// 导出 HTML（app 层决定路径并写盘）。
     ExportHtml,
     /// 按定制参数导出 HTML。
-    ExportHtmlCustom { include_toc: bool, light_only: bool },
+    ExportHtmlCustom {
+        include_toc: bool,
+        light_only: bool,
+        custom_css: String,
+    },
     /// 导出 PDF（typst 编译，app 层后台执行）。
     ExportPdf,
     /// 按定制参数导出 PDF。
@@ -173,6 +180,10 @@ pub enum EditorEvent {
     SettingsWindow,
     /// Ctrl+Click 在系统浏览器中打开超链接。
     OpenUrl(String),
+    /// 从菜单/面板发起插入本地图片选择框。
+    InsertImageRequested,
+    /// 在系统文件管理器中定位显示指定文件/文件夹。
+    RevealPath(PathBuf),
     /// 请求从磁盘重载当前外部已修改的文档。
     ReloadRequested,
     /// 确认保存并关闭窗口（带路径的脏文档先落盘后关窗）。
@@ -215,7 +226,9 @@ pub struct UiSessionSnapshot {
     pub sidebar_open: bool,
     pub sidebar_tab: SidebarTab,
     pub preview_mode: bool,
+    pub source_mode: bool,
     pub expanded_folders: Vec<PathBuf>,
+    pub collapsed_headings: Vec<usize>,
 }
 
 /// AI 流式预览（Ghost Text）状态：未正式写入文档前以斜体灰显呈现，`Tab` 采纳 / `Esc` 放弃。
@@ -393,11 +406,15 @@ impl MenuCategory {
     }
 }
 
-/// 菜单栏二级子菜单分类。
+/// 菜单栏与上下文菜单的二级子菜单分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubMenuCategory {
     Recents,
     Export,
+    Heading,
+    Insert,
+    Table,
+    Ai,
 }
 
 /// 右键上下文菜单分类。
@@ -421,12 +438,21 @@ pub enum ContextMenuKind {
     },
 }
 
-/// 外部注入的数学公式光栅化器：`(latex, dark_mode, base_font_size, is_inline) -> Option<(RenderImage, width_px, height_px)>`。
+/// 外部注入的数学公式光栅化器：`(latex, fg_rgb, base_font_size, is_inline) -> Option<(RenderImage, width_px, height_px)>`。
 pub type MathRenderer =
-    Arc<dyn Fn(&str, bool, f32, bool) -> Option<(Arc<gpui::RenderImage>, u32, u32)> + Send + Sync>;
+    Arc<dyn Fn(&str, u32, f32, bool) -> Option<(Arc<gpui::RenderImage>, u32, u32)> + Send + Sync>;
 
-/// 数学公式渲染缓存：`(latex_body, dark_mode, is_inline) -> Option<(RenderImage, w, h)>`。
-pub type MathCache = HashMap<(String, bool, bool), Option<(Arc<gpui::RenderImage>, u32, u32)>>;
+/// 数学公式缓存键：`(latex_body, fg_rgb, font_size_tenths, is_inline)`。
+pub type MathCacheKey = (String, u32, u32, bool);
+
+/// 数学公式渲染缓存：`(latex_body, fg_rgb, font_size_tenths, is_inline) -> Option<(RenderImage, w, h)>`。
+pub type MathCache = HashMap<MathCacheKey, Option<(Arc<gpui::RenderImage>, u32, u32)>>;
+
+/// 表格布局缓存键：`(block_revision, start, end, avail_w_tenths, font_tenths)`。
+pub type TableLayoutKey = (u64, usize, usize, u32, u32);
+
+/// 活动块源码跨度缓存：`(block_idx, block_revision, start, end, spans)`。
+type ActiveSpansCache = Option<(usize, u64, usize, usize, Vec<InlineSpan>)>;
 
 pub struct BlockPrototype {
     doc: Document,
@@ -449,14 +475,18 @@ pub struct BlockPrototype {
     image_loading: RefCell<HashSet<String>>,
     /// 数学公式渲染回调（app 层注入 Typst+resvg 渲染器）。
     math_renderer: Option<MathRenderer>,
-    /// 数学公式渲染缓存：(公式正文, 暗色主题) → 光栅结果。
+    /// 数学公式渲染缓存：(公式正文, 前景色, 字号×10, 是否行内) → 光栅结果。
     math_cache: MathCache,
     /// 数学公式后台渲染去重集合。
-    math_loading: RefCell<HashSet<(String, bool, bool)>>,
+    math_loading: RefCell<HashSet<MathCacheKey>>,
     /// 图片/公式缓存版本：异步加载完成 +1，触发行高表重建。
     image_version: u64,
     /// 代码块高亮缓存：(起止偏移, revision, 暗色) → 逐行 runs。
     code_runs_cache: RefCell<HashMap<CodeRunsKey, Vec<Vec<TextRun>>>>,
+    /// 活动块源码行内跨度缓存（避免光标在长块内移动时逐帧重解析）。
+    active_spans_cache: RefCell<ActiveSpansCache>,
+    /// 表格双阶段列宽缓存（共享给行高表、主编辑区与预览面板）。
+    table_layout_cache: RefCell<HashMap<TableLayoutKey, crate::table_layout::TableLayout>>,
     /// 行高表（按全文行号；edit_epoch/字号/图片版本/宽度 变化时重建）。
     line_heights: Vec<f32>,
     /// 行高前缀和：prefix[i] = Σ heights[..i]，prefix[n] = 总高。
@@ -464,7 +494,7 @@ pub struct BlockPrototype {
     /// 每块的首末行号（与块映射对齐；视口内块定位用）。
     block_spans: Vec<(usize, usize)>,
     /// 行高表签名：任一分量变化即重建。
-    heights_sig: (u64, f32, u64, f32, Option<usize>, bool, u64, u64),
+    heights_sig: (u64, f32, u64, f32, Option<usize>, bool, u64, u64, u32),
     /// 逻辑行视觉行数（wrap 后；编辑日志增量维护，Phase 2-G1）。
     visual_counts: Vec<u32>,
     /// 预览面板视觉行数（宽度不同独立维护）。
@@ -511,7 +541,7 @@ pub struct BlockPrototype {
     preview_prefix: Vec<f32>,
     preview_total: f32,
     preview_spans: Vec<(usize, usize)>,
-    preview_sig: (u64, f32, u64, f32, u64, u64),
+    preview_sig: (u64, f32, u64, f32, u64, u64, u32),
     /// 点击测试缓存（paint 刷新，鼠标命中直读，不触发 cx.notify）。
     hit_test: RefCell<HitTestCache>,
     /// 预览面板行几何缓存（点击跳转源行用；PreviewPane paint/prepaint 刷新）。
@@ -611,6 +641,8 @@ pub struct BlockPrototype {
     pending_close: Option<PendingClose>,
     /// 用户确认后放行关窗（绕过二次拦截）。
     allow_window_close: bool,
+    /// 关窗流程中等待依次另存为剩余无路径脏标签。
+    pending_window_close_after_save: bool,
     /// 自动保存防抖代次：每次编辑 +1，只有最新代次的定时器生效。
     save_generation: u64,
     /// 顶栏提示（如"已从崩溃快照恢复"）。
@@ -645,6 +677,8 @@ pub struct BlockPrototype {
     command_palette_input: Entity<TextInput>,
     /// 全局命令面板候选高亮索引。
     command_palette_selected: usize,
+    /// 通过无窗口回调（如 TextInputSubmitted）关闭浮层后，下一帧渲染归还编辑器焦点。
+    pending_focus_editor: bool,
     /// AI 自定义指令弹窗开关。
     ai_prompt_open: bool,
     /// AI 自定义指令输入框。
@@ -653,6 +687,8 @@ pub struct BlockPrototype {
     export_dialog_open: bool,
     /// 导出配置参数状态。
     export_dialog_state: ExportDialogState,
+    /// HTML 导出附加自定义 CSS 输入框。
+    html_custom_css_input: Entity<TextInput>,
     /// 最近点击“复制”的代码块 `(块索引, 起始时间戳)`（用于弹出/回落动画反馈）。
     copied_code_block: Option<(usize, std::time::Instant)>,
     /// 复制提示动画任务代次（新点击自动作废旧定时器）。
@@ -803,6 +839,8 @@ impl BlockPrototype {
         let command_palette_input = cx.new(|cx| TextInput::new("搜索命令或快捷键…", cx));
         let ai_prompt_input = cx
             .new(|cx| TextInput::new("输入指令（如：转为 LaTeX 公式 / 整理成表格 / 英译中）…", cx));
+        let html_custom_css_input =
+            cx.new(|cx| TextInput::new("自定义 CSS（可选，如 body { font-size: 18px; }）", cx));
 
         cx.subscribe(&query_input, |this, _, _: &TextInputChanged, cx| {
             if this.search_open {
@@ -879,10 +917,12 @@ impl BlockPrototype {
             math_loading: RefCell::new(HashSet::new()),
             image_version: 0,
             code_runs_cache: RefCell::new(HashMap::new()),
+            active_spans_cache: RefCell::new(None),
+            table_layout_cache: RefCell::new(HashMap::new()),
             line_heights: Vec::new(),
             line_prefix: vec![0.0],
             block_spans: Vec::new(),
-            heights_sig: (u64::MAX, 0.0, 0, 0.0, None, false, u64::MAX, 0), // 首帧强制重建
+            heights_sig: (u64::MAX, 0.0, 0, 0.0, None, false, u64::MAX, 0, 0), // 首帧强制重建
             total_height: 0.0,
             visual_counts: Vec::new(),
             preview_counts: Vec::new(),
@@ -911,7 +951,7 @@ impl BlockPrototype {
             preview_prefix: vec![0.0],
             preview_total: 0.0,
             preview_spans: Vec::new(),
-            preview_sig: (u64::MAX, 0.0, 0, 0.0, u64::MAX, 0),
+            preview_sig: (u64::MAX, 0.0, 0, 0.0, u64::MAX, 0, 0),
             hit_test: RefCell::new(HitTestCache::default()),
             preview_hit_test: RefCell::new(PreviewHitTestCache::default()),
             sidebar_open: true,
@@ -961,6 +1001,7 @@ impl BlockPrototype {
             external_modified: false,
             pending_close: None,
             allow_window_close: false,
+            pending_window_close_after_save: false,
             save_generation: 0,
             note: None,
             note_gen: 0,
@@ -978,10 +1019,12 @@ impl BlockPrototype {
             command_palette: false,
             command_palette_input,
             command_palette_selected: 0,
+            pending_focus_editor: false,
             ai_prompt_open: false,
             ai_prompt_input,
             export_dialog_open: false,
             export_dialog_state: ExportDialogState::default(),
+            html_custom_css_input,
             copied_code_block: None,
             copied_anim_gen: 0,
             hovered_copy_block: None,
@@ -1110,12 +1153,14 @@ impl BlockPrototype {
         // 整体替换文档：派生缓存全部失效
         self.rendered.borrow_mut().clear();
         self.code_runs_cache.borrow_mut().clear();
+        *self.active_spans_cache.borrow_mut() = None;
+        self.table_layout_cache.borrow_mut().clear();
         self.image_cache.clear();
         self.image_loading.borrow_mut().clear();
         self.image_version += 1;
         self.fold_version += 1;
-        self.heights_sig = (u64::MAX, 0.0, 0, 0.0, None, false, u64::MAX, 0);
-        self.preview_sig = (u64::MAX, 0.0, 0, 0.0, u64::MAX, 0);
+        self.heights_sig = (u64::MAX, 0.0, 0, 0.0, None, false, u64::MAX, 0, 0);
+        self.preview_sig = (u64::MAX, 0.0, 0, 0.0, u64::MAX, 0, 0);
         self.visual_counts.clear();
         self.preview_counts.clear();
         self.counts_sig = (0.0, self.settings_gen);
@@ -1290,9 +1335,9 @@ impl BlockPrototype {
         }
     }
 
-    /// 行高表同步（脏检测：edit_epoch/字号/图片版本/宽度/设置/折叠任一变化 →
+    /// 行高表同步（脏检测：edit_epoch/字号/图片版本/宽度/设置/折叠/主题前景色任一变化 →
     /// O(行数) 纯算术重建；request_layout 直读 total，不再逐行求和）。
-    fn sync_heights(&mut self, base_size: f32) {
+    fn sync_heights(&mut self, base_size: f32, math_fg: u32) {
         let active_block = self.doc.block_at(self.sel.head.min(self.doc.len_bytes()));
         let all_source = self.preview_mode || self.source_mode;
         let sig = (
@@ -1304,6 +1349,7 @@ impl BlockPrototype {
             all_source,
             self.settings_gen,
             self.fold_version,
+            math_fg,
         );
         if sig == self.heights_sig && self.line_heights.len() == self.doc.line_count() {
             return;
@@ -1330,6 +1376,7 @@ impl BlockPrototype {
             !all_source,
             self.settings.line_height,
             &hidden_lines,
+            math_fg,
         );
         self.line_heights = table.heights;
         self.line_prefix = table.prefix;
@@ -1339,7 +1386,7 @@ impl BlockPrototype {
     }
 
     /// 预览面板行高表（图片缩放宽度与编辑区不同 → 独立表）。
-    fn sync_preview_heights(&mut self, base_size: f32, width: f32) {
+    fn sync_preview_heights(&mut self, base_size: f32, width: f32, math_fg: u32) {
         let sig = (
             self.doc.edit_epoch(),
             base_size,
@@ -1347,6 +1394,7 @@ impl BlockPrototype {
             width,
             self.settings_gen,
             self.fold_version,
+            math_fg,
         );
         if sig == self.preview_sig && self.preview_heights.len() == self.doc.line_count() {
             return;
@@ -1373,6 +1421,7 @@ impl BlockPrototype {
             true,
             self.settings.line_height,
             &hidden_lines,
+            math_fg,
         );
         self.preview_heights = table.heights;
         self.preview_prefix = table.prefix;
@@ -1586,7 +1635,7 @@ use editor_element::{
     build_rendered_block, decode_image_bytes, end_visible_line, first_visible_line,
     fold_hidden_lines, line_visual_count_with_code_wrap, rebuild_heights,
 };
-use menu::{render_context_menu, render_menu_button};
+use menu::{MenuBarState, render_context_menu, render_menu_button};
 use palette::{
     ExportDialogState, ExportFormat, PaletteCommand, SlashItem, filter_palette_commands,
     filter_slash_items, render_ai_prompt_modal, render_code_lang_picker, render_command_palette,
@@ -1599,14 +1648,16 @@ use preview::{PreviewPane, resolve_image_url, split_table_cells, table_alignment
 use render_helpers::{
     CodeCopyBadge, ImageHitBox, MathHitBox, MathPreviewCard, PaintedImage, apply_mark_underline,
     block_font_size, block_indent, build_code_block_card, build_math_block_card,
-    build_math_preview_card, build_quote_card, build_thematic_break_quads, centered_line_band,
-    ensure_italic_fallback, extract_math_formula, highlight_code_block, image_block_display_height,
-    is_fence_line, item_prefix, line_visual, paint_clipped_entry, paint_clipped_entry_opt,
-    paint_code_copy_badge, paint_code_copy_badge_with_lang, paint_images, paint_math_preview_card,
-    paint_table_row, paint_task_checkmarks, place_inline_images, place_inline_math_images,
-    prepaint_image_block, prepaint_math_block_line, prepaint_table_row,
+    build_math_preview_card, build_quote_card, build_thematic_break_quads, cached_table_layout,
+    caret_color_for_offset, centered_band_for_glyphs, centered_line_band, ensure_italic_fallback,
+    extract_math_formula, hidden_line_entry, highlight_code_block, image_block_display_height,
+    is_fence_line, item_prefix, line_visual, math_cache_key, math_font_tenths, paint_clipped_entry,
+    paint_clipped_entry_opt, paint_code_copy_badge, paint_code_copy_badge_with_lang, paint_images,
+    paint_math_preview_card, paint_table_row, paint_task_checkmarks, place_inline_images,
+    place_inline_math_images, prepaint_image_block, prepaint_math_block_line, prepaint_table_row,
     prepare_rendered_line_with_inline_math, quote_depth_of_line, runs_from_spans, shape_ghost_line,
-    spans_for_line, spawn_math_requests, theme_of_window,
+    spans_for_line, spawn_image_requests, spawn_math_requests, store_code_cache_updates,
+    theme_of_window,
 };
 
 /// 按滚动比例将一侧面板滚动位置映射为另一侧面板目标偏移（`max_*` 为正滚动范围）。
@@ -1704,8 +1755,10 @@ mod tests {
     fn test_submenu_category_equality() {
         assert_eq!(SubMenuCategory::Recents, SubMenuCategory::Recents);
         assert_ne!(SubMenuCategory::Recents, SubMenuCategory::Export);
-        let cat = SubMenuCategory::Export;
-        assert_eq!(cat, SubMenuCategory::Export);
+        assert_ne!(SubMenuCategory::Table, SubMenuCategory::Insert);
+        assert_ne!(SubMenuCategory::Heading, SubMenuCategory::Ai);
+        let cat = SubMenuCategory::Table;
+        assert_eq!(cat, SubMenuCategory::Table);
     }
 
     #[test]
@@ -1888,6 +1941,7 @@ mod tests {
             true,
             1.45,
             &HashSet::new(),
+            0xcdd6f4,
         );
         let folded = rebuild_heights(
             &doc,
@@ -1901,6 +1955,7 @@ mod tests {
             true,
             1.45,
             &fold_hidden_lines(&doc, &HashSet::from([h1]), None),
+            0xcdd6f4,
         );
         assert!(folded.total < full.total);
         assert_eq!(folded.heights[line_of("第一节正文")], 0.0);
@@ -1929,6 +1984,7 @@ mod tests {
             true,
             1.45,
             &HashSet::new(),
+            0xcdd6f4,
         );
         assert_eq!(wysiwyg.heights.len(), doc.line_count());
         assert_eq!(wysiwyg.prefix.len(), doc.line_count() + 1);
@@ -1947,6 +2003,7 @@ mod tests {
             false,
             1.45,
             &HashSet::new(),
+            0xcdd6f4,
         );
         assert!(source.heights[4] > 0.0, "源码模式闭合围栏应保留行高");
 
@@ -2141,5 +2198,114 @@ mod tests {
         assert_eq!(runs[2].len, 1);
         assert_eq!(runs[2].font.family.as_ref(), "Noto Sans");
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+    }
+
+    #[test]
+    fn test_caret_color_and_hidden_line_entry_alignment() {
+        let theme = crate::theme::theme_for_mode(
+            crate::theme::ThemeMode::Dark,
+            gpui::WindowAppearance::Dark,
+        );
+        let (spans, _) = parse_inline("前缀 $a+b$ 后缀");
+        assert_eq!(
+            caret_color_for_offset(&theme, false, &spans, 0),
+            rgb(theme.blue)
+        );
+        assert_eq!(
+            caret_color_for_offset(&theme, false, &spans, 8),
+            rgb(theme.fg)
+        );
+        assert_eq!(caret_color_for_offset(&theme, true, &[], 0), rgb(theme.fg));
+
+        let placeholder = hidden_line_entry(point(px(10.), px(20.)), px(400.), px(16.), 1.5);
+        assert_eq!(placeholder.height, px(0.));
+        assert!(placeholder.wrapped.is_none());
+        assert!((placeholder.row_h - (16.0 * 1.5 + LINE_GAP)).abs() < 1e-4);
+
+        let md = "```rust\nlet x = 1;\n```\n\n$$\nx^2\n$$";
+        let doc = Document::from_markdown(md);
+        let counts = vec![1u32; doc.line_count()];
+        let math_block_idx = doc
+            .blocks()
+            .iter()
+            .position(|b| matches!(b.kind, BlockKind::MathBlock))
+            .expect("should have MathBlock");
+        let table = rebuild_heights(
+            &doc,
+            &counts,
+            &ImageCache::new(),
+            &MathCache::new(),
+            None,
+            18.0,
+            800.0,
+            Some(math_block_idx),
+            true,
+            1.45,
+            &HashSet::new(),
+            theme.fg,
+        );
+        assert_eq!(table.heights[2], 0.0, "前置代码块闭合围栏应为零高");
+        assert!(
+            table.heights[5] > 0.0,
+            "活动公式块内容行应保留正行高以便绘制光标"
+        );
+        // 即使第 2 行为零高，为所有逻辑行保留占位条目后下标仍与行号 1:1 对齐
+        assert_eq!(table.heights.len(), doc.line_count());
+    }
+
+    #[test]
+    fn relative_display_path_strips_workspace_and_falls_back() {
+        assert_eq!(
+            tabs_workspace::relative_display_path(
+                Path::new("/tmp/vault/sub/note.md"),
+                Some(Path::new("/tmp/vault"))
+            ),
+            "sub/note.md"
+        );
+        assert_eq!(
+            tabs_workspace::relative_display_path(
+                Path::new("/other/place/readme.md"),
+                Some(Path::new("/tmp/vault"))
+            ),
+            "readme.md"
+        );
+    }
+
+    #[test]
+    fn hit_line_gap_picks_nearest_line_never_jumps_to_bottom() {
+        // 模拟存在块前 top_margin 死区（第 0 行 100..126，第 1 行因 24px top_margin 从 160..210，
+        // 之后还有下方 overscan 行 2..10 直到 600）：点击隙缝 y=148 必须命中第 1 行，而非末行 10
+        let entries = [
+            (100.0, 26.0),
+            (160.0, 50.0),
+            (0.0, 0.0), // 零高隐藏行应跳过
+            (220.0, 26.0),
+            (550.0, 26.0),
+        ];
+        // 直接命中第 0 行
+        assert_eq!(
+            interaction::find_line_index_by_y(entries.iter().copied(), 110.0, LINE_GAP * 0.5),
+            Some(0)
+        );
+        // 落入第 0 行底(126)与第 1 行顶(160)之间的 top_margin 死区，靠近第 1 行 → 返回 1（不跳末行 4）
+        assert_eq!(
+            interaction::find_line_index_by_y(entries.iter().copied(), 148.0, LINE_GAP * 0.5),
+            Some(1)
+        );
+        // 落入第 0 行底下方偏上 → 返回 0
+        assert_eq!(
+            interaction::find_line_index_by_y(entries.iter().copied(), 138.0, LINE_GAP * 0.5),
+            Some(0)
+        );
+        // 高于首行 → 返回首个有效行 0
+        assert_eq!(
+            interaction::find_line_index_by_y(entries.iter().copied(), 20.0, LINE_GAP * 0.5),
+            Some(0)
+        );
+        // 真正低于末行 → 返回末个有效行 4
+        assert_eq!(
+            interaction::find_line_index_by_y(entries.iter().copied(), 620.0, LINE_GAP * 0.5),
+            Some(4)
+        );
     }
 }

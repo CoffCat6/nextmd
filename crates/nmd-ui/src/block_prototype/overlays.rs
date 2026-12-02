@@ -11,10 +11,14 @@ impl BlockPrototype {
         self.export_dialog_open = false;
         let st = self.export_dialog_state;
         match st.format {
-            ExportFormat::Html => cx.emit(EditorEvent::ExportHtmlCustom {
-                include_toc: st.html_include_toc,
-                light_only: st.html_light_only,
-            }),
+            ExportFormat::Html => {
+                let custom_css = self.html_custom_css_input.read(cx).content();
+                cx.emit(EditorEvent::ExportHtmlCustom {
+                    include_toc: st.html_include_toc,
+                    light_only: st.html_light_only,
+                    custom_css,
+                });
+            }
             ExportFormat::Pdf => cx.emit(EditorEvent::ExportPdfCustom {
                 paper: st.pdf_paper,
                 margin_cm: st.pdf_margin_cm,
@@ -25,6 +29,8 @@ impl BlockPrototype {
         }
         if let Some(w) = window {
             w.focus(&self.focus.clone());
+        } else {
+            self.pending_focus_editor = true;
         }
         cx.notify();
     }
@@ -92,6 +98,7 @@ impl BlockPrototype {
         } else {
             self.quick_open = false;
         }
+        self.pending_focus_editor = true;
         cx.notify();
     }
 
@@ -140,6 +147,8 @@ impl BlockPrototype {
             self.execute_palette_command(id, window, cx);
         } else if let Some(w) = window {
             w.focus(&self.focus.clone());
+        } else {
+            self.pending_focus_editor = true;
         }
         cx.notify();
     }
@@ -177,7 +186,13 @@ impl BlockPrototype {
             }
             "toggle_preview" => {
                 self.preview_mode = !self.preview_mode;
-                self.sync_preview_heights(self.settings.base_font_size, self.editor_width);
+                let math_fg = window
+                    .as_deref()
+                    .map(|w| theme_of_window(w, &self.settings).fg)
+                    .unwrap_or_else(|| {
+                        theme_for_settings(&self.settings, gpui::WindowAppearance::Dark).fg
+                    });
+                self.sync_preview_heights(self.settings.base_font_size, self.editor_width, math_fg);
             }
             "toggle_source" => {
                 self.source_mode = !self.source_mode;
@@ -191,18 +206,26 @@ impl BlockPrototype {
             "open_settings" => cx.emit(EditorEvent::SettingsWindow),
             "insert_math" => {
                 let now = self.now();
-                commands::insert_text(
-                    &mut self.doc,
-                    &mut self.sel,
-                    &mut self.history,
-                    "$$\n\n$$",
-                    now,
-                );
-                self.sel = Selection::collapsed(self.sel.head.saturating_sub(3));
+                commands::insert_math_block(&mut self.doc, &mut self.sel, &mut self.history, now);
                 self.mark_dirty(cx);
                 self.schedule_autosave(cx);
                 self.sync_col();
             }
+            "toggle_inline_math" => {
+                let now = self.now();
+                commands::wrap_or_insert_pair(
+                    &mut self.doc,
+                    &mut self.sel,
+                    &mut self.history,
+                    "$",
+                    "$",
+                    now,
+                );
+                self.mark_dirty(cx);
+                self.schedule_autosave(cx);
+                self.sync_col();
+            }
+            "insert_image" => cx.emit(EditorEvent::InsertImageRequested),
             "insert_table" => {
                 let now = self.now();
                 let snippet = "| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|  |  |  |";
@@ -323,6 +346,12 @@ impl BlockPrototype {
             if !self.search_open && !self.quick_open {
                 w.focus(&self.focus.clone());
             }
+        } else if !self.search_open
+            && !self.quick_open
+            && !self.ai_prompt_open
+            && !self.export_dialog_open
+        {
+            self.pending_focus_editor = true;
         }
     }
 

@@ -138,7 +138,7 @@ impl SettingsWindow {
                 font_families.push(current.clone());
             }
         }
-        font_families.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        font_families.sort_by_key(|a| a.to_lowercase());
         font_families.dedup();
         let font_filter = make_input("输入以过滤字体…", String::new(), false, cx);
 
@@ -311,10 +311,8 @@ impl SettingsWindow {
         width: f32,
         max_h: f32,
         theme: &Theme,
-        cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let open = self.open_dropdown == Some(id);
-        let _ = cx;
         open.then(|| {
             deferred(
                 div()
@@ -805,7 +803,6 @@ impl Render for SettingsWindow {
                     300.,
                     260.,
                     &theme,
-                    cx,
                 );
                 let mono_font_popup = self.dropdown_popup(
                     DropdownId::MonoFont,
@@ -814,7 +811,6 @@ impl Render for SettingsWindow {
                     300.,
                     260.,
                     &theme,
-                    cx,
                 );
                 let dark_theme_popup = self.dropdown_popup(
                     DropdownId::ThemeDark,
@@ -823,7 +819,6 @@ impl Render for SettingsWindow {
                     280.,
                     280.,
                     &theme,
-                    cx,
                 );
                 let light_theme_popup = self.dropdown_popup(
                     DropdownId::ThemeLight,
@@ -832,7 +827,6 @@ impl Render for SettingsWindow {
                     280.,
                     280.,
                     &theme,
-                    cx,
                 );
 
                 let body_font_dropdown = div()
@@ -860,7 +854,7 @@ impl Render for SettingsWindow {
                     .child(
                         self.dropdown_button(
                             DropdownId::ThemeDark,
-                            &crate::theme::theme_by_id(&self.settings.theme_dark_id)
+                            crate::theme::theme_by_id(&self.settings.theme_dark_id)
                                 .map(|e| e.name)
                                 .unwrap_or(self.settings.theme_dark_id.as_str()),
                             &theme,
@@ -874,7 +868,7 @@ impl Render for SettingsWindow {
                     .child(
                         self.dropdown_button(
                             DropdownId::ThemeLight,
-                            &crate::theme::theme_by_id(&self.settings.theme_light_id)
+                            crate::theme::theme_by_id(&self.settings.theme_light_id)
                                 .map(|e| e.name)
                                 .unwrap_or(self.settings.theme_light_id.as_str()),
                             &theme,
@@ -1457,6 +1451,11 @@ impl Render for SettingsWindow {
                         &theme,
                     ))
                     .child(shortcut_row("Ctrl+B / Ctrl+I", "加粗 / 斜体", &theme))
+                    .child(shortcut_row(
+                        "Ctrl+Shift+C / M",
+                        "插入代码块 / 数学公式块（Alt+M 行内公式，$$+Enter 自动补全）",
+                        &theme,
+                    ))
                     .child(shortcut_row("Ctrl+F", "查找替换（支持全词与正则）", &theme))
                     .child(shortcut_row(
                         "Ctrl+Click",

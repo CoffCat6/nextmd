@@ -4,12 +4,15 @@ use super::*;
 
 impl Render for BlockPrototype {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.pending_focus_editor) {
+            window.focus(&self.focus.clone());
+        }
         let theme = theme_for_settings(&self.settings, window.appearance());
         // 派生缓存同步：编辑日志 → 视觉行数（wrap 布局）→ 行高表
         let edit_log = self.doc.take_edit_log();
         self.apply_edit_log_to_layout(&edit_log, window, self.settings.base_font_size, false);
         self.apply_edit_log_to_layout(&edit_log, window, self.settings.base_font_size, true);
-        self.sync_heights(self.settings.base_font_size);
+        self.sync_heights(self.settings.base_font_size, theme.fg);
         // 光标滚入视口（行高表已同步，几何最新；每帧至多一次）
         if self.scroll_caret {
             self.scroll_caret = false;
@@ -187,42 +190,24 @@ impl Render for BlockPrototype {
                                     )
                                     .child("☰ 侧栏"),
                             )
-                            .child(render_menu_button(
-                                MenuCategory::File,
-                                self.active_menu,
-                                self.active_submenu,
-                                &self.recents,
-                                self.table_grid_hover,
-                                &theme,
-                                cx,
-                            ))
-                            .child(render_menu_button(
-                                MenuCategory::Edit,
-                                self.active_menu,
-                                self.active_submenu,
-                                &self.recents,
-                                self.table_grid_hover,
-                                &theme,
-                                cx,
-                            ))
-                            .child(render_menu_button(
-                                MenuCategory::Format,
-                                self.active_menu,
-                                self.active_submenu,
-                                &self.recents,
-                                self.table_grid_hover,
-                                &theme,
-                                cx,
-                            ))
-                            .child(render_menu_button(
-                                MenuCategory::View,
-                                self.active_menu,
-                                self.active_submenu,
-                                &self.recents,
-                                self.table_grid_hover,
-                                &theme,
-                                cx,
-                            )),
+                            .children({
+                                let menu_state = MenuBarState {
+                                    active_menu: self.active_menu,
+                                    active_submenu: self.active_submenu,
+                                    recents: &self.recents,
+                                    table_grid_hover: self.table_grid_hover,
+                                    in_table,
+                                };
+                                [
+                                    MenuCategory::File,
+                                    MenuCategory::Edit,
+                                    MenuCategory::Format,
+                                    MenuCategory::View,
+                                ]
+                                .into_iter()
+                                .map(|cat| render_menu_button(cat, menu_state, &theme, cx))
+                                .collect::<Vec<_>>()
+                            }),
                     )
                     // 中间：当前文件名与状态提示
                     .child(
@@ -328,7 +313,14 @@ impl Render for BlockPrototype {
                     anchored()
                         .anchor(Corner::TopLeft)
                         .position(pos)
-                        .child(render_context_menu(&kind, &theme, cx)),
+                        .snap_to_window_with_margin(px(8.))
+                        .child(render_context_menu(
+                            &kind,
+                            self.active_submenu,
+                            self.table_grid_hover,
+                            &theme,
+                            cx,
+                        )),
                 )
                 .with_priority(30)
             }))
@@ -555,10 +547,14 @@ impl Render for BlockPrototype {
             .children(self.ai_prompt_open.then(|| {
                 render_ai_prompt_modal(&theme, &self.ai_prompt_input, !self.sel.is_empty(), cx)
             }))
-            .children(
-                self.export_dialog_open
-                    .then(|| render_export_dialog(&theme, self.export_dialog_state, cx)),
-            )
+            .children(self.export_dialog_open.then(|| {
+                render_export_dialog(
+                    &theme,
+                    self.export_dialog_state,
+                    &self.html_custom_css_input,
+                    cx,
+                )
+            }))
             .children(self.render_confirm_dialog(&theme, cx))
             // 中间工作区（侧边栏抽屉 + 编辑预览区）
             .child(self.render_workspace(
@@ -873,6 +869,9 @@ impl BlockPrototype {
                                             .on_action(cx.listener(Self::toggle_highlight))
                                             .on_action(cx.listener(Self::insert_link_action))
                                             .on_action(cx.listener(Self::insert_code_block_action))
+                                            .on_action(cx.listener(Self::toggle_inline_math))
+                                            .on_action(cx.listener(Self::insert_math_block_action))
+                                            .on_action(cx.listener(Self::insert_image_action))
                                             .on_action(cx.listener(Self::toggle_bullet_list))
                                             .on_action(cx.listener(Self::toggle_ordered_list))
                                             .on_action(cx.listener(Self::toggle_task_list))

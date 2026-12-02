@@ -21,9 +21,13 @@ impl BlockPrototype {
             window.focus(&self.focus.clone());
             return;
         }
-        let Some(index) = pht.preview_entries.iter().position(|(origin, height)| {
-            event.position.y >= origin.y && event.position.y <= origin.y + *height
-        }) else {
+        let Some(index) = find_line_index_by_y(
+            pht.preview_entries
+                .iter()
+                .map(|(origin, height)| (f32::from(origin.y), f32::from(*height))),
+            f32::from(event.position.y),
+            LINE_GAP * 0.5,
+        ) else {
             return;
         };
         let line = pht.preview_entries_base + index;
@@ -143,21 +147,7 @@ impl BlockPrototype {
             return;
         }
         let snippet = format!("![]({markdown_url})\n");
-        self.commit_mark();
-        let now = self.now();
-        commands::paste(
-            &mut self.doc,
-            &mut self.sel,
-            &mut self.history,
-            &snippet,
-            now,
-        );
-        self.mark_dirty(cx);
-        self.schedule_autosave(cx);
-        self.clamp_sel();
-        self.sync_col();
-        window.invalidate_character_coordinates();
-        cx.notify();
+        self.paste_markdown_snippet(&snippet, Some(window), cx);
     }
 
     pub(super) fn handle_external_drop(
@@ -194,21 +184,7 @@ impl BlockPrototype {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let snippet = format!("![{alt}]({url})\n");
-                self.commit_mark();
-                let now = self.now();
-                commands::paste(
-                    &mut self.doc,
-                    &mut self.sel,
-                    &mut self.history,
-                    &snippet,
-                    now,
-                );
-                self.mark_dirty(cx);
-                self.schedule_autosave(cx);
-                self.clamp_sel();
-                self.sync_col();
-                window.invalidate_character_coordinates();
-                cx.notify();
+                self.paste_markdown_snippet(&snippet, Some(window), cx);
             }
         }
     }
@@ -590,10 +566,11 @@ impl BlockPrototype {
             replacement,
             now,
         );
-        self.sel = cursor_before; // 光标留在原处
+        self.sel = cursor_before; // 光标留在原处；仅同步列信息，不强制滚动回旧光标（防勾选远处复选框跳屏）
+        self.desired_col = cursor::col_of(&self.doc, self.sel.head);
+        self.desired_x = None;
         self.mark_dirty(cx);
         self.schedule_autosave(cx);
-        self.sync_col();
         cx.notify();
     }
 
@@ -791,7 +768,8 @@ impl BlockPrototype {
     pub(super) fn hit_test_link_at(&self, position: Point<Pixels>) -> Option<String> {
         let ht = self.hit_test.borrow();
         let entry_idx = ht.entries.iter().position(|entry| {
-            position.y >= entry.origin.y
+            entry.height > px(0.)
+                && position.y >= entry.origin.y
                 && position.y <= entry.origin.y + entry.height
                 && position.x >= entry.origin.x
                 && position.x <= entry.origin.x + entry.width
@@ -864,20 +842,14 @@ impl BlockPrototype {
 
     pub(super) fn hit_line(&self, position: Point<Pixels>) -> Option<usize> {
         let ht = self.hit_test.borrow();
-        ht.entries
-            .iter()
-            .position(|entry| {
-                position.y >= entry.origin.y - px(LINE_GAP / 2.)
-                    && position.y <= entry.origin.y + entry.height + px(LINE_GAP / 2.)
-            })
-            .or(if ht.entries.is_empty() {
-                None
-            } else if position.y < ht.entries[0].origin.y {
-                Some(0)
-            } else {
-                Some(ht.entries.len() - 1)
-            })
-            .map(|index| ht.entries_base + index)
+        find_line_index_by_y(
+            ht.entries
+                .iter()
+                .map(|entry| (f32::from(entry.origin.y), f32::from(entry.height))),
+            f32::from(position.y),
+            LINE_GAP * 0.5,
+        )
+        .map(|index| ht.entries_base + index)
     }
 
     /// 点击 → 全局偏移。源码态行按源文本直接换算；渲染态行经
@@ -914,4 +886,33 @@ impl BlockPrototype {
         }
         line_start + local.min(line_len)
     }
+}
+
+/// 根据指针 Y 坐标在渲染行条目序列中定位最匹配的行下标：
+/// 1. 优先命中 `[top - half_gap, bottom + half_gap]`；
+/// 2. 落在块前 `top_margin`、公式/图片留白或行间间隙时，选取竖直距离最近的有效行，
+///    避免回落到 overscan 末行导致点击后突然跳到底部。
+pub(super) fn find_line_index_by_y<I>(entries: I, pos_y: f32, half_gap: f32) -> Option<usize>
+where
+    I: IntoIterator<Item = (f32, f32)>,
+{
+    let mut best: Option<(usize, f32)> = None;
+    for (index, (top, height)) in entries.into_iter().enumerate() {
+        if height <= 0.0 {
+            continue;
+        }
+        let bottom = top + height;
+        if pos_y >= top - half_gap && pos_y <= bottom + half_gap {
+            return Some(index);
+        }
+        let dist = if pos_y < top {
+            top - pos_y
+        } else {
+            pos_y - bottom
+        };
+        if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+            best = Some((index, dist));
+        }
+    }
+    best.map(|(index, _)| index)
 }

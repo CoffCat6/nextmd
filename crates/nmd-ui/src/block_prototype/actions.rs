@@ -630,6 +630,71 @@ impl BlockPrototype {
         cx.notify();
     }
 
+    pub(super) fn toggle_inline_math(
+        &mut self,
+        _: &ToggleInlineMath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_inline_pair("$", "$", window, cx);
+    }
+
+    pub(super) fn insert_math_block_action(
+        &mut self,
+        _: &InsertMathBlock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_mark();
+        let now = self.now();
+        commands::insert_math_block(&mut self.doc, &mut self.sel, &mut self.history, now);
+        self.mark_dirty(cx);
+        self.schedule_autosave(cx);
+        self.sync_col();
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    pub(super) fn insert_image_action(
+        &mut self,
+        _: &InsertImage,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(EditorEvent::InsertImageRequested);
+    }
+
+    pub(super) fn paste_markdown_snippet(
+        &mut self,
+        snippet: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_mark();
+        let now = self.now();
+        commands::paste(
+            &mut self.doc,
+            &mut self.sel,
+            &mut self.history,
+            snippet,
+            now,
+        );
+        self.mark_dirty(cx);
+        self.schedule_autosave(cx);
+        self.clamp_sel();
+        self.sync_col();
+        if let Some(w) = window {
+            w.invalidate_character_coordinates();
+        }
+        cx.notify();
+    }
+
+    /// 由 app 层图片选择器回调：在当前光标位置插入 Markdown 图片语法。
+    pub fn insert_image_markdown(&mut self, alt: &str, url: &str, cx: &mut Context<Self>) {
+        let snippet = format!("![{alt}]({url})\n");
+        self.paste_markdown_snippet(&snippet, None, cx);
+    }
+
     pub(super) fn apply_line_prefix(
         &mut self,
         mode: commands::LinePrefixMode,

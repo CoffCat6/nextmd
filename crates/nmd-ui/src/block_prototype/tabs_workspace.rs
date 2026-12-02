@@ -509,42 +509,9 @@ impl BlockPrototype {
                 }
             }
             PendingClose::Window => {
-                let mut to_save: Vec<(PathBuf, String)> = Vec::new();
-                let mut first_untitled: Option<usize> = None;
-                for (i, tab) in self.tabs.iter().enumerate() {
-                    let (dirty, path, content) = if i == self.active_tab {
-                        (self.dirty, self.path.clone(), self.doc.to_markdown())
-                    } else {
-                        (tab.dirty, tab.path.clone(), tab.content.clone())
-                    };
-                    if dirty {
-                        if let Some(p) = path {
-                            to_save.push((p, content));
-                        } else if first_untitled.is_none() {
-                            first_untitled = Some(i);
-                        }
-                    }
-                }
-                if self.tabs.is_empty() && self.dirty {
-                    if let Some(p) = self.path.clone() {
-                        to_save.push((p, self.doc.to_markdown()));
-                    } else {
-                        first_untitled = Some(0);
-                    }
-                }
-                if let Some(idx) = first_untitled {
-                    if !self.tabs.is_empty() && idx != self.active_tab {
-                        self.switch_tab(idx, cx);
-                    }
-                    cx.emit(EditorEvent::SaveAsRequested);
-                    return;
-                }
-                self.allow_window_close = true;
-                self.dirty = false;
-                for tab in &mut self.tabs {
-                    tab.dirty = false;
-                }
-                cx.emit(EditorEvent::SaveAndCloseWindow(to_save));
+                self.process_pending_window_save(cx);
+                cx.notify();
+                return;
             }
             PendingClose::DeleteFile(_) => {
                 // 删除确认弹窗使用独立的确认按钮，不会走到这里
@@ -578,7 +545,69 @@ impl BlockPrototype {
 
     pub(super) fn cancel_pending_close(&mut self, cx: &mut Context<Self>) {
         self.pending_close = None;
+        self.pending_window_close_after_save = false;
         cx.notify();
+    }
+
+    pub(super) fn process_pending_window_save(&mut self, cx: &mut Context<Self>) {
+        let mut to_save: Vec<(PathBuf, String)> = Vec::new();
+        let mut first_untitled: Option<usize> = None;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let (dirty, path, content) = if i == self.active_tab {
+                (self.dirty, self.path.clone(), self.doc.to_markdown())
+            } else {
+                (tab.dirty, tab.path.clone(), tab.content.clone())
+            };
+            if dirty {
+                if let Some(p) = path {
+                    to_save.push((p, content));
+                } else if first_untitled.is_none() {
+                    first_untitled = Some(i);
+                }
+            }
+        }
+        if self.tabs.is_empty() && self.dirty {
+            if let Some(p) = self.path.clone() {
+                to_save.push((p, self.doc.to_markdown()));
+            } else {
+                first_untitled = Some(0);
+            }
+        }
+        if let Some(idx) = first_untitled {
+            self.pending_window_close_after_save = true;
+            if !self.tabs.is_empty() && idx != self.active_tab {
+                self.switch_tab(idx, cx);
+            }
+            cx.emit(EditorEvent::SaveAsRequested);
+            return;
+        }
+        self.pending_window_close_after_save = false;
+        self.allow_window_close = true;
+        self.dirty = false;
+        for tab in &mut self.tabs {
+            tab.dirty = false;
+        }
+        cx.emit(EditorEvent::SaveAndCloseWindow(to_save));
+    }
+
+    /// 另存为弹窗完成回调（继续多标签关闭流程或用户取消时中止）。
+    pub fn on_save_as_finished(&mut self, saved: bool, cx: &mut Context<Self>) {
+        if !self.pending_window_close_after_save {
+            return;
+        }
+        if !saved {
+            self.pending_window_close_after_save = false;
+            cx.notify();
+            return;
+        }
+        self.process_pending_window_save(cx);
+        cx.notify();
+    }
+
+    pub(super) fn copy_relative_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let rel = relative_display_path(path, self.workspace_dir.as_deref());
+        cx.write_to_clipboard(ClipboardItem::new_string(rel.clone()));
+        self.set_note(Some(format!("已复制相对路径：{rel}")), cx);
     }
 
     pub fn tabs(&self) -> &[TabSnapshot] {
@@ -642,7 +671,9 @@ impl BlockPrototype {
             sidebar_open: self.sidebar_open,
             sidebar_tab: self.sidebar_tab,
             preview_mode: self.preview_mode,
+            source_mode: self.source_mode,
             expanded_folders: self.expanded_folders.iter().cloned().collect(),
+            collapsed_headings: self.collapsed_outline_headings.iter().copied().collect(),
         }
     }
 
@@ -656,6 +687,8 @@ impl BlockPrototype {
         self.sidebar_open = session.sidebar_open;
         self.sidebar_tab = session.sidebar_tab;
         self.preview_mode = session.preview_mode;
+        self.source_mode = session.source_mode;
+        let collapsed = session.collapsed_headings;
         self.expanded_folders.clear();
         for dir in session.expanded_folders {
             if dir.is_dir() {
@@ -704,6 +737,22 @@ impl BlockPrototype {
             self.scroll_handle
                 .set_offset(point(px(0.), px(target.scroll_y)));
         }
+        if !collapsed.is_empty() {
+            self.collapsed_outline_headings = collapsed.into_iter().collect();
+            self.fold_version += 1;
+        }
         cx.notify();
     }
+}
+
+pub(super) fn relative_display_path(path: &Path, workspace_dir: Option<&Path>) -> String {
+    if let Some(ws) = workspace_dir
+        && let Ok(rel) = path.strip_prefix(ws)
+    {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        return if s.is_empty() { ".".to_string() } else { s };
+    }
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"))
 }

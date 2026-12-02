@@ -683,9 +683,11 @@ mod tests {
 
     #[test]
     fn theme_for_settings_respects_ids_and_mode() {
-        let mut settings = UiSettings::default();
-        settings.theme_dark_id = "dracula".into();
-        settings.theme_light_id = "solarized-light".into();
+        let mut settings = UiSettings {
+            theme_dark_id: "dracula".into(),
+            theme_light_id: "solarized-light".into(),
+            ..Default::default()
+        };
 
         // 强制模式直接取对应族设置的主题
         settings.theme_mode = ThemeMode::Dark;

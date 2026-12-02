@@ -97,6 +97,7 @@ impl Element for PreviewPane {
         base_font.family = view.settings.body_font.clone().into();
         let base_size = window.text_style().font_size.to_pixels(window.rem_size());
         let dark = view.settings.theme_mode.is_dark(window.appearance());
+        let theme = theme_for_settings(&view.settings, window.appearance());
         let _ = ensure_italic_fallback(window, &base_font.family, &view.settings.mono_font);
         let _ = syntect_theme_name(dark);
         let width = f32::from(bounds.size.width);
@@ -106,10 +107,11 @@ impl Element for PreviewPane {
                 || (view.preview_sig.1 - view.settings.base_font_size).abs() > 0.01
                 || view.preview_sig.2 != view.image_version
                 || view.preview_sig.4 != view.settings_gen
+                || view.preview_sig.6 != theme.fg
                 || view.preview_heights.len() != view.doc.line_count();
             if stale {
                 self.view.update(cx, |view, _| {
-                    view.sync_preview_heights(view.settings.base_font_size, width);
+                    view.sync_preview_heights(view.settings.base_font_size, width, theme.fg);
                 });
             }
         }
@@ -148,7 +150,7 @@ impl Element for PreviewPane {
             let mut rendered_updates: Vec<(usize, RenderedEntry)> = Vec::new();
             let mut code_updates: Vec<(CodeRunsKey, Vec<Vec<TextRun>>)> = Vec::new();
             let mut image_requests: Vec<String> = Vec::new();
-            let mut math_requests: Vec<(String, bool, bool)> = Vec::new();
+            let mut math_requests: Vec<MathCacheKey> = Vec::new();
 
             let mask = window.content_mask().bounds;
             let local_top = f32::from(mask.origin.y - bounds.origin.y);
@@ -181,8 +183,15 @@ impl Element for PreviewPane {
             let mut pending_code: Option<(CodeRunsKey, Vec<Vec<TextRun>>)> = None;
 
             for line in first_line..last_line {
-                // 折叠隐藏行（高度 0）：不生成条目，不绘制
+                // 折叠隐藏行（高度 0）：写入零高占位条目以维持 `entries[line - first_line]` 1:1 映射
                 if heights.get(line).is_some_and(|&h| h <= 0.0) {
+                    let y0 = bounds.origin.y + px(prefix.get(line).copied().unwrap_or(0.0));
+                    entries.push(hidden_line_entry(
+                        point(bounds.origin.x, y0),
+                        bounds.size.width,
+                        base_size,
+                        line_height,
+                    ));
                     continue;
                 }
                 let line_start = doc.line_start(line);
@@ -270,17 +279,67 @@ impl Element for PreviewPane {
                                 .and_then(|lines| lines.into_iter().next());
                         }
                     }
+                    BlockKind::HtmlBlock | BlockKind::LinkDef => {
+                        let text = doc.text_slice(line_start..line_end);
+                        let (font, color, indent) = line_visual(
+                            &theme,
+                            Some(&kind),
+                            false,
+                            base_font.clone(),
+                            &mono_font,
+                            0,
+                        );
+                        let origin = point(bounds.origin.x + px(indent), y);
+                        let width = bounds.size.width - px(indent);
+                        let runs = vec![TextRun {
+                            len: text.len(),
+                            font,
+                            color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }];
+                        wrapped = window
+                            .text_system()
+                            .shape_text(
+                                SharedString::from(text),
+                                font_size,
+                                &runs,
+                                Some(width.max(px(40.))),
+                                None,
+                            )
+                            .ok()
+                            .and_then(|lines| lines.into_iter().next());
+                        entries.push(LineEntry {
+                            wrapped,
+                            origin,
+                            width,
+                            font_size,
+                            row_h,
+                            height: px(line_h),
+                            kind: Some(kind),
+                            rendered_row: None,
+                        });
+                        continue;
+                    }
                     BlockKind::ThematicBreak => {}
                     BlockKind::Table { alignments } => {
                         if line_in_block == 1 {
+                            entries.push(hidden_line_entry(
+                                point(bounds.origin.x, y),
+                                bounds.size.width,
+                                font_size,
+                                line_height,
+                            ));
                             continue;
                         }
                         let col_widths = match &current_table_layout {
                             Some((prev_idx, widths)) if *prev_idx == index => widths.clone(),
                             _ => {
-                                let table_text = doc.text_slice(block_info.start..block_info.end);
-                                let layout = crate::table_layout::compute_table_layout(
-                                    &table_text,
+                                let layout = cached_table_layout(
+                                    &view.table_layout_cache,
+                                    doc,
+                                    index,
                                     alignments,
                                     bounds.size.width,
                                     font_size,
@@ -305,7 +364,6 @@ impl Element for PreviewPane {
                             &base_font,
                             &mono_font,
                             font_size,
-                            dark,
                             &theme,
                             None,
                             math_cache,
@@ -351,7 +409,6 @@ impl Element for PreviewPane {
                             &theme,
                             &base_font,
                             &mono_font,
-                            dark,
                             &formula,
                             &raw_line,
                             line_in_block == 0,
@@ -439,7 +496,7 @@ impl Element for PreviewPane {
                                     prefix_text.len(),
                                     font_size,
                                     &font,
-                                    dark,
+                                    theme.fg,
                                     math_cache,
                                     has_math_renderer,
                                     &mut math_requests,
@@ -666,33 +723,7 @@ impl Element for PreviewPane {
                     }
                 }
             }
-            if !code_updates.is_empty() {
-                let mut code_runs_cache = view.code_runs_cache.borrow_mut();
-                if code_runs_cache.len() > 512 {
-                    code_runs_cache.clear();
-                }
-                code_runs_cache.extend(code_updates);
-            }
-            for key in image_requests {
-                if view.image_loading.borrow_mut().insert(key.clone()) {
-                    let bg = cx.background_executor().clone();
-                    let view_handle = self.view.downgrade();
-                    cx.spawn(async move |cx| {
-                        let decoded = {
-                            let decode_key = key.clone();
-                            bg.spawn(async move { decode_image_bytes(&decode_key) })
-                                .await
-                        };
-                        let _ = view_handle.update(cx, |view, cx| {
-                            view.image_loading.borrow_mut().remove(&key);
-                            view.image_cache.insert(key.clone(), decoded);
-                            view.image_version += 1;
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                }
-            }
+            store_code_cache_updates(view, code_updates);
             let mut pht = view.preview_hit_test.borrow_mut();
             pht.preview_entries = entries
                 .iter()
@@ -700,7 +731,8 @@ impl Element for PreviewPane {
                 .collect();
             pht.preview_entries_base = base_line;
         }
-        spawn_math_requests(&self.view, math_requests, f32::from(base_size), cx);
+        spawn_image_requests(&self.view, image_requests, cx);
+        spawn_math_requests(&self.view, math_requests, cx);
 
         PreviewPrepaintState {
             entries,

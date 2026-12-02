@@ -2,12 +2,154 @@
 
 use super::*;
 
+/// 将像素字号量化为 0.1px 整数（用于 `MathCacheKey` 与 `TableLayoutKey` 稳定性）。
+pub(super) fn math_font_tenths(font_size: Pixels) -> u32 {
+    (f32::from(font_size) * 10.0).round().max(10.0) as u32
+}
+
+/// 构造数学公式缓存键 `(latex, fg_rgb, font_size_tenths, is_inline)`。
+pub(super) fn math_cache_key(
+    formula: &str,
+    fg_rgb: u32,
+    font_size: Pixels,
+    is_inline: bool,
+) -> MathCacheKey {
+    (
+        formula.to_string(),
+        fg_rgb,
+        math_font_tenths(font_size),
+        is_inline,
+    )
+}
+
+/// 写回代码块语法高亮缓存，并在超出 512 条时清仓回收内存。
+pub(super) fn store_code_cache_updates(
+    view: &BlockPrototype,
+    code_updates: Vec<(CodeRunsKey, Vec<Vec<TextRun>>)>,
+) {
+    if code_updates.is_empty() {
+        return;
+    }
+    let mut code_runs_cache = view.code_runs_cache.borrow_mut();
+    if code_runs_cache.len() > 512 {
+        code_runs_cache.clear();
+    }
+    code_runs_cache.extend(code_updates);
+}
+
+/// 从 `view.table_layout_cache` 查询或计算并缓存表格双阶段协商列宽（上限 256 项）。
+pub(super) fn cached_table_layout(
+    cache: &std::cell::RefCell<HashMap<TableLayoutKey, crate::table_layout::TableLayout>>,
+    doc: &Document,
+    block_idx: usize,
+    alignments: &[nmd_core::TableAlignment],
+    avail_width: Pixels,
+    font_size: Pixels,
+) -> crate::table_layout::TableLayout {
+    let b = doc.block(block_idx);
+    let rev = doc.block_revision(block_idx);
+    let key: TableLayoutKey = (
+        rev,
+        b.start,
+        b.end,
+        math_font_tenths(avail_width),
+        math_font_tenths(font_size),
+    );
+    if let Some(cached) = cache.borrow().get(&key) {
+        return cached.clone();
+    }
+    let table_text = doc.text_slice(b.start..b.end);
+    let layout =
+        crate::table_layout::compute_table_layout(&table_text, alignments, avail_width, font_size);
+    let mut map = cache.borrow_mut();
+    if map.len() >= 256 {
+        map.clear();
+    }
+    map.insert(key, layout.clone());
+    layout
+}
+
+/// 后台异步解码未缓存图片并执行容量上限裁剪（最多保留 128 项）。
+pub(super) fn spawn_image_requests(
+    view_entity: &Entity<BlockPrototype>,
+    image_requests: Vec<String>,
+    cx: &mut App,
+) {
+    if image_requests.is_empty() {
+        return;
+    }
+    let view = view_entity.read(cx);
+    for key in image_requests {
+        if view.image_loading.borrow_mut().insert(key.clone()) {
+            let bg = cx.background_executor().clone();
+            let view_handle = view_entity.downgrade();
+            cx.spawn(async move |cx| {
+                let decoded = {
+                    let decode_key = key.clone();
+                    bg.spawn(async move { decode_image_bytes(&decode_key) })
+                        .await
+                };
+                let _ = view_handle.update(cx, |view, cx| {
+                    view.image_loading.borrow_mut().remove(&key);
+                    if view.image_cache.len() >= 128 {
+                        view.image_cache.retain(|_, v| v.is_some());
+                        if view.image_cache.len() >= 128 {
+                            view.image_cache.clear();
+                        }
+                    }
+                    view.image_cache.insert(key, decoded);
+                    view.image_version += 1;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+}
+
 pub(super) fn theme_of_window(window: &Window, settings: &UiSettings) -> Theme {
-    theme_for_mode(settings.theme_mode, window.appearance())
+    theme_for_settings(settings, window.appearance())
 }
 
 pub(super) fn is_fence_line(trimmed: &str) -> bool {
     trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+/// 为被折叠或跨行渲染占位的零高逻辑行构造空条目，保证 `entries` 与逻辑行号保持 1:1 下标对应。
+pub(super) fn hidden_line_entry(
+    origin: Point<Pixels>,
+    width: Pixels,
+    font_size: Pixels,
+    line_height: f32,
+) -> LineEntry {
+    LineEntry {
+        wrapped: None,
+        origin,
+        width,
+        font_size,
+        row_h: f32::from(font_size) * line_height.max(1.0) + LINE_GAP,
+        height: px(0.),
+        kind: None,
+        rendered_row: None,
+    }
+}
+
+/// 解析编辑器光标颜色：处于公式块或行内 `$...$` 公式内时改用高对比前景色，避免与蓝色公式源码同色淹没。
+pub(super) fn caret_color_for_offset(
+    theme: &Theme,
+    in_math_block: bool,
+    spans: &[InlineSpan],
+    rel_offset: usize,
+) -> gpui::Rgba {
+    let in_inline_math = in_math_block
+        || spans
+            .iter()
+            .any(|s| s.style.math && rel_offset >= s.range.start && rel_offset <= s.range.end);
+    if in_inline_math {
+        rgb(theme.fg)
+    } else {
+        rgb(theme.blue)
+    }
 }
 
 /// 代码块顶部标题栏与复制按钮布局描述符（编辑器与预览栏共用）。
@@ -826,12 +968,11 @@ pub(super) fn prepaint_table_row(
     base_font: &gpui::Font,
     mono_font: &str,
     font_size: Pixels,
-    dark: bool,
     theme: &Theme,
     active_col: Option<usize>,
     math_cache: &MathCache,
     has_math_renderer: bool,
-    math_requests: &mut Vec<(String, bool, bool)>,
+    math_requests: &mut Vec<MathCacheKey>,
     image_cache: &ImageCache,
     doc_dir: Option<&Path>,
     image_requests: &mut Vec<String>,
@@ -920,7 +1061,7 @@ pub(super) fn prepaint_table_row(
                     0,
                     cell_font_size,
                     &cell_font,
-                    dark,
+                    theme.fg,
                     math_cache,
                     has_math_renderer,
                     math_requests,
@@ -1136,6 +1277,7 @@ pub(super) fn item_prefix(kind: &Option<BlockKind>, is_first_line: bool) -> Stri
             marker: nmd_core::ListMarker::Task { .. },
             ..
         }) => String::new(),
+        Some(BlockKind::FootnoteDef { label }) => format!("[^{label}]: "),
         _ => String::new(),
     }
 }
@@ -1177,17 +1319,17 @@ pub(super) fn prepaint_math_block_line(
     theme: &Theme,
     base_font: &gpui::Font,
     mono_font: &str,
-    dark: bool,
     formula: &str,
     raw_line: &str,
     is_first: bool,
     math_cache: &MathCache,
     has_renderer: bool,
-    math_requests: &mut Vec<(String, bool, bool)>,
+    math_requests: &mut Vec<MathCacheKey>,
     images: &mut Vec<PaintedImage>,
 ) -> LineEntry {
     let kind = Some(BlockKind::MathBlock);
-    match math_cache.get(&(formula.to_string(), dark, false)) {
+    let key = math_cache_key(formula, theme.fg, font_size, false);
+    match math_cache.get(&key) {
         Some(Some((img, pw, ph))) => {
             if is_first {
                 let avail = (f32::from(bounds.size.width) - 32.0).max(60.0);
@@ -1206,7 +1348,7 @@ pub(super) fn prepaint_math_block_line(
                     width: disp_w,
                     font_size,
                     row_h,
-                    height: disp_h,
+                    height: px(line_h.max(f32::from(disp_h))),
                     kind,
                     rendered_row: None,
                 };
@@ -1223,7 +1365,7 @@ pub(super) fn prepaint_math_block_line(
             };
         }
         None if has_renderer && !formula.is_empty() && is_first => {
-            math_requests.push((formula.to_string(), dark, false));
+            math_requests.push(key);
         }
         _ => {}
     }
@@ -1246,11 +1388,10 @@ pub(super) fn prepaint_math_block_line(
     }
 }
 
-/// 在后台线程池异步光栅化未缓存的块级/行内公式。
+/// 在后台线程池异步光栅化未缓存的块级/行内公式，并限制缓存条目上限防长期编辑膨胀。
 pub(super) fn spawn_math_requests(
     view_entity: &Entity<BlockPrototype>,
-    requests: Vec<(String, bool, bool)>,
-    base_size: f32,
+    requests: Vec<MathCacheKey>,
     cx: &mut App,
 ) {
     if requests.is_empty() {
@@ -1264,20 +1405,27 @@ pub(super) fn spawn_math_requests(
         r
     };
     let view = view_entity.read(cx);
-    for (formula, dark, is_inline) in requests {
-        let key = (formula.clone(), dark, is_inline);
+    for key in requests {
         if view.math_loading.borrow_mut().insert(key.clone()) {
             let bg = cx.background_executor().clone();
             let view_handle = view_entity.downgrade();
             let renderer = renderer.clone();
+            let (formula, fg_rgb, font_tenths, is_inline) = key.clone();
+            let font_size = (font_tenths as f32) / 10.0;
             cx.spawn(async move |cx| {
                 let decoded = {
                     let f = formula.clone();
-                    bg.spawn(async move { renderer(&f, dark, base_size, is_inline) })
+                    bg.spawn(async move { renderer(&f, fg_rgb, font_size, is_inline) })
                         .await
                 };
                 let _ = view_handle.update(cx, |view, cx| {
                     view.math_loading.borrow_mut().remove(&key);
+                    if view.math_cache.len() >= 512 {
+                        view.math_cache.retain(|_, v| v.is_some());
+                        if view.math_cache.len() >= 512 {
+                            view.math_cache.clear();
+                        }
+                    }
                     view.math_cache.insert(key, decoded);
                     view.image_version += 1;
                     cx.notify();
@@ -1323,12 +1471,12 @@ pub(super) fn build_math_preview_card(
     avail_w: f32,
     formula: &str,
     is_inline: bool,
-    dark: bool,
+    font_size: Pixels,
     theme: &Theme,
     base_font: &gpui::Font,
     math_cache: &MathCache,
     has_renderer: bool,
-    math_requests: &mut Vec<(String, bool, bool)>,
+    math_requests: &mut Vec<MathCacheKey>,
     window: &mut Window,
 ) -> Option<MathPreviewCard> {
     let trimmed = formula.trim();
@@ -1336,7 +1484,7 @@ pub(super) fn build_math_preview_card(
         return None;
     }
 
-    let key = (trimmed.to_string(), dark, is_inline);
+    let key = math_cache_key(trimmed, theme.fg, font_size, is_inline);
     let label_text = if is_inline {
         "行内公式预览"
     } else {
@@ -1506,10 +1654,10 @@ pub(super) fn prepare_rendered_line_with_inline_math(
     prefix_len: usize,
     font_size: Pixels,
     font: &gpui::Font,
-    dark: bool,
+    math_fg: u32,
     math_cache: &MathCache,
     has_math_renderer: bool,
-    math_requests: &mut Vec<(String, bool, bool)>,
+    math_requests: &mut Vec<MathCacheKey>,
     window: &mut Window,
 ) -> PreparedInlineMathLine {
     if line_maths.is_empty() && line_images.is_empty() {
@@ -1522,15 +1670,19 @@ pub(super) fn prepare_rendered_line_with_inline_math(
         };
     }
 
-    // 公式与图片按渲染字节起点合并遍历（两类区间互不重叠，各自有序）
-    let mut order: Vec<(usize, bool)> = line_maths
+    // 公式与图片按渲染字节起点合并遍历（携带原序列下标，彻底避免迭代器失配 panic）
+    let mut order: Vec<(usize, bool, usize)> = line_maths
         .iter()
-        .map(|(r, _)| (r.start, true))
-        .chain(line_images.iter().map(|(r, _)| (r.start, false)))
+        .enumerate()
+        .map(|(i, (r, _))| (r.start, true, i))
+        .chain(
+            line_images
+                .iter()
+                .enumerate()
+                .map(|(i, (r, _))| (r.start, false, i)),
+        )
         .collect();
-    order.sort_by_key(|&(start, _)| start);
-    let mut maths = line_maths.iter();
-    let mut images = line_images.iter();
+    order.sort_by_key(|&(start, _, _)| start);
 
     let mut nbsp_w_cache: Option<f32> = None;
     let mut out_text = String::with_capacity(content.len() + 16);
@@ -1540,12 +1692,16 @@ pub(super) fn prepare_rendered_line_with_inline_math(
     let mut placed_images = Vec::new();
     let mut cursor = 0usize;
 
-    for (_, is_math) in order {
+    for (_, is_math, item_idx) in order {
         let (m_range, latex, url) = if is_math {
-            let (r, latex) = maths.next().expect("order 与 maths 序列一致");
+            let Some((r, latex)) = line_maths.get(item_idx) else {
+                continue;
+            };
             (r.clone(), Some(latex.clone()), None)
         } else {
-            let (r, url) = images.next().expect("order 与 images 序列一致");
+            let Some((r, url)) = line_images.get(item_idx) else {
+                continue;
+            };
             (r.clone(), None, Some(url.clone()))
         };
         if m_range.start < cursor || m_range.end > content.len() || m_range.start >= m_range.end {
@@ -1571,18 +1727,19 @@ pub(super) fn prepare_rendered_line_with_inline_math(
         // 图片：同管线，缓存命中替换 alt 文本，未命中/失败保留 alt 并请求后台解码
         let mut replaced: Option<(Arc<gpui::RenderImage>, f32, f32)> = None;
         match (latex.as_deref(), url.as_deref()) {
-            (Some(latex), _) => match math_cache.get(&(latex.to_string(), dark, true)) {
-                Some(Some((img, pw, ph))) => {
-                    replaced = Some((img.clone(), (*pw as f32) * 0.5, (*ph as f32) * 0.5));
-                }
-                _ => {
-                    if !math_cache.contains_key(&(latex.to_string(), dark, true))
-                        && has_math_renderer
-                    {
-                        math_requests.push((latex.to_string(), dark, true));
+            (Some(latex), _) => {
+                let key = math_cache_key(latex, math_fg, font_size, true);
+                match math_cache.get(&key) {
+                    Some(Some((img, pw, ph))) => {
+                        replaced = Some((img.clone(), (*pw as f32) * 0.5, (*ph as f32) * 0.5));
+                    }
+                    _ => {
+                        if !math_cache.contains_key(&key) && has_math_renderer {
+                            math_requests.push(key);
+                        }
                     }
                 }
-            },
+            }
             (_, Some(url)) => {
                 let key = resolve_image_url(url, doc_dir);
                 match image_cache.get(&key) {
@@ -1966,6 +2123,7 @@ pub(super) fn block_indent(kind: Option<&BlockKind>, is_source: bool, quote_dept
         Some(BlockKind::Quote) => 20. + (quote_depth.saturating_sub(1) as f32) * 14.,
         Some(BlockKind::CodeBlock { .. }) => 16.,
         Some(BlockKind::MathBlock) => 16.,
+        Some(BlockKind::HtmlBlock) | Some(BlockKind::FootnoteDef { .. }) => 12.,
         // 渲染态任务行文字要给勾选框让位
         Some(BlockKind::ListItem {
             marker: nmd_core::ListMarker::Task { .. },
@@ -2013,6 +2171,17 @@ pub(super) fn line_visual(
             font.style = gpui::FontStyle::Italic;
             (font, rgb(theme.blue).into(), 16.)
         }
+        Some(BlockKind::HtmlBlock) => {
+            let mut font = base_font;
+            font.family = mono_font.to_string().into();
+            (font, rgb(theme.muted).into(), 12.)
+        }
+        Some(BlockKind::LinkDef) => {
+            let mut font = base_font;
+            font.family = mono_font.to_string().into();
+            (font, rgb(theme.muted).into(), 0.)
+        }
+        Some(BlockKind::FootnoteDef { .. }) => (base_font, rgb(theme.muted).into(), 12.),
         Some(BlockKind::ListItem {
             marker: nmd_core::ListMarker::Task { .. },
             depth,
