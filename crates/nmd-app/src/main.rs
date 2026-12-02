@@ -19,8 +19,8 @@ use export_ai::{
     ai_continue_handler, ai_custom_handler, ai_polish_handler, export_docx, export_html, export_pdf,
 };
 use file_ops::{
-    autosave_now, new_document, open_document, open_folder, open_paths_async, open_wiki_link,
-    open_workspace_dir, persist_session_sync, prompt_save_as, refresh_recents,
+    autosave_now, insert_local_image, new_document, open_document, open_folder, open_paths_async,
+    open_wiki_link, open_workspace_dir, persist_session_sync, prompt_save_as, refresh_recents,
     reload_active_document, restore_session_async, save_document, start_workspace_and_file_watcher,
 };
 use nmd_export::{export, pdf};
@@ -41,10 +41,11 @@ use nmd_ui::block_prototype::{
     Heading1 as BlockHeading1, Heading2 as BlockHeading2, Heading3 as BlockHeading3,
     Heading4 as BlockHeading4, Heading5 as BlockHeading5, Heading6 as BlockHeading6,
     Home as BlockHome, Indent as BlockIndent, InsertCodeBlock as BlockInsertCodeBlock,
-    InsertLink as BlockInsertLink, Left as BlockLeft, MoveLineDown as BlockMoveLineDown,
-    MoveLineUp as BlockMoveLineUp, New as BlockNew, NextTab as BlockNextTab, Open as BlockOpen,
-    OpenFolder as BlockOpenFolder, OpenSettings as BlockOpenSettings, Outdent as BlockOutdent,
-    PageDown as BlockPageDown, PageUp as BlockPageUp, Paste as BlockPaste, PrevTab as BlockPrevTab,
+    InsertLink as BlockInsertLink, InsertMathBlock as BlockInsertMathBlock, Left as BlockLeft,
+    MoveLineDown as BlockMoveLineDown, MoveLineUp as BlockMoveLineUp, New as BlockNew,
+    NextTab as BlockNextTab, Open as BlockOpen, OpenFolder as BlockOpenFolder,
+    OpenSettings as BlockOpenSettings, Outdent as BlockOutdent, PageDown as BlockPageDown,
+    PageUp as BlockPageUp, Paste as BlockPaste, PrevTab as BlockPrevTab,
     QuickOpen as BlockQuickOpen, Redo as BlockRedo, Right as BlockRight, Save as BlockSave,
     SaveAs as BlockSaveAs, SearchClose as BlockSearchClose, SearchNext as BlockSearchNext,
     SearchOpen as BlockSearchOpen, SearchPrev as BlockSearchPrev, SelectAll as BlockSelectAll,
@@ -54,12 +55,12 @@ use nmd_ui::block_prototype::{
     SelectWordLeft as BlockSelectWordLeft, SelectWordRight as BlockSelectWordRight,
     ToggleBold as BlockToggleBold, ToggleBulletList as BlockToggleBulletList,
     ToggleHighlight as BlockToggleHighlight, ToggleInlineCode as BlockToggleInlineCode,
-    ToggleItalic as BlockToggleItalic, ToggleOrderedList as BlockToggleOrderedList,
-    TogglePerf as BlockTogglePerf, TogglePreview as BlockTogglePreview,
-    ToggleQuote as BlockToggleQuote, ToggleSidebar as BlockToggleSidebar,
-    ToggleSourceMode as BlockToggleSourceMode, ToggleStrikethrough as BlockToggleStrikethrough,
-    ToggleTaskList as BlockToggleTaskList, Undo as BlockUndo, Up as BlockUp,
-    WordLeft as BlockWordLeft, WordRight as BlockWordRight,
+    ToggleInlineMath as BlockToggleInlineMath, ToggleItalic as BlockToggleItalic,
+    ToggleOrderedList as BlockToggleOrderedList, TogglePerf as BlockTogglePerf,
+    TogglePreview as BlockTogglePreview, ToggleQuote as BlockToggleQuote,
+    ToggleSidebar as BlockToggleSidebar, ToggleSourceMode as BlockToggleSourceMode,
+    ToggleStrikethrough as BlockToggleStrikethrough, ToggleTaskList as BlockToggleTaskList,
+    Undo as BlockUndo, Up as BlockUp, WordLeft as BlockWordLeft, WordRight as BlockWordRight,
     WorkspaceSearchOpen as BlockWorkspaceSearchOpen,
 };
 use nmd_ui::settings_window;
@@ -252,7 +253,7 @@ fn main() {
                 }
                 EditorEvent::SearchQuerySubmitted(query) => {
                     // 查询历史持久化（视图侧已入会话历史，这里只落盘）
-                    if let Err(err) = storage::push_search_history(&query) {
+                    if let Err(err) = storage::push_search_history(query) {
                         eprintln!("保存搜索历史失败：{err}");
                     }
                 }
@@ -261,6 +262,13 @@ fn main() {
                         open_wiki_link(&root, target, cx);
                     } else {
                         cx.open_url(url);
+                    }
+                }
+                EditorEvent::InsertImageRequested => insert_local_image(&root, cx),
+                EditorEvent::RevealPath(path) => {
+                    if let Err(err) = nmd_platform::reveal_in_file_manager(path) {
+                        let msg = format!("无法打开系统文件管理器：{err}");
+                        root.update(cx, |view, cx| view.set_note(Some(msg), cx));
                     }
                 }
                 EditorEvent::ReloadRequested => {
@@ -307,13 +315,14 @@ fn main() {
                 EditorEvent::ExportHtmlCustom {
                     include_toc,
                     light_only,
+                    custom_css,
                 } => export_html(
                     &root,
                     cx,
                     export::HtmlExportOptions {
                         include_toc: *include_toc,
                         light_only: *light_only,
-                        custom_css: String::new(),
+                        custom_css: custom_css.clone(),
                     },
                 ),
                 EditorEvent::ExportPdf => export_pdf(&root, cx, pdf::PdfExportOptions::default()),
@@ -361,11 +370,11 @@ fn main() {
             root.update(cx, |view, cx| {
                 view.set_settings(startup_settings.to_ui(), cx);
                 view.set_search_history(storage::load_search_history());
-                view.set_math_renderer(std::sync::Arc::new(|latex, dark, size, inline| {
+                view.set_math_renderer(std::sync::Arc::new(|latex, fg_rgb, size, inline| {
                     let (bgra, w, h) = if inline {
-                        pdf::render_inline_math_bgra(latex, dark, size)?
+                        pdf::render_inline_math_bgra_colored(latex, fg_rgb, size)?
                     } else {
-                        pdf::render_math_block_bgra(latex, dark, size)?
+                        pdf::render_math_block_bgra_colored(latex, fg_rgb, size)?
                     };
                     let rgba = image::RgbaImage::from_raw(w, h, bgra)?;
                     let frame = image::Frame::new(rgba);
@@ -475,6 +484,12 @@ fn editor_keymap() -> Vec<KeyBinding> {
             BlockInsertCodeBlock,
             Some("BlockEditor"),
         ),
+        KeyBinding::new(
+            "secondary-shift-m",
+            BlockInsertMathBlock,
+            Some("BlockEditor"),
+        ),
+        KeyBinding::new("alt-m", BlockToggleInlineMath, Some("BlockEditor")),
         KeyBinding::new(
             "secondary-shift-8",
             BlockToggleBulletList,

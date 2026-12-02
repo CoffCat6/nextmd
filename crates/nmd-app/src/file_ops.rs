@@ -121,6 +121,7 @@ pub(crate) fn prompt_save_as(root: &Entity<BlockPrototype>, cx: &mut App) {
                 eprintln!("保存失败：{err}");
                 let _ = root.update(cx, |view, cx| {
                     view.set_note(Some(format!("保存失败：{err}")), cx);
+                    view.on_save_as_finished(false, cx);
                 });
                 return;
             }
@@ -130,11 +131,55 @@ pub(crate) fn prompt_save_as(root: &Entity<BlockPrototype>, cx: &mut App) {
             if let Err(err) = root.update(cx, |view, cx| {
                 view.apply_saved_migration(path, &migrated, cx);
                 view.set_note(None, cx);
+                view.on_save_as_finished(true, cx);
             }) {
                 eprintln!("保存后更新视图失败：{err}");
             }
             let recents = storage::load_recents();
             let _ = root.update(cx, |view, cx| view.set_recents(recents, cx));
+        } else {
+            let _ = root.update(cx, |view, cx| view.on_save_as_finished(false, cx));
+        }
+    })
+    .detach();
+}
+
+/// 选择本地图片文件并导入文档 `assets/` 后插入 Markdown 语法。
+pub(crate) fn insert_local_image(root: &Entity<BlockPrototype>, cx: &mut App) {
+    let root = root.clone();
+    let receiver = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("选择要插入的图片".into()),
+    });
+    cx.spawn(async move |cx| {
+        let Some(src) = receiver
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .and_then(|paths| paths.into_iter().next())
+        else {
+            return;
+        };
+        let doc_path = root
+            .update(cx, |view, _| view.path().map(Path::to_path_buf))
+            .ok()
+            .flatten();
+        let copied = cx
+            .background_executor()
+            .spawn(async move { storage::copy_image_into_assets(doc_path.as_deref(), &src) })
+            .await;
+        match copied {
+            Ok((alt, url)) => {
+                let _ = root.update(cx, |view, cx| view.insert_image_markdown(&alt, &url, cx));
+            }
+            Err(err) => {
+                let _ = root.update(cx, |view, cx| {
+                    view.set_note(Some(format!("导入图片失败：{err}")), cx);
+                });
+            }
         }
     })
     .detach();
@@ -674,7 +719,9 @@ pub(crate) fn build_session_state(
             SidebarTab::Outline => "outline".to_string(),
         },
         preview_mode: snap.preview_mode,
+        source_mode: snap.source_mode,
         expanded_folders: snap.expanded_folders,
+        collapsed_headings: snap.collapsed_headings,
         window_width,
         window_height,
         window_x,
@@ -748,7 +795,9 @@ pub(crate) fn restore_session_async(
                         _ => SidebarTab::Files,
                     },
                     preview_mode: session.preview_mode,
+                    source_mode: session.source_mode,
                     expanded_folders: session.expanded_folders,
+                    collapsed_headings: session.collapsed_headings,
                 };
                 (ui_snap, ws_files)
             })

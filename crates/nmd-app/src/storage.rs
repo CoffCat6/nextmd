@@ -12,6 +12,9 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use serde::{Deserialize, Serialize};
 
@@ -43,13 +46,23 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "nextmd".into());
-    let tmp = parent.join(format!(".{stem}.nextmd-tmp"));
-    {
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{stem}.{}.{seq}.nextmd-tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    rename_over(&tmp, path)
+    if let Err(err) = rename_over(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// rename 覆盖目标；Windows 分支带共享冲突退避重试（方案 §3.1 D4）。
@@ -222,7 +235,11 @@ pub struct SessionState {
     pub sidebar_open: bool,
     pub sidebar_tab: String,
     pub preview_mode: bool,
+    #[serde(default)]
+    pub source_mode: bool,
     pub expanded_folders: Vec<PathBuf>,
+    #[serde(default)]
+    pub collapsed_headings: Vec<usize>,
     pub window_width: f32,
     pub window_height: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -240,7 +257,9 @@ impl Default for SessionState {
             sidebar_open: false,
             sidebar_tab: "files".to_string(),
             preview_mode: false,
+            source_mode: false,
             expanded_folders: Vec::new(),
+            collapsed_headings: Vec::new(),
             window_width: 960.0,
             window_height: 600.0,
             window_x: None,
@@ -439,6 +458,52 @@ fn pick_unique_asset_name(dir: &Path, filename: &str) -> String {
     }
 }
 
+/// 将用户选择的本地图片导入当前文档资产目录，返回 `(alt 文本, Markdown 图片 URL)`：
+/// - 若图片已位于当前文档目录内，直接返回相对路径；
+/// - 有路径文档复制到 `<doc_dir>/assets/` 并返回 `assets/<filename>`；
+/// - 未命名文档先复制到 `<temp>/nextmd-assets/`，首次保存时由 `migrate_temp_assets` 自动迁移。
+pub fn copy_image_into_assets(
+    doc_path: Option<&Path>,
+    src: &Path,
+) -> std::io::Result<(String, String)> {
+    copy_image_into_assets_with_temp_root(&std::env::temp_dir(), doc_path, src)
+}
+
+fn copy_image_into_assets_with_temp_root(
+    temp_root: &Path,
+    doc_path: Option<&Path>,
+    src: &Path,
+) -> std::io::Result<(String, String)> {
+    let alt = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "图片".to_string());
+    let filename = src
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image.png".to_string());
+    if let Some(doc) = doc_path
+        && let Some(doc_dir) = doc.parent()
+    {
+        if let Ok(rel) = src.strip_prefix(doc_dir) {
+            return Ok((alt, rel.to_string_lossy().replace('\\', "/")));
+        }
+        let target_dir = doc_dir.join("assets");
+        fs::create_dir_all(&target_dir)?;
+        let dest_name = pick_unique_asset_name(&target_dir, &filename);
+        let dest = target_dir.join(&dest_name);
+        fs::copy(src, &dest)?;
+        return Ok((alt, format!("assets/{dest_name}")));
+    }
+    let temp_assets = temp_root.join("nextmd-assets");
+    fs::create_dir_all(&temp_assets)?;
+    let dest_name = pick_unique_asset_name(&temp_assets, &filename);
+    let dest = temp_assets.join(&dest_name);
+    fs::copy(src, &dest)?;
+    Ok((alt, dest.to_string_lossy().into_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,7 +640,9 @@ mod tests {
             sidebar_open: true,
             sidebar_tab: "outline".into(),
             preview_mode: true,
+            source_mode: true,
             expanded_folders: vec![PathBuf::from("/tmp/notes/sub")],
+            collapsed_headings: vec![12, 88],
             window_width: 1280.0,
             window_height: 800.0,
             window_x: Some(100.0),
@@ -598,5 +665,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(weird.sanitized_window_geometry(), (600.0, 600.0, None));
+    }
+
+    #[test]
+    fn copy_image_into_assets_handles_doc_relative_and_temp() {
+        let root = temp_dir("copy-img");
+        let src = root.join("photo.png");
+        fs::write(&src, b"pngdata").unwrap();
+        let doc_dir = root.join("notes");
+        fs::create_dir_all(&doc_dir).unwrap();
+        let doc_path = doc_dir.join("readme.md");
+
+        let (alt, url) =
+            copy_image_into_assets_with_temp_root(&root, Some(&doc_path), &src).unwrap();
+        assert_eq!(alt, "photo");
+        assert_eq!(url, "assets/photo.png");
+        assert!(doc_dir.join("assets").join("photo.png").exists());
+
+        // 已位于文档目录内直接复用相对路径
+        let inside = doc_dir.join("assets").join("photo.png");
+        let (_, rel_url) =
+            copy_image_into_assets_with_temp_root(&root, Some(&doc_path), &inside).unwrap();
+        assert_eq!(rel_url, "assets/photo.png");
+
+        // 未命名文档落入 temp/nextmd-assets 并可被后续迁移接管
+        let (_, tmp_url) = copy_image_into_assets_with_temp_root(&root, None, &src).unwrap();
+        assert!(tmp_url.contains("nextmd-assets"));
     }
 }
