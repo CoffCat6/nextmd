@@ -13,6 +13,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# publish 需要 contents: write 才能创建 Release 并自动生成 release notes；
+# 仓库默认 token 只读，不声明会报 "Resource not accessible by integration"。
+permissions:
+  contents: write
+
 jobs:
   # 前置门禁：tag 必须与 workspace 版本一致，否则产物版本号与 tag 不符
   # （打包脚本都从 Cargo.toml 读版本，tag 只用于命名 Release）。
@@ -179,20 +184,45 @@ jobs:
           check '*-windows-x64.zip'
           [ "$fail" = 0 ] || exit 1
 
+      - name: Extract changelog section
+        id: notes
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.guard.outputs.version }}"
+          # 取 CHANGELOG 中 "## [x.y.z]" 到下一个 "## [" 之间的内容
+          awk -v ver="$VERSION" '
+            index($0, "## [" ver "]")==1 { on=1; next }
+            on && index($0, "## [")==1 { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md 中找不到 $VERSION 的条目"
+            exit 1
+          fi
+          {
+            echo "> [!WARNING]"
+            echo "> 本版产物**未做代码签名**：macOS 首次打开需右键「打开」或"
+            echo "> \`xattr -dr com.apple.quarantine NextMD.app\`；Windows 会触发 SmartScreen"
+            echo "> 提示（「更多信息」→「仍要运行」）。签名与公证见"
+            echo "> [docs/跨平台适配方案.md](docs/跨平台适配方案.md) §6 决策点 2。"
+            echo ""
+            echo "| 平台 | 产物 | 安装 |"
+            echo "|---|---|---|"
+            echo "| Linux (Debian/Ubuntu) | \`nextmd_${VERSION}-1_amd64.deb\` | \`sudo apt install ./nextmd_*.deb\` |"
+            echo "| Linux (Fedora/RHEL) | \`nextmd-${VERSION}-1.x86_64.rpm\` | \`sudo dnf install ./nextmd-*.rpm\` |"
+            echo "| Linux (通用) | \`nextmd-${VERSION}-x86_64.AppImage\` | \`chmod +x\` 后直接运行 |"
+            echo "| macOS (Universal) | \`nextmd-${VERSION}-macos-universal.zip\` | 解压后拖入「应用程序」|"
+            echo "| Windows (x64) | \`nextmd-${VERSION}-windows-x64.zip\` | 解压即用（便携版）|"
+            echo ""
+            cat notes.md
+          } > release-body.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          generate_release_notes: true
+          # 手写 body 会覆盖自动生成的 notes，因此这里用 CHANGELOG 对应章节
+          # 拼接安装说明，语义可控且与仓库文档一致。
+          body_path: release-body.md
           fail_on_unmatched_files: true
-          # 未签名的三平台产物：在 Release 说明里明示，避免用户误判为损坏
-          body: |
-            > [!WARNING]
-            > 本版产物**未做代码签名**：macOS 首次打开需右键「打开」或
-            > `xattr -dr com.apple.quarantine NextMD.app`；Windows 会触发 SmartScreen
-            > 提示（「更多信息」→「仍要运行」）。签名与公证见
-            > [docs/跨平台适配方案.md](docs/跨平台适配方案.md) §6 决策点 2。
-
-            安装方式：deb `sudo apt install ./nextmd_*.deb` · rpm `sudo dnf install ./nextmd-*.rpm` ·
-            AppImage `chmod +x` 后直接运行 · macOS/Windows 解压即用。
 
