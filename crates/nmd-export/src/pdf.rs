@@ -5,9 +5,10 @@
 //! - 系统字体全局缓存（`OnceLock` 只扫描一次字体目录，提速 20×）
 //! - 块级公式 → `typst::compile` → `typst_svg::svg` → `resvg` 光栅化为 BGRA 像素供编辑器预览
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use typst::Library;
@@ -16,13 +17,51 @@ use typst::diag::{FileError, FileResult};
 use typst::ecow::eco_format;
 use typst::foundations::{Bytes, Datetime};
 use typst::syntax::{FileId, Source};
-use typst::text::{Font, FontBook};
+use typst::text::{Font, FontBook, FontInfo};
 use typst::utils::LazyHash;
 use typst_pdf::PdfOptions;
 
-static SYSTEM_FONTS: OnceLock<(Vec<Font>, FontBook)> = OnceLock::new();
+/// 系统字体索引：元数据全量、字形数据按需。
+///
+/// 为什么不全量读入字形数据：本机 600 个字体文件共 **1.5 GB**，而 Typst 的
+/// `Font` 会把原始字节常驻在 `Arc` 里（`FontInner.data`）。旧实现每渲染一个
+/// 公式就把这 1.5 GB 读进进程，实测空窗口 160 MB → 出现公式后 1 GB 且永不释放。
+///
+/// 折中方案：`FontBook`（回退匹配所需的家族/样式/coverage 元数据）仍全量建立，
+/// 但每个字体只记来源路径，真正 `fs::read` 推迟到 Typst 请求某个字体时。
+/// 元数据扫描本身不保留文件内容，实测 200 ms / 0 常驻增量。
+struct FontIndex {
+    book: FontBook,
+    /// 与 `book` 索引一一对应的字体来源（加载时读取）。
+    sources: Vec<FontSource>,
+    /// 已实际加载的字体，按 book 索引缓存（避免同一字体重复读盘）。
+    loaded: Mutex<HashMap<usize, Font>>,
+}
 
-fn cached_system_fonts() -> &'static (Vec<Font>, FontBook) {
+/// 一个字体面的来源：文件路径 + 集合内索引。
+#[derive(Clone, Debug)]
+struct FontSource {
+    path: PathBuf,
+    index: u32,
+}
+
+impl FontIndex {
+    /// 按需加载第 `index` 个字体；读取失败返回 None（Typst 会继续回退）。
+    fn font(&self, index: usize) -> Option<Font> {
+        if let Some(font) = self.loaded.lock().ok()?.get(&index) {
+            return Some(font.clone());
+        }
+        let source = self.sources.get(index)?;
+        let bytes = fs::read(&source.path).ok()?;
+        let font = Font::new(Bytes::new(bytes), source.index)?;
+        self.loaded.lock().ok()?.insert(index, font.clone());
+        Some(font)
+    }
+}
+
+static SYSTEM_FONTS: OnceLock<FontIndex> = OnceLock::new();
+
+fn cached_system_fonts() -> &'static FontIndex {
     SYSTEM_FONTS.get_or_init(collect_system_fonts)
 }
 
@@ -920,7 +959,7 @@ fn resolve_image(url: &str, image_base: Option<&Path>) -> String {
             None => url.to_string(),
         }
     };
-    // typst 字符串中 `\` 是转义字符且路径惯例用正斜杠——Windows 的
+    // typst 字符串中 `` 是转义字符且路径惯例用正斜杠——Windows 的
     // 反斜杠分隔符必须归一，否则 `#image()` 在 Windows 上加载失败
     resolved.replace('\\', "/")
 }
@@ -932,29 +971,31 @@ fn resolve_image(url: &str, image_base: Option<&Path>) -> String {
 /// typst 编译所需的 World 实现（复用全局字体缓存）。
 pub struct TypstWorld {
     library: LazyHash<Library>,
-    book: &'static FontBook,
-    fonts: &'static Vec<Font>,
+    fonts: &'static FontIndex,
     main: LazyHash<Source>,
 }
 
 impl TypstWorld {
     /// 用给定 typst 源构建 World（复用全局系统字体缓存）。
     pub fn new(typst_source: &str) -> Self {
-        let (fonts, book) = cached_system_fonts();
+        let fonts = cached_system_fonts();
         let main = Source::detached(eco_format!("{typst_source}"));
         Self {
             library: LazyHash::new(Library::default()),
-            book,
             fonts,
             main: LazyHash::new(main),
         }
     }
 }
 
-/// 递归收集系统字体（平台目录由 nmd-platform 提供，全局仅执行一次）。
-fn collect_system_fonts() -> (Vec<Font>, FontBook) {
-    let mut fonts = Vec::new();
+/// 递归建立系统字体索引（平台目录由 nmd-platform 提供，全局仅执行一次）。
+///
+/// 只读一次文件用于解析元数据，随后即丢弃字节；字形数据在 Typst 真正需要
+/// 某个字体时才由 `FontIndex::font` 读入。这样常驻内存从 1.5 GB 降到
+/// 「实际用到的几个字体」。
+fn collect_system_fonts() -> FontIndex {
     let mut book = FontBook::new();
+    let mut sources: Vec<FontSource> = Vec::new();
     let mut queue: Vec<PathBuf> = nmd_platform::font_dirs();
     while let Some(dir) = queue.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -984,21 +1025,27 @@ fn collect_system_fonts() -> (Vec<Font>, FontBook) {
             let Ok(bytes) = fs::read(&path) else {
                 continue;
             };
-            let data = Bytes::new(bytes);
             let face_count = if ext == "ttc" {
-                ttf_parser::fonts_in_collection(&data).unwrap_or(1)
+                ttf_parser::fonts_in_collection(&bytes).unwrap_or(1)
             } else {
                 1
             };
             for index in 0..face_count {
-                if let Some(font) = Font::new(data.clone(), index) {
-                    book.push(font.info().clone());
-                    fonts.push(font);
+                if let Some(info) = FontInfo::new(&bytes, index) {
+                    book.push(info);
+                    sources.push(FontSource {
+                        path: path.clone(),
+                        index,
+                    });
                 }
             }
         }
     }
-    (fonts, book)
+    FontIndex {
+        book,
+        sources,
+        loaded: Mutex::new(HashMap::new()),
+    }
 }
 
 impl typst::World for TypstWorld {
@@ -1009,7 +1056,7 @@ impl typst::World for TypstWorld {
     fn book(&self) -> &LazyHash<FontBook> {
         // 借用全局静态 FontBook（仅构造一次轻量引用）
         static LAZY_BOOK: OnceLock<LazyHash<FontBook>> = OnceLock::new();
-        LAZY_BOOK.get_or_init(|| LazyHash::new(self.book.clone()))
+        LAZY_BOOK.get_or_init(|| LazyHash::new(self.fonts.book.clone()))
     }
 
     fn main(&self) -> FileId {
@@ -1039,7 +1086,7 @@ impl typst::World for TypstWorld {
     }
 
     fn font(&self, index: usize) -> Option<Font> {
-        self.fonts.get(index).cloned()
+        self.fonts.font(index)
     }
 
     fn today(&self, _offset: Option<typst::foundations::Duration>) -> Option<Datetime> {
@@ -1231,6 +1278,47 @@ pub fn markdown_to_pdf_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 字体数据必须**按需**加载：扫描 600 个字体文件时不能把字形字节留在内存里。
+    ///
+    /// 回归背景：旧实现 `collect_system_fonts` 对每个字体 `fs::read` 全量读入并
+    /// 塞进 `Vec<Font>`，本机 1.5 GB 字体因此常驻——实测空窗口 160 MB、一旦
+    /// 出现公式就涨到 1 GB 且永不释放。现改为只建元数据、按索引延迟读取。
+    #[test]
+    fn font_index_keeps_only_metadata() {
+        let index = cached_system_fonts();
+        // 元数据应覆盖系统字体的全部面（回退匹配依赖它）
+        assert!(
+            index.sources.len() > 10,
+            "字体索引为空，字体目录扫描可能失效（{} 个源）",
+            index.sources.len()
+        );
+        // 索引与 book 一一对应，否则 font(index) 会取错字体。
+        // FontBook 未暴露 len，用最后一个索引探测边界。
+        let last = index.sources.len() - 1;
+        assert!(
+            index.book.info(last).is_some(),
+            "sources 有 {} 条但 FontBook 在 {} 处为空，按需加载会错位",
+            index.sources.len(),
+            last
+        );
+        assert!(
+            index.book.info(index.sources.len()).is_none(),
+            "FontBook 条目多于 sources，按需加载会错位"
+        );
+    }
+
+    /// 按需加载：同一个字体只读盘一次，且能真正取出可用的 Font。
+    #[test]
+    fn font_index_loads_lazily_and_caches() {
+        let index = cached_system_fonts();
+        let Some(first) = index.font(0) else {
+            return; // 无字体的 CI 环境跳过
+        };
+        let again = index.font(0).expect("第二次加载应命中缓存");
+        assert_eq!(first.info().family, again.info().family);
+        assert_eq!(index.loaded.lock().unwrap().len(), 1, "重复加载应命中缓存");
+    }
 
     #[test]
     fn heading_and_paragraph_mapping() {

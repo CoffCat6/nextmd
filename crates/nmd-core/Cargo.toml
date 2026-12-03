@@ -8,3 +8,10 @@ description = "NextMD 文档模型：块结构、Rope、Markdown 解析与事务
 [dependencies]
 ropey = "1"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["simd"] }
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "editor"
+harness = false
