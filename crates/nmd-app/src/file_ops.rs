@@ -28,6 +28,8 @@ pub(crate) fn autosave_now(root: &Entity<BlockPrototype>, cx: &mut App) {
         (content, path)
     });
     let root = root.clone();
+    // 日志用的路径副本：path 会被下面的异步块移走
+    let path_for_log = path.clone();
     cx.spawn(async move |cx| {
         let outcome = cx
             .background_executor()
@@ -65,6 +67,7 @@ pub(crate) fn autosave_now(root: &Entity<BlockPrototype>, cx: &mut App) {
             Ok(()) => view.set_saved(cx),
             Err(err) => {
                 eprintln!("自动保存失败：{err}");
+                crate::crash::note(format!("自动保存失败：{err}（路径 {:?}）", path_for_log));
                 // dirty 保持 true：关闭确认与标签切换仍会拦截，
                 // 用户不会误以为内容已落盘
                 view.set_note(Some(format!("自动保存失败：{err}")), cx);

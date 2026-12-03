@@ -7,6 +7,7 @@
 //! 键位绑定按 key_context 区分（"TextInput" = 沙盒输入框，
 //! "BlockEditor" = 块原型编辑区），同一按键在不同视图派发到各自 action。
 
+mod crash;
 mod export_ai;
 mod file_ops;
 mod ime_sandbox;
@@ -69,6 +70,8 @@ use nmd_ui::settings_window;
 use std::path::PathBuf;
 
 fn main() {
+    // 崩溃记录必须最早安装：启动期的 panic 也要能落盘
+    crash::install();
     Application::new().run(|cx: &mut App| {
         cx.bind_keys(editor_keymap());
 
@@ -166,6 +169,17 @@ fn main() {
                     });
                 })
                 .unwrap();
+
+            // 上次会话若有未处理的崩溃记录，提示用户（读取后即删除，只提示一次）
+            if let Some((summary, _full)) = crash::take_previous_crash() {
+                let log = crash::crash_log_path();
+                root.update(cx, |view, cx| {
+                    view.set_note(
+                        Some(format!("上次运行异常退出：{summary}（详情 {:?}）", log)),
+                        cx,
+                    );
+                });
+            }
 
             // 命令行参数处理（支持从终端直接打开单文件或文件夹，如 `nextmd doc.md` 或 `nextmd .`）
             let cli_target = std::env::args().nth(1).and_then(|arg| {
