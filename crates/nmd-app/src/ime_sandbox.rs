@@ -668,9 +668,11 @@ impl Element for TextElement {
         if let Some(selection) = prepaint.selection.take() {
             window.paint_quad(selection)
         }
-        let line = prepaint.line.take().unwrap();
-        line.paint(bounds.origin, window.line_height(), window, cx)
-            .unwrap();
+        // 取出后仍要留给下方记录 last_layout（点击定位用），
+        // 但绘制失败只影响这一行显示，不该让整个应用崩溃
+        // （主编辑器 editor_element / render_helpers 同样忽略此错误）。
+        let line = prepaint.line.take().expect("prepaint 必定产出 line");
+        let _ = line.paint(bounds.origin, window.line_height(), window, cx);
 
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()
