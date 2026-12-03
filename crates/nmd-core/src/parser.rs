@@ -184,7 +184,10 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
             }
         } else if let Some((marker, depth, _)) = list_item_prefix(line) {
             close_before(&mut blocks, &mut open, line_start);
-            blocks.push((line_start..line_end, BlockKind::ListItem { marker, depth }));
+            // 列表项是**多行开放块**：后续不构成新块的行（普通文本、缩进续行）
+            // 归属于同一项。CommonMark 明确规定 `- foo` + `bar` 与
+            // `- foo` + `  bar` 都是同一项的两行（与 Typora 行为一致）。
+            open = Some((line_start, BlockKind::ListItem { marker, depth }));
         } else if let Some(label) = parse_footnote_def(trimmed, indent) {
             close_before(&mut blocks, &mut open, line_start);
             open = Some((line_start, BlockKind::FootnoteDef { label }));
@@ -243,9 +246,14 @@ fn open_paragraph_or_extend(
     open: &mut Option<(usize, BlockKind)>,
     line_start: usize,
 ) {
+    // 段落与脚注定义可跨行延续；列表项同样延续（多行项），
+    // 这样 `- 第一行` + `  续行` 不会被拆成两个块。
     if !matches!(
         &open,
-        Some((_, BlockKind::Paragraph | BlockKind::FootnoteDef { .. }))
+        Some((
+            _,
+            BlockKind::Paragraph | BlockKind::FootnoteDef { .. } | BlockKind::ListItem { .. }
+        ))
     ) {
         close_before(blocks, open, line_start);
         *open = Some((line_start, BlockKind::Paragraph));
@@ -1056,6 +1064,51 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn list_items_span_multiple_lines() {
+        // CommonMark：`- foo` + `bar` 与 `- foo` + `  bar` 都是同一项的两行。
+        // 此前每行各成一块，续行被拆成独立段落。
+        for text in ["- 第一行\n  续行同项\n- 第二项", "- foo\nbar\n- baz"] {
+            let k = kinds(text);
+            assert!(
+                matches!(k[0], BlockKind::ListItem { .. }),
+                "{text:?} 首块应为列表项"
+            );
+            let blocks = parse_blocks(text);
+            let first_text = &text[blocks[0].0.clone()];
+            assert!(
+                first_text.contains('\n'),
+                "{text:?} 首项应吞并续行，实际是单行 {first_text:?}"
+            );
+            doc_check(text);
+        }
+    }
+
+    #[test]
+    fn block_starting_rules_interrupt_list_items() {
+        // 标题 / 分割线 / 引用 / 围栏都必须打断列表项，而不是被吞成续行。
+        for (text, expected) in [
+            ("- foo\n# bar", BlockKind::Heading { level: 1 }),
+            ("- foo\n> bar", BlockKind::Quote),
+            ("- foo\n---", BlockKind::ThematicBreak),
+            ("- foo\n```\ncode\n```", BlockKind::CodeBlock { info: None }),
+        ] {
+            let k = kinds(text);
+            assert_eq!(k.len(), 2, "{text:?} 应切成两块，实际 {k:?}");
+            assert_eq!(k[1], expected, "{text:?} 的第二块类型不对");
+            doc_check(text);
+        }
+    }
+
+    #[test]
+    fn blank_line_ends_list_item() {
+        // 空行后是不带缩进的普通段落：不能并入上一项。
+        let k = kinds("- foo\n\nbar");
+        assert_eq!(k.len(), 2);
+        assert_eq!(k[1], BlockKind::Paragraph);
+        doc_check("- foo\n\nbar");
     }
 
     #[test]
