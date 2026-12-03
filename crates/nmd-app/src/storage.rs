@@ -119,6 +119,24 @@ pub fn clear_recovery() {
     clear_recovery_in(&cache_dir());
 }
 
+/// 仅当快照属于 `doc_path` 时清除它。
+///
+/// `recovery.md` 是**单槽**（只存最近一次自动保存的文档）。切到另一个标签后，
+/// 槽里可能换成别的文档的未保存内容；此时「当前文档已落盘」不能成为删除理由，
+/// 否则会连带丢掉另一个标签的崩溃保护。
+pub fn clear_recovery_if_doc(doc_path: &Path) {
+    clear_recovery_if_doc_in(&cache_dir(), doc_path);
+}
+
+fn clear_recovery_if_doc_in(dir: &Path, doc_path: &Path) {
+    let Some(recovery) = load_recovery_in(dir) else {
+        return;
+    };
+    if recovery.doc_path.as_deref() == Some(doc_path) {
+        clear_recovery_in(dir);
+    }
+}
+
 fn write_recovery_in(dir: &Path, doc_path: Option<&Path>, content: &str) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let meta = doc_path
@@ -531,6 +549,40 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("tmp"))
             .collect();
         assert!(leftovers.is_empty(), "临时文件残留：{leftovers:?}");
+    }
+
+    /// 单槽语义：只清除属于该文档的快照，别的文档的快照必须保留。
+    ///
+    /// 背景：`recovery.md` 是单一槽位，只存最近一次自动保存的文档。切标签后
+    /// 槽里可能是另一个标签的未保存内容，此时「当前文档已落盘」不能成为删除
+    /// 理由，否则会连带丢掉另一个标签的崩溃保护。
+    #[test]
+    fn clear_recovery_if_doc_only_removes_matching_snapshot() {
+        let dir = std::env::temp_dir().join(format!("nmd-recovery-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc_a = Path::new("/tmp/甲.md");
+        let doc_b = Path::new("/tmp/乙.md");
+
+        // 快照属于甲：清甲应删掉
+        write_recovery_in(&dir, Some(doc_a), "甲的内容").unwrap();
+        clear_recovery_if_doc_in(&dir, doc_a);
+        assert!(load_recovery_in(&dir).is_none(), "属于甲的快照应被清除");
+
+        // 快照属于乙：清甲不该动它
+        write_recovery_in(&dir, Some(doc_b), "乙的内容").unwrap();
+        clear_recovery_if_doc_in(&dir, doc_a);
+        assert!(
+            load_recovery_in(&dir).is_some(),
+            "快照属于乙，清甲时不能连带删除"
+        );
+
+        // 未命名草稿（doc_path 为 None）：同样不应被「清某个文档」误删
+        write_recovery_in(&dir, None, "未命名草稿").unwrap();
+        clear_recovery_if_doc_in(&dir, doc_a);
+        assert!(load_recovery_in(&dir).is_some(), "未命名草稿不能被误删");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

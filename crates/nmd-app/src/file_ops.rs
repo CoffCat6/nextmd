@@ -32,15 +32,28 @@ pub(crate) fn autosave_now(root: &Entity<BlockPrototype>, cx: &mut App) {
         let outcome = cx
             .background_executor()
             .spawn(async move {
-                let _ = storage::write_recovery(path.as_deref(), &content);
-                path.as_deref()
-                    .map(|p| {
-                        // 换行还原（跨平台适配 §3.2）：按磁盘文件既有风格写回
-                        let text =
-                            nmd_core::apply_line_ending(&content, detect_disk_line_ending(p));
-                        storage::save_atomic(p, &text)
-                    })
-                    .unwrap_or(Ok(()))
+                // 有路径：先落盘。落盘成功后磁盘内容即与内存一致，无需再写
+                // recovery——它只在「存在未落盘的改动」时才有意义。
+                //
+                // 旧实现无条件先写 recovery，于是每次键入停顿 800ms 都要多付一次
+                // 完整原子写（create + write + fsync + rename）。连续写作时这是
+                // 每分钟数十次多余 fsync。
+                if let Some(p) = path.as_deref() {
+                    // 换行还原（跨平台适配 §3.2）：按磁盘文件既有风格写回
+                    let text = nmd_core::apply_line_ending(&content, detect_disk_line_ending(p));
+                    let result = storage::save_atomic(p, &text);
+                    if result.is_ok() {
+                        // 已落盘：该文档的快照不再需要。
+                        // 只在快照确实属于这个文档时清理——recovery.md 是单槽，
+                        // 切标签后可能存着另一个标签的未保存内容，不能误删。
+                        storage::clear_recovery_if_doc(p);
+                    }
+                    result
+                } else {
+                    // 未命名文档没有落盘目标，recovery 是唯一的内容保全手段
+                    let _ = storage::write_recovery(None, &content);
+                    Ok(())
+                }
             })
             .await;
         if outcome.is_ok() {
