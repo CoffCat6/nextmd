@@ -41,8 +41,12 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
             .map_or(text.len(), |pos| line_start + pos);
         let line = &text[line_start..line_end];
 
-        // 代码块内：一切行都是内容，只识别匹配的同字符且不少于开启长度的围栏关闭
-        if let Some((_, BlockKind::CodeBlock { .. })) = &open {
+        // 围栏代码块内：一切行都是内容，只识别匹配的同字符且不少于开启长度的围栏关闭。
+        // 注意：缩进代码块（open_fence 为 None）不走这条快速路径——它的续行
+        // 要看缩进，遇到非缩进行就要结束。
+        if open_fence.is_some()
+            && let Some((_, BlockKind::CodeBlock { .. })) = &open
+        {
             if is_closing_fence_matching(line, open_fence) {
                 close_open(&mut blocks, &mut open, line_end);
                 open_fence = None;
@@ -95,16 +99,32 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
         // 只裁行首：行尾空白不能参与分类（"- " 是空列表项，不是 "-"）
         let trimmed = line.trim_start_matches([' ', '\t']);
         let indent = line.len() - trimmed.len();
+        // 缩进按「列」算而非字符数：Tab 推进到下一个 4 的倍数（CommonMark 语义）。
+        let indent_cols = leading_indent_cols(line);
         let can_interrupt_para = !matches!(
             &open,
             Some((_, BlockKind::Paragraph | BlockKind::FootnoteDef { .. }))
         );
 
         if trimmed.is_empty() {
-            // 空行：结束段落等开着的块，自身不产生块
-            close_before(&mut blocks, &mut open, line_start);
+            // 空行：结束段落等开着的块，自身不产生块。
+            // 缩进代码块例外——空行是其内容的一部分，由下面的分支处理。
+            if !matches!(&open, Some((_, BlockKind::CodeBlock { info: None }))) {
+                close_before(&mut blocks, &mut open, line_start);
+            }
         } else if indent >= 4 && matches!(&open, Some((_, BlockKind::FootnoteDef { .. }))) {
             // 脚注定义内的缩进续行归入同一脚注块
+        } else if indent_cols >= 4
+            && (matches!(&open, Some((_, BlockKind::CodeBlock { info: None })))
+                || can_start_indented_code(&open, blocks.last().map(|(_, k)| k)))
+        {
+            // 缩进代码块：4 列及以上缩进即代码（CommonMark 规则）。
+            // 必须排在标题/分割线之前——缩进的 `# foo` 是代码，不是标题。
+            // 已开启则继续并入（不重新 close/open，避免块被切成多段）。
+            if !matches!(&open, Some((_, BlockKind::CodeBlock { info: None }))) {
+                close_before(&mut blocks, &mut open, line_start);
+                open = Some((line_start, BlockKind::CodeBlock { info: None }));
+            }
         } else if let Some(level) = setext_heading_level(trimmed)
             && matches!(&open, Some((_, BlockKind::Paragraph)))
         {
@@ -220,6 +240,37 @@ pub fn block_kind_of(text: &str) -> BlockKind {
         .unwrap_or(BlockKind::Paragraph)
 }
 
+/// 行首缩进的**列数**：空格记 1 列，Tab 推进到下一个 4 的倍数。
+pub fn leading_indent_cols(line: &str) -> usize {
+    let mut cols = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols += 4 - (cols % 4),
+            _ => break,
+        }
+    }
+    cols
+}
+
+/// 缩进代码块能否在当前上下文**开启**。
+///
+/// 段落与列表项内部的缩进是续行/嵌套，不是代码块；其余情况（文档开头、
+/// 空行之后、其他块之后）缩进 4 列即开启代码块。
+fn can_start_indented_code(
+    open: &Option<(usize, BlockKind)>,
+    previous: Option<&BlockKind>,
+) -> bool {
+    let _ = previous;
+    !matches!(
+        open,
+        Some((
+            _,
+            BlockKind::Paragraph | BlockKind::ListItem { .. } | BlockKind::FootnoteDef { .. }
+        ))
+    )
+}
+
 /// 关闭在 end 之前开启的块。
 fn close_open(
     blocks: &mut Vec<(Range<usize>, BlockKind)>,
@@ -248,6 +299,7 @@ fn open_paragraph_or_extend(
 ) {
     // 段落与脚注定义可跨行延续；列表项同样延续（多行项），
     // 这样 `- 第一行` + `  续行` 不会被拆成两个块。
+    // 其余块（含缩进代码块）在此关闭——普通行是段落，不是它们的延续。
     if !matches!(
         &open,
         Some((
@@ -1367,6 +1419,51 @@ mod tests {
     }
 
     #[test]
+    fn indented_code_blocks() {
+        // 4 列缩进即代码；缩进的标题/分割线/HTML 因此不会被误判。
+        assert_eq!(
+            kinds("    a simple\n      more"),
+            vec![BlockKind::CodeBlock { info: None }]
+        );
+        assert_eq!(
+            kinds("    # not a heading"),
+            vec![BlockKind::CodeBlock { info: None }]
+        );
+        assert_eq!(kinds("    ***"), vec![BlockKind::CodeBlock { info: None }]);
+        assert_eq!(
+            kinds("    <div>"),
+            vec![BlockKind::CodeBlock { info: None }]
+        );
+        // Tab 等价 4 列
+        assert_eq!(kinds("\tfoo"), vec![BlockKind::CodeBlock { info: None }]);
+        // 空行是代码内容的一部分
+        assert_eq!(
+            kinds("    foo\n\n    bar"),
+            vec![BlockKind::CodeBlock { info: None }]
+        );
+        doc_check("    foo\n\n    bar");
+    }
+
+    #[test]
+    fn indented_code_ends_at_unindented_line() {
+        assert_eq!(
+            kinds("    code\nparagraph"),
+            vec![BlockKind::CodeBlock { info: None }, BlockKind::Paragraph]
+        );
+        // 段落内部的缩进是续行，不是代码块
+        assert_eq!(kinds("para\n    still para"), vec![BlockKind::Paragraph]);
+        // 列表项内部的缩进是项内容
+        assert_eq!(
+            kinds("- item\n    content"),
+            vec![BlockKind::ListItem {
+                marker: ListMarker::Bullet('-'),
+                depth: 0,
+            }]
+        );
+        doc_check("- item\n    content");
+    }
+
+    #[test]
     fn fenced_code_longer_fence_and_char_mismatch() {
         let nested_md = "````markdown\n```rust\nlet x = 1;\n```\n~~~~\n````\n\n后文";
         assert_eq!(
@@ -1385,14 +1482,20 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert!(is_code_block_closed(tilde_fence));
 
-        // 缩进 >= 4 个空格的围栏既不能开启也不能闭合代码块
+        // 缩进 >= 4 个空格的围栏既不能开启也不能闭合代码块。
+        // 缩进 4 列的那一行本身就是**缩进代码块**（CommonMark 语义，
+        // 已用 pulldown 核对：Code(Indented) | P | Code(Fenced)）。
         let indented_fence = "    ```rust\n正文\n\n````\n    ````\n结尾\n````";
         let blocks2 = parse_blocks(indented_fence);
         assert_eq!(
             kinds(indented_fence),
-            vec![BlockKind::Paragraph, BlockKind::CodeBlock { info: None }]
+            vec![
+                BlockKind::CodeBlock { info: None },
+                BlockKind::Paragraph,
+                BlockKind::CodeBlock { info: None },
+            ]
         );
-        assert!(is_code_block_closed(&indented_fence[blocks2[1].0.clone()]));
+        assert!(is_code_block_closed(&indented_fence[blocks2[2].0.clone()]));
         assert!(!is_code_block_closed("````\n    ````"));
     }
 
