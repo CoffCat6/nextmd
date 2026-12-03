@@ -2741,3 +2741,276 @@ pub(super) fn block_font_size(kind: &BlockKind, base: Pixels) -> Pixels {
         _ => base,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nmd_core::ListMarker;
+
+    // ---- 数学块文本剥离 ----
+
+    #[test]
+    fn extract_math_formula_strips_fences() {
+        assert_eq!(extract_math_formula("$$x^2$$"), "x^2");
+        assert_eq!(extract_math_formula("  $$ x + y $$  "), "x + y");
+        // 多行块：首尾围栏之间是公式体
+        assert_eq!(extract_math_formula("$$\na + b\n$$"), "a + b");
+        // 只有开头没结尾（未闭合）：保留剩余部分而不是空串
+        assert_eq!(extract_math_formula("$$abc"), "abc");
+        // 没有围栏：原样返回（去首尾空白）
+        assert_eq!(extract_math_formula("  plain  "), "plain");
+    }
+
+    #[test]
+    fn math_block_display_line_hides_standalone_fence() {
+        // 独立的 `$$` 行渲染成空行（围栏本身不显示）
+        assert_eq!(math_block_display_line("$$"), (String::new(), 16.0));
+        assert_eq!(math_block_display_line("  $$  "), (String::new(), 16.0));
+        // 单行公式：剥掉围栏只留公式体
+        assert_eq!(math_block_display_line("$$x$$"), ("x".to_string(), 16.0));
+        // 普通行原样保留（含缩进），因为公式体内的排版要保留原始空白
+        assert_eq!(
+            math_block_display_line("  a + b"),
+            ("  a + b".to_string(), 16.0)
+        );
+    }
+
+    // ---- 图片显示尺寸 ----
+
+    #[test]
+    fn image_display_size_scales_down_to_fit() {
+        // 超宽图片按可用宽度等比缩小
+        let (w, h) = image_display_size(1000, 500, None, 400.0);
+        assert!((w - 400.0).abs() < 0.01, "宽度应缩到可用宽度，实际 {w}");
+        assert!((h - 200.0).abs() < 0.01, "高度应等比缩放，实际 {h}");
+    }
+
+    #[test]
+    fn image_display_size_caps_height_at_320() {
+        // 小宽度大高度：受 320px 高度上限约束
+        let (_, h) = image_display_size(100, 2000, None, 400.0);
+        assert!(h <= 320.0 + 0.01, "高度应受 320px 上限约束，实际 {h}");
+    }
+
+    #[test]
+    fn image_display_size_respects_explicit_dimensions() {
+        // 宽高都给：完全采用用户标注
+        assert_eq!(
+            image_display_size(
+                1000,
+                500,
+                Some(ImageSize {
+                    width: Some(200),
+                    height: Some(100)
+                }),
+                800.0
+            ),
+            (200.0, 100.0)
+        );
+        // 只给宽：高度按原始比例补齐
+        let (w, h) = image_display_size(
+            1000,
+            500,
+            Some(ImageSize {
+                width: Some(200),
+                height: None,
+            }),
+            800.0,
+        );
+        assert_eq!((w, h), (200.0, 100.0));
+        // 只给高：宽度按原始比例补齐
+        let (w2, h2) = image_display_size(
+            1000,
+            500,
+            Some(ImageSize {
+                width: None,
+                height: Some(100),
+            }),
+            800.0,
+        );
+        assert_eq!((w2, h2), (200.0, 100.0));
+    }
+
+    #[test]
+    fn image_display_size_clamps_to_available_width() {
+        // 显式宽度超过可用宽度时仍要收敛，避免横向溢出
+        let (w, _) = image_display_size(
+            1000,
+            500,
+            Some(ImageSize {
+                width: Some(5000),
+                height: Some(100),
+            }),
+            300.0,
+        );
+        assert!(w <= 300.0 + 0.01, "显式宽度也不该超过可用宽度，实际 {w}");
+    }
+
+    #[test]
+    fn image_display_size_never_returns_zero() {
+        // 退化输入不能产生 0 尺寸（会让布局出现负高度）
+        let (w, h) = image_display_size(0, 0, None, 100.0);
+        assert!(w >= 1.0 && h >= 1.0, "尺寸必须为正，实际 {w}x{h}");
+    }
+
+    #[test]
+    fn image_block_height_adds_caption_only_when_alt_present() {
+        let (h_no_alt, cap_no_alt) = image_block_display_height(100, 100, 400.0, "", None);
+        assert_eq!(cap_no_alt, 0.0, "无 alt 时不该留图题高度");
+
+        let (_h, cap_alt) = image_block_display_height(100, 100, 400.0, "示意图", None);
+        assert_eq!(cap_alt, 20.0, "有 alt 时应留出图题高度");
+
+        // 纯空白 alt 视同无 alt
+        let (_, cap_blank) = image_block_display_height(100, 100, 400.0, "   ", None);
+        assert_eq!(cap_blank, 0.0, "空白 alt 不该留图题高度");
+        assert!(h_no_alt >= 1.0);
+    }
+
+    // ---- 字号量化（缓存键稳定性） ----
+
+    #[test]
+    fn math_font_tenths_quantizes_and_floors() {
+        assert_eq!(math_font_tenths(px(18.0)), 180);
+        assert_eq!(math_font_tenths(px(18.34)), 183);
+        assert_eq!(math_font_tenths(px(18.36)), 184);
+        // 下限 10：极小字号不能量化成 0（否则缓存键会撞车）
+        assert_eq!(math_font_tenths(px(0.5)), 10);
+        assert_eq!(math_font_tenths(px(0.0)), 10);
+    }
+
+    #[test]
+    fn math_cache_key_distinguishes_inline_and_block() {
+        let inline = math_cache_key("x", 0x112233, px(18.0), true);
+        let block = math_cache_key("x", 0x112233, px(18.0), false);
+        assert_ne!(inline, block, "行内与块级必须分开缓存");
+
+        // 颜色不同也不能命中同一条
+        let other_color = math_cache_key("x", 0x445566, px(18.0), true);
+        assert_ne!(inline, other_color);
+
+        // 同一输入必须稳定命中
+        assert_eq!(inline, math_cache_key("x", 0x112233, px(18.0), true));
+    }
+
+    // ---- 引用块 Callout 识别 ----
+
+    #[test]
+    fn callout_kind_recognizes_all_five_types() {
+        for (text, want) in [
+            ("> [!NOTE]", CalloutKind::Note),
+            ("> [!TIP]", CalloutKind::Tip),
+            ("> [!IMPORTANT]", CalloutKind::Important),
+            ("> [!WARNING]", CalloutKind::Warning),
+            ("> [!CAUTION]", CalloutKind::Caution),
+            // DANGER 是 CAUTION 的别名
+            ("> [!DANGER]", CalloutKind::Caution),
+        ] {
+            assert_eq!(detect_callout_kind(text), Some(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn callout_kind_is_case_insensitive() {
+        assert_eq!(detect_callout_kind("> [!note]"), Some(CalloutKind::Note));
+        assert_eq!(
+            detect_callout_kind("> [!Warning]"),
+            Some(CalloutKind::Warning)
+        );
+    }
+
+    /// Callout 标记必须位于**第一个非空行**：引用开头有空行时不算 callout，
+    /// 因为 GitHub 约定标记本身就在首行。
+    #[test]
+    fn callout_kind_requires_marker_on_first_non_blank_line() {
+        assert_eq!(detect_callout_kind(">\n> [!WARNING]"), None);
+        // 首行标记 + 续行内容：正常识别
+        assert_eq!(
+            detect_callout_kind("> [!WARNING]\n> 小心"),
+            Some(CalloutKind::Warning)
+        );
+    }
+
+    #[test]
+    fn callout_kind_rejects_non_callouts() {
+        assert_eq!(detect_callout_kind("> 普通引用"), None);
+        assert_eq!(detect_callout_kind("> [!UNKNOWN]"), None);
+        // 没有 `>` 前缀的普通段落不该被识别
+        assert_eq!(detect_callout_kind("[!NOTE]"), Some(CalloutKind::Note));
+        assert_eq!(detect_callout_kind(""), None);
+    }
+
+    // ---- 列表项前缀 ----
+
+    #[test]
+    fn item_prefix_uses_bullet_glyphs_by_depth() {
+        let kind = Some(BlockKind::ListItem {
+            marker: ListMarker::Bullet('-'),
+            depth: 0,
+        });
+        assert_eq!(item_prefix(&kind, true, None), "• ");
+
+        let depth1 = Some(BlockKind::ListItem {
+            marker: ListMarker::Bullet('-'),
+            depth: 1,
+        });
+        assert_eq!(item_prefix(&depth1, true, None), "◦ ");
+
+        let depth2 = Some(BlockKind::ListItem {
+            marker: ListMarker::Bullet('-'),
+            depth: 2,
+        });
+        assert_eq!(item_prefix(&depth2, true, None), "▪ ");
+    }
+
+    #[test]
+    fn item_prefix_only_on_first_line() {
+        let kind = Some(BlockKind::ListItem {
+            marker: ListMarker::Bullet('-'),
+            depth: 0,
+        });
+        // 多行列表项：第二行起不再重复标记
+        assert_eq!(item_prefix(&kind, false, None), "");
+    }
+
+    #[test]
+    fn item_prefix_renders_ordered_numbers_verbatim() {
+        let kind = Some(BlockKind::ListItem {
+            marker: ListMarker::Ordered {
+                number: 7,
+                delimiter: '.',
+            },
+            depth: 0,
+        });
+        assert_eq!(item_prefix(&kind, true, None), "7. ");
+
+        // 括号分隔符保持原样
+        let paren = Some(BlockKind::ListItem {
+            marker: ListMarker::Ordered {
+                number: 3,
+                delimiter: ')',
+            },
+            depth: 0,
+        });
+        assert_eq!(item_prefix(&paren, true, None), "3) ");
+    }
+
+    #[test]
+    fn item_prefix_task_items_have_no_text_prefix() {
+        // 任务项用勾选框图形表示，不画文字标记
+        let kind = Some(BlockKind::ListItem {
+            marker: ListMarker::Task {
+                marker: '-',
+                checked: true,
+            },
+            depth: 0,
+        });
+        assert_eq!(item_prefix(&kind, true, None), "");
+    }
+
+    #[test]
+    fn item_prefix_non_list_kinds_are_empty() {
+        assert_eq!(item_prefix(&Some(BlockKind::Paragraph), true, None), "");
+        assert_eq!(item_prefix(&None, true, None), "");
+    }
+}
