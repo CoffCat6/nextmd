@@ -169,10 +169,20 @@ pub fn find_all_with_options(
 /// 全文所有匹配（支持大小写、全字匹配、正则表达式；scope 限定时只保留
 /// 完全落在作用域区间内的命中）。
 pub fn find_all_with_search(doc: &Document, query: &str, opts: SearchOptions) -> Vec<Range<usize>> {
+    let text = doc.to_markdown();
+    find_all_in_text(&text, query, &opts)
+}
+
+/// 纯文本版全文匹配：与 [`find_all_with_search`] 同一套语义（大小写 /
+/// 全字 / 正则 / 作用域），但不依赖 `Document`。
+///
+/// 工作区搜索用它扫描**其他文件**的原始文本——那些文件没有 `Document`，
+/// 却必须与文档内查找保持一致，否则「同一关键词文档内能搜到、工作区搜不到」
+/// 会变成难以解释的不一致。字节偏移语义与编辑命令相同。
+pub fn find_all_in_text(text: &str, query: &str, opts: &SearchOptions) -> Vec<Range<usize>> {
     if query.is_empty() {
         return Vec::new();
     }
-    let text = doc.to_markdown();
     let mut out = Vec::new();
     if opts.use_regex {
         let Ok(re) = RegexBuilder::new(query)
@@ -181,13 +191,13 @@ pub fn find_all_with_search(doc: &Document, query: &str, opts: SearchOptions) ->
         else {
             return out;
         };
-        for m in re.find_iter(&text) {
-            if m.start() < m.end() && (!opts.whole_word || is_whole_word(&text, m.start(), m.end()))
+        for m in re.find_iter(text) {
+            if m.start() < m.end() && (!opts.whole_word || is_whole_word(text, m.start(), m.end()))
             {
                 out.push(m.start()..m.end());
             }
         }
-        apply_scope(&mut out, opts.scope);
+        apply_scope(&mut out, opts.scope.clone());
         return out;
     }
 
@@ -196,14 +206,14 @@ pub fn find_all_with_search(doc: &Document, query: &str, opts: SearchOptions) ->
         while let Some(pos) = text[cursor..].find(query) {
             let start = cursor + pos;
             let end = start + query.len();
-            if !opts.whole_word || is_whole_word(&text, start, end) {
+            if !opts.whole_word || is_whole_word(text, start, end) {
                 out.push(start..end);
                 cursor = end; // 不允许重叠匹配
             } else {
                 cursor = start + text[start..].chars().next().map_or(1, char::len_utf8);
             }
         }
-        apply_scope(&mut out, opts.scope);
+        apply_scope(&mut out, opts.scope.clone());
         return out;
     }
 
@@ -237,13 +247,13 @@ pub fn find_all_with_search(doc: &Document, query: &str, opts: SearchOptions) ->
             }
         }
         if let Some(end) = matched_end
-            && (!opts.whole_word || is_whole_word(&text, start, end))
+            && (!opts.whole_word || is_whole_word(text, start, end))
         {
             out.push(start..end);
             skip_until = end;
         }
     }
-    apply_scope(&mut out, opts.scope);
+    apply_scope(&mut out, opts.scope.clone());
     out
 }
 

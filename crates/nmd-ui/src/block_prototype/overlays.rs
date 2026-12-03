@@ -55,6 +55,62 @@ impl BlockPrototype {
         cx.notify();
     }
 
+    /// `Ctrl+G`：跳转到指定行（1 起）。输入非数字或越界时钳到合法范围。
+    pub(super) fn goto_line_action(
+        &mut self,
+        _: &GotoLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlays();
+        self.goto_line_open = true;
+        self.goto_line_input
+            .update(cx, |i, cx| i.set_content("", cx));
+        self.goto_line_input.read(cx).focus(window);
+        cx.notify();
+    }
+
+    /// 提交行号：接受 `42` / `42:8`（行:列）两种写法，越界钳到文档范围。
+    pub(super) fn submit_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_goto_line(cx);
+        window.focus(&self.focus.clone());
+        cx.notify();
+    }
+
+    /// 无窗口版本（`TextInputSubmitted` 回调里没有 `Window`）。
+    pub(super) fn submit_goto_line_no_window(&mut self, cx: &mut Context<Self>) {
+        self.apply_goto_line(cx);
+        self.pending_focus_editor = true;
+        cx.notify();
+    }
+
+    fn apply_goto_line(&mut self, cx: &mut Context<Self>) {
+        let raw = self.goto_line_input.read(cx).content();
+        self.goto_line_open = false;
+        let text = raw.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some((line_no, col)) = parse_goto_line_input(&text) else {
+            self.set_note(Some(format!("无效行号：{text}")), cx);
+            return;
+        };
+        let total = self.doc.line_count();
+        // 1 起 → 0 起，越界钳到末行
+        let line = line_no.saturating_sub(1).min(total.saturating_sub(1));
+        let offset = match col {
+            Some(col_no) => self.doc.offset_at_col(line, col_no.saturating_sub(1)),
+            None => self.doc.line_start(line),
+        };
+        self.jump_to_offset(offset, cx);
+    }
+
+    pub(super) fn cancel_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_line_open = false;
+        window.focus(&self.focus.clone());
+        cx.notify();
+    }
+
     pub(super) fn quick_open_candidates(&self, cx: &App) -> Vec<PathBuf> {
         let query = self
             .quick_open_input
@@ -202,6 +258,26 @@ impl BlockPrototype {
             }
             "toggle_sidebar" => {
                 self.sidebar_open = !self.sidebar_open;
+            }
+            "goto_line" => {
+                self.goto_line_open = true;
+                self.goto_line_input
+                    .update(cx, |i, cx| i.set_content("", cx));
+            }
+            "zoom_in" => self.zoom_font_by(1.0, cx),
+            "zoom_out" => self.zoom_font_by(-1.0, cx),
+            "zoom_reset" => {
+                if (self.settings.base_font_size - 18.0).abs() > f32::EPSILON {
+                    self.settings.base_font_size = 18.0;
+                    self.settings_gen += 1;
+                    cx.emit(EditorEvent::SettingsChanged);
+                }
+            }
+            "reopen_closed_tab" => self.reopen_closed_tab(cx),
+            "toggle_tags_panel" => {
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Tags;
+                self.refresh_tag_index(cx);
             }
             "open_settings" => cx.emit(EditorEvent::SettingsWindow),
             "insert_math" => {
@@ -533,52 +609,79 @@ impl BlockPrototype {
         if trimmed.is_empty() {
             self.workspace_search_gen = self.workspace_search_gen.wrapping_add(1);
             self.workspace_search_hits.clear();
+            self.workspace_search_limited = false;
             return;
         }
         self.workspace_search_gen = self.workspace_search_gen.wrapping_add(1);
         let gen_id = self.workspace_search_gen;
         let files = self.workspace_files.clone();
-        let case_sensitive = self.workspace_search_case;
+        let opts = nmd_engine::SearchOptions {
+            case_sensitive: self.workspace_search_case,
+            whole_word: self.workspace_search_whole_word,
+            use_regex: self.workspace_search_regex,
+            preserve_case: false,
+            scope: None,
+        };
         let current_override = self.path.clone().map(|p| (p, self.doc.to_markdown()));
+        let index = std::sync::Arc::clone(&self.workspace_index);
         let bg = cx.background_executor().clone();
         cx.spawn(async move |view, cx| {
-            let hits = bg
+            let (hits, limited) = bg
                 .spawn(async move {
+                    const LIMIT: usize = 500;
                     let mut out = Vec::new();
+                    let mut limited = false;
                     for path in files {
-                        if out.len() >= 200 {
+                        if out.len() >= LIMIT {
+                            limited = true;
                             break;
                         }
-                        let text = if let Some((ref cur_p, ref cur_txt)) = current_override
+                        // 当前文档用内存中的最新文本（可能有未保存修改）
+                        if let Some((ref cur_p, ref cur_txt)) = current_override
                             && cur_p == &path
                         {
-                            cur_txt.clone()
-                        } else {
-                            match std::fs::read_to_string(&path) {
-                                Ok(s) => s,
-                                Err(_) => continue,
-                            }
+                            collect_search_hits(&path, cur_txt, &trimmed, &opts, LIMIT, &mut out);
+                            continue;
+                        }
+                        // 其余文件走会话内索引（命中即不读盘）
+                        let text = {
+                            let Ok(mut guard) = index.lock() else {
+                                continue;
+                            };
+                            guard.get_or_load(&path).map(|entry| entry.text.clone())
                         };
-                        search_text_lines_into(
-                            &path,
-                            &text,
-                            &trimmed,
-                            case_sensitive,
-                            200 - out.len(),
-                            &mut out,
-                        );
+                        let Some(text) = text else {
+                            continue;
+                        };
+                        collect_search_hits(&path, &text, &trimmed, &opts, LIMIT, &mut out);
                     }
-                    out
+                    if out.len() >= LIMIT {
+                        limited = true;
+                    }
+                    (out, limited)
                 })
                 .await;
             let _ = view.update(cx, |this, cx| {
                 if this.workspace_search_gen == gen_id {
                     this.workspace_search_hits = hits;
+                    this.workspace_search_limited = limited;
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// 让工作区索引与磁盘/工作区列表对齐（工作区刷新、外部修改、保存后调用）。
+    pub(super) fn sync_workspace_index(&self) {
+        let Ok(mut index) = self.workspace_index.lock() else {
+            return;
+        };
+        index.retain_paths(&self.workspace_files);
+        if let Some(current) = self.path.as_deref() {
+            // 当前文档可能有未保存修改或刚保存：让索引下次重读
+            index.invalidate(current);
+        }
     }
 
     pub(super) fn refresh_backlinks(&mut self, cx: &mut Context<Self>) {
@@ -597,6 +700,7 @@ impl BlockPrototype {
         self.backlinks_gen = self.backlinks_gen.wrapping_add(1);
         let gen_id = self.backlinks_gen;
         let files = self.workspace_files.clone();
+        let index = std::sync::Arc::clone(&self.workspace_index);
         let bg = cx.background_executor().clone();
         cx.spawn(async move |view, cx| {
             let hits = bg
@@ -606,7 +710,14 @@ impl BlockPrototype {
                         if path == cur_path {
                             continue;
                         }
-                        let Ok(text) = std::fs::read_to_string(&path) else {
+                        // 走索引：反链扫描与搜索共用同一份缓存
+                        let text = {
+                            let Ok(mut guard) = index.lock() else {
+                                continue;
+                            };
+                            guard.get_or_load(&path).map(|entry| entry.text.clone())
+                        };
+                        let Some(text) = text else {
                             continue;
                         };
                         collect_backlinks_in_text(&path, &text, &target_stem, &mut out);
@@ -622,6 +733,76 @@ impl BlockPrototype {
             });
         })
         .detach();
+    }
+
+    /// 重建标签聚合（标签 → 文件+出现次数）。走索引，不重复读盘。
+    pub(super) fn refresh_tag_index(&mut self, cx: &mut Context<Self>) {
+        self.tag_index_gen = self.tag_index_gen.wrapping_add(1);
+        let gen_id = self.tag_index_gen;
+        let files = self.workspace_files.clone();
+        let index = std::sync::Arc::clone(&self.workspace_index);
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            let index_result = bg
+                .spawn(async move {
+                    let Ok(mut guard) = index.lock() else {
+                        return Vec::new();
+                    };
+                    // 先补齐工作区文件（首次打开标签面板时全量建立索引）
+                    for path in &files {
+                        guard.get_or_load(path);
+                    }
+                    guard.tag_index()
+                })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.tag_index_gen == gen_id {
+                    this.tag_index = index_result;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 选中/取消选中某个标签（None = 收起文件清单）。
+    pub(super) fn select_tag(&mut self, tag: Option<String>, cx: &mut Context<Self>) {
+        self.selected_tag = match tag {
+            Some(t) if self.selected_tag.as_deref() == Some(t.as_str()) => None,
+            other => other,
+        };
+        cx.notify();
+    }
+
+    /// 打开含指定标签的文件，并跳到该标签第一次出现的位置。
+    pub(super) fn open_tag_in_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let tag = match self.selected_tag.clone() {
+            Some(t) => t,
+            None => return,
+        };
+        let offset = {
+            let Ok(index) = self.workspace_index.lock() else {
+                return;
+            };
+            index
+                .tag_hits(&path)
+                .iter()
+                .find(|(_, name)| nmd_core::tags::normalize_tag(name) == tag)
+                .map(|(off, _)| *off)
+        };
+        match offset {
+            Some(off) => self.open_file_at_offset(path, off, cx),
+            None => {
+                // 索引未命中（例如刚打开面板）：退化为打开文件本身
+                cx.emit(EditorEvent::OpenPath(path));
+                cx.notify();
+            }
+        }
+    }
+
+    /// 已定位到目标文件后，按标题 slug 跳转（`[[笔记#小节]]`）。
+    pub fn set_pending_anchor(&mut self, path: PathBuf, slug: Option<String>) {
+        self.pending_anchor = slug.map(|s| (path, s));
     }
 
     pub(super) fn open_file_at_offset(

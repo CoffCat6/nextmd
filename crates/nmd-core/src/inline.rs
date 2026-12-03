@@ -24,6 +24,8 @@ pub struct InlineStyle {
     pub link: bool,
     pub highlight: bool,
     pub math: bool,
+    /// 脚注引用上标（正文里的 `[^label]` → `¹`）。仅渲染态使用。
+    pub footnote: bool,
 }
 
 impl InlineStyle {
@@ -36,6 +38,7 @@ impl InlineStyle {
             link: self.link || extra.link,
             highlight: self.highlight || extra.highlight,
             math: self.math || extra.math,
+            footnote: self.footnote || extra.footnote,
         }
     }
 }
@@ -48,6 +51,7 @@ const BOLD: InlineStyle = InlineStyle {
     link: false,
     highlight: false,
     math: false,
+    footnote: false,
 };
 const ITALIC: InlineStyle = InlineStyle {
     bold: false,
@@ -57,6 +61,7 @@ const ITALIC: InlineStyle = InlineStyle {
     link: false,
     highlight: false,
     math: false,
+    footnote: false,
 };
 const STRIKE: InlineStyle = InlineStyle {
     bold: false,
@@ -66,6 +71,7 @@ const STRIKE: InlineStyle = InlineStyle {
     link: false,
     highlight: false,
     math: false,
+    footnote: false,
 };
 const LINK: InlineStyle = InlineStyle {
     bold: false,
@@ -75,6 +81,7 @@ const LINK: InlineStyle = InlineStyle {
     link: true,
     highlight: false,
     math: false,
+    footnote: false,
 };
 const CODE: InlineStyle = InlineStyle {
     bold: false,
@@ -84,6 +91,7 @@ const CODE: InlineStyle = InlineStyle {
     link: false,
     highlight: false,
     math: false,
+    footnote: false,
 };
 const HIGHLIGHT: InlineStyle = InlineStyle {
     bold: false,
@@ -93,6 +101,7 @@ const HIGHLIGHT: InlineStyle = InlineStyle {
     link: false,
     highlight: true,
     math: false,
+    footnote: false,
 };
 const MATH: InlineStyle = InlineStyle {
     bold: false,
@@ -102,6 +111,7 @@ const MATH: InlineStyle = InlineStyle {
     link: false,
     highlight: false,
     math: true,
+    footnote: false,
 };
 
 /// 源文本字节区间 + 行内样式。
@@ -127,6 +137,11 @@ pub struct RenderedInline {
     /// 行内图片跨度（区间相对 `text`，当前为 alt 文本占位；UI 用同尺寸
     /// 占位替换后原地绘制图片，与行内公式同一管线）。
     pub inline_images: Vec<(Range<usize>, String)>,
+    /// 脚注引用（区间相对 `text`，值 = 归一化 label）。
+    ///
+    /// 渲染态把 `[^label]` 换成上标数字，这里记录上标在 `text` 中的区间，
+    /// UI 据此绘制点击热区并跳转到定义块。
+    pub footnote_refs: Vec<(Range<usize>, String)>,
 }
 
 impl RenderedInline {
@@ -137,7 +152,21 @@ impl RenderedInline {
 }
 
 /// 解析块文本：返回（源码态跨度, 渲染态内容）。
+///
+/// 无文档级定义可用（纯函数场景、表格单元格等）——参考式链接与脚注引用
+/// 因此不会被解析。需要完整语义时用 [`parse_inline_with_defs`]。
 pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
+    parse_inline_with_defs(text, &crate::defs::DocDefs::default())
+}
+
+/// 解析块文本，带上文档级定义索引（链接引用定义 / 脚注定义）。
+///
+/// `defs` 来自 `Document::defs()`：定义块通常在**其他块**里，单块文本
+/// 自身看不到，必须由调用方连同块文本一起传入。
+pub fn parse_inline_with_defs(
+    text: &str,
+    defs: &crate::defs::DocDefs,
+) -> (Vec<InlineSpan>, RenderedInline) {
     let mut source_spans = Vec::new();
     let mut rendered = RenderedInline::default();
     let mut stack: Vec<InlineStyle> = vec![InlineStyle::default()];
@@ -148,7 +177,21 @@ pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH
         | Options::ENABLE_FOOTNOTES;
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    // 参考式链接 `[文本][ref]`：pulldown 只在同一次解析里见过 `[ref]: url`
+    // 才产出链接事件，否则降级为纯文本。这里用 broken-link 回调把文档级
+    // 定义补上，使跨块的参考式链接正常解析。
+    let mut resolve = |link: pulldown_cmark::BrokenLink<'_>| {
+        let key = crate::parser::normalize_link_label(&link.reference);
+        defs.link_def(&key).map(|d| {
+            (
+                pulldown_cmark::CowStr::Boxed(d.dest.clone().into_boxed_str()),
+                pulldown_cmark::CowStr::Boxed(d.title.clone().into_boxed_str()),
+            )
+        })
+    };
+    for (event, range) in
+        Parser::new_with_broken_link_callback(text, options, Some(&mut resolve)).into_offset_iter()
+    {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Strong => {
@@ -256,8 +299,21 @@ pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
                     range: range.clone(),
                     style,
                 });
-                let display = format!("[^{label}]");
+                // 渲染态：上标数字（gpui 0.2.2 的 TextRun 无 baseline shift，
+                // 用 Unicode 上标码点实现上标观感）；未定义的引用不编号。
+                let key = crate::parser::normalize_link_label(&label);
+                let display = match defs.footnote_number(&key) {
+                    Some(n) => superscript_number(n),
+                    None => format!("[^{label}]"),
+                };
+                let is_numbered = defs.footnote_number(&key).is_some();
+                let r_start = rendered.text.len();
                 push_rendered(&mut rendered, &display, range.start, style);
+                if is_numbered {
+                    rendered
+                        .footnote_refs
+                        .push((r_start..rendered.text.len(), key));
+                }
             }
             Event::Code(t) => {
                 let style = stack.last().unwrap().push_style(CODE);
@@ -298,7 +354,8 @@ pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
     }
 
     // 全块级别叠加 Wiki 双链 `[[目标]]`（跨越 pulldown-cmark 对 `[` 的分段事件），避开已有代码/链接
-    for (wiki_range, _) in scan_wiki_links(text) {
+    // 逆序处理：靠前的替换不会让后面的区间位移
+    for (wiki_range, raw_target) in scan_wiki_links(text).into_iter().rev() {
         let overlaps_protected = source_spans.iter().any(|s| {
             (s.style.code || s.style.link)
                 && s.range.start < wiki_range.end
@@ -313,17 +370,89 @@ pub fn parse_inline(text: &str) -> (Vec<InlineSpan>, RenderedInline) {
         });
         let r_start = rendered.rendered_offset(wiki_range.start);
         let r_end = rendered.rendered_offset(wiki_range.end);
-        if r_start < r_end {
-            rendered.spans.push(InlineSpan {
+        if r_start >= r_end {
+            continue;
+        }
+        // 渲染态去掉 `[[ ]]` 括号，只显目标/别名（编辑态仍是源码，
+        // 源码跨度已按整段标记，点击映射回 `[[` 起点）。
+        match parse_wiki_target(&raw_target) {
+            Some(target) => {
+                let display = target.display();
+                rendered.replace_text_range(r_start..r_end, &display, LINK, wiki_range.start);
+            }
+            None => rendered.spans.push(InlineSpan {
                 range: r_start..r_end,
                 style: LINK,
-            });
+            }),
         }
     }
 
+    // 脚注引用后处理：pulldown 只在本段文本里见过 `[^a]:` 定义时才发
+    // FootnoteReference 事件，跨块引用完全不会触发。这里按文档级定义
+    // 主动扫描 `[^label]` 并把渲染态换成上标。
+    apply_cross_block_footnotes(text, defs, &source_spans, &mut rendered);
+
     merge_spans(&mut source_spans);
     merge_spans(&mut rendered.spans);
+    // 脚注引用按渲染位置排序并去重（跨块补充是逆序替换产出的，
+    // pulldown 同段处理的那部分已在原位插入）
+    rendered.footnote_refs.sort_by_key(|(r, _)| r.start);
+    rendered.footnote_refs.dedup_by_key(|(r, _)| r.start);
     (source_spans, rendered)
+}
+
+/// 把块内**未被 pulldown 处理**的 `[^label]` 引用替换为渲染态上标。
+///
+/// 需要与 pulldown 已处理的部分去重：同一段文本里若 pulldown 已经发过
+/// `FootnoteReference`，该区间已经出现在 `rendered.footnote_refs` 中，
+/// 跳过即可。
+fn apply_cross_block_footnotes(
+    text: &str,
+    defs: &crate::defs::DocDefs,
+    source_spans: &[InlineSpan],
+    rendered: &mut RenderedInline,
+) {
+    if defs.footnote_defs().is_empty() {
+        return;
+    }
+    let refs = crate::parser::scan_footnote_refs(text);
+    if refs.is_empty() {
+        return;
+    }
+    // 逆序替换：靠前的区间不会因后面的替换而位移
+    for (src_start, label) in refs.into_iter().rev() {
+        let key = crate::parser::normalize_link_label(&label);
+        let Some(number) = defs.footnote_number(&key) else {
+            continue;
+        };
+        let src_end = src_start + 2 + label.len() + 1;
+        if src_end > text.len() {
+            continue;
+        }
+        // 源码跨度已由 Wiki/链接扫描覆盖（例如位于代码块或链接内）则跳过
+        let in_protected = source_spans.iter().any(|s| {
+            (s.style.code || s.style.math) && s.range.start < src_end && s.range.end > src_start
+        });
+        if in_protected {
+            continue;
+        }
+        let r_start = rendered.rendered_offset(src_start);
+        let r_end = rendered.rendered_offset(src_end);
+        if r_start >= r_end {
+            continue;
+        }
+        let r_end = r_end.min(rendered.text.len());
+        let existing = rendered.text[r_start..r_end].to_string();
+        if existing != format!("[^{label}]") {
+            // pulldown 已经换成上标（同段文本内有定义），不重复处理
+            continue;
+        }
+        let display = superscript_number(number);
+        rendered.replace_text_range(r_start..r_end, &display, LINK, src_start);
+        rendered
+            .footnote_refs
+            .push((r_start..r_start + display.len(), key));
+    }
 }
 
 /// 排序并合并相邻（无间隙）且同样式的跨度，减少渲染 run 数。
@@ -360,6 +489,90 @@ impl RenderedInline {
     pub fn rendered_offset(&self, source_index: usize) -> usize {
         self.source_map
             .partition_point(|&src| (src as usize) < source_index)
+    }
+
+    /// 用更短的显示文本替换渲染文本中的一段，并重建映射与跨度。
+    ///
+    /// 用于「渲染态换写法」的两处：脚注引用 `[^a]` → `¹`、Wiki 双链
+    /// `[[笔记|别名]]` → `别名`。替换后：
+    /// * `text` 变短，`source_map` 与 `text` 保持等长（逐字节）；
+    /// * 新文本的每个字节都映射回原始区间的**起点**（点击落在整段上）；
+    /// * 位于替换点之后的跨度与附属区间（公式/图片/脚注引用）整体左移。
+    ///
+    /// `range` 与 `style` 均为渲染坐标系；`source_anchor` 是新文本映射到的
+    /// 源字节偏移（相对块首）。
+    pub fn replace_text_range(
+        &mut self,
+        range: Range<usize>,
+        new_text: &str,
+        style: InlineStyle,
+        source_anchor: usize,
+    ) {
+        let start = range.start.min(self.text.len());
+        let end = range.end.min(self.text.len()).max(start);
+        if start == end && new_text.is_empty() {
+            return;
+        }
+        let old_len = end - start;
+        let new_len = new_text.len();
+        self.text.replace_range(start..end, new_text);
+        self.source_map.splice(
+            start..end,
+            std::iter::repeat_n(source_anchor as u32, new_len),
+        );
+
+        // 跨度：覆盖替换区间的旧跨度收敛为一条新跨度，其余按位移量平移
+        let mut spans: Vec<InlineSpan> = Vec::with_capacity(self.spans.len() + 1);
+        for span in self.spans.drain(..) {
+            if span.range.start >= end {
+                spans.push(InlineSpan {
+                    range: (span.range.start - old_len + new_len)
+                        ..(span.range.end - old_len + new_len),
+                    style: span.style,
+                });
+            } else if span.range.end <= start {
+                spans.push(span);
+            } else {
+                // 与替换区间重叠：保留交集之外的部分
+                if span.range.start < start {
+                    spans.push(InlineSpan {
+                        range: span.range.start..start,
+                        style: span.style,
+                    });
+                }
+            }
+        }
+        if new_len > 0 {
+            spans.push(InlineSpan {
+                range: start..start + new_len,
+                style,
+            });
+        }
+        self.spans = spans;
+
+        // 附属区间（相对渲染文本）同步平移/裁剪
+        let shift = |r: &Range<usize>| -> Option<Range<usize>> {
+            if r.start >= end {
+                Some((r.start - old_len + new_len)..(r.end - old_len + new_len))
+            } else if r.end <= start {
+                Some(r.clone())
+            } else {
+                None
+            }
+        };
+        self.inline_maths = std::mem::take(&mut self.inline_maths)
+            .into_iter()
+            .filter_map(|(r, v)| shift(&r).map(|nr| (nr, v)))
+            .collect();
+        self.inline_images = std::mem::take(&mut self.inline_images)
+            .into_iter()
+            .filter_map(|(r, v)| shift(&r).map(|nr| (nr, v)))
+            .collect();
+        self.footnote_refs = std::mem::take(&mut self.footnote_refs)
+            .into_iter()
+            .filter_map(|(r, v)| shift(&r).map(|nr| (nr, v)))
+            .collect();
+        merge_spans(&mut self.spans);
     }
 }
 
@@ -560,6 +773,95 @@ fn scan_bare_urls(text: &str) -> Vec<Range<usize>> {
     out
 }
 
+/// Wiki 双链目标的结构化拆分。
+///
+/// Obsidian 语法：`[[路径/笔记#标题^块号|显示文本]]`。三段都是可选的，
+/// 但至少要有一段；`#` 与 `^` 只在第一段之后才会被当作分隔符。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WikiTarget {
+    /// 笔记路径（不含 `.md`）；`[[#小节]]` 这类本文锚点为空。
+    pub path: Option<String>,
+    /// `#标题` 段（不含 `#`）。
+    pub heading: Option<String>,
+    /// `^块号` 段（不含 `^`）。当前仅解析，不做定位。
+    pub block: Option<String>,
+    /// `|` 之后的显示文本。
+    pub alias: Option<String>,
+}
+
+impl WikiTarget {
+    /// 解析态的显示文本：别名优先，其次路径，本文锚点退化为「本文」。
+    pub fn display(&self) -> String {
+        if let Some(alias) = &self.alias {
+            return alias.clone();
+        }
+        let base = self.path.clone().unwrap_or_else(|| "本文".to_string());
+        match &self.heading {
+            Some(h) if !h.is_empty() => format!("{base} › {h}"),
+            _ => base,
+        }
+    }
+
+    /// 是否为「本文内锚点」（没有路径，只有标题/块号）。
+    pub fn is_local_anchor(&self) -> bool {
+        self.path.is_none() && (self.heading.is_some() || self.block.is_some())
+    }
+}
+
+/// 拆分 Wiki 双链的内部文本（`[[` 与 `]]` 之间的部分）。
+///
+/// 例：`路径/笔记#小节^blk|别名` →
+/// `path=路径/笔记, heading=小节, block=blk, alias=别名`。
+pub fn parse_wiki_target(inner: &str) -> Option<WikiTarget> {
+    let inner = inner.trim();
+    if inner.is_empty() || inner.contains('[') || inner.contains('\n') || inner.contains('\r') {
+        return None;
+    }
+    let (main, alias) = match inner.split_once('|') {
+        Some((m, a)) => {
+            let alias = a.trim();
+            (m.trim(), (!alias.is_empty()).then(|| alias.to_string()))
+        }
+        None => (inner, None),
+    };
+    // `#` 之后是 heading（可能再带 `^block`）；无 `#` 时才看 `^` 是否直接跟路径
+    let (path_part, rest) = match main.split_once('#') {
+        Some((p, r)) => (p.trim(), Some(r.trim())),
+        None => (main, None),
+    };
+    let mut heading = None;
+    let mut block = None;
+    if let Some(rest) = rest {
+        match rest.split_once('^') {
+            Some((h, b)) => {
+                let h = h.trim();
+                let b = b.trim();
+                if !h.is_empty() {
+                    heading = Some(h.to_string());
+                }
+                if !b.is_empty() {
+                    block = Some(b.to_string());
+                }
+            }
+            None => {
+                if !rest.is_empty() {
+                    heading = Some(rest.to_string());
+                }
+            }
+        }
+    }
+    let path = (!path_part.is_empty()).then(|| path_part.to_string());
+    if path.is_none() && heading.is_none() && block.is_none() {
+        return None;
+    }
+    Some(WikiTarget {
+        path,
+        heading,
+        block,
+        alias,
+    })
+}
+
 /// 扫描普通文本中的 Wiki 双链 `[[目标]]` / `[[目标|显示文本]]` 区间与目标名。
 pub fn scan_wiki_links(text: &str) -> Vec<(Range<usize>, String)> {
     let mut out = Vec::new();
@@ -577,7 +879,7 @@ pub fn scan_wiki_links(text: &str) -> Vec<(Range<usize>, String)> {
                 let target = inner.split('|').next().unwrap_or(inner).trim();
                 if !target.is_empty() {
                     let end = inner_start + close_rel + 2;
-                    out.push((start..end, target.to_string()));
+                    out.push((start..end, inner.trim().to_string()));
                     i = end;
                     continue;
                 }
@@ -589,14 +891,37 @@ pub fn scan_wiki_links(text: &str) -> Vec<(Range<usize>, String)> {
 }
 
 /// 查找块文本中覆盖给定源字节偏移 `byte_offset` 的超链接 URL（支持 Markdown 链接、裸 URL 与 `wiki:` 双链）。
+///
+/// 不带定义索引的简化版：参考式链接 `[文本][ref]` 无法解析（见
+/// [`link_url_at_with_defs`]）。
 pub fn link_url_at(text: &str, byte_offset: usize) -> Option<String> {
+    link_url_at_with_defs(text, byte_offset, &crate::defs::DocDefs::default())
+}
+
+/// 同 [`link_url_at`]，但用文档级定义索引解析跨块的参考式链接。
+pub fn link_url_at_with_defs(
+    text: &str,
+    byte_offset: usize,
+    defs: &crate::defs::DocDefs,
+) -> Option<String> {
     let options = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH
         | Options::ENABLE_FOOTNOTES;
     let mut in_link = false;
     let mut protected: Vec<Range<usize>> = Vec::new();
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    let mut resolve = |link: pulldown_cmark::BrokenLink<'_>| {
+        let key = crate::parser::normalize_link_label(&link.reference);
+        defs.link_def(&key).map(|d| {
+            (
+                pulldown_cmark::CowStr::Boxed(d.dest.clone().into_boxed_str()),
+                pulldown_cmark::CowStr::Boxed(d.title.clone().into_boxed_str()),
+            )
+        })
+    };
+    for (event, range) in
+        Parser::new_with_broken_link_callback(text, options, Some(&mut resolve)).into_offset_iter()
+    {
         match event {
             Event::Start(Tag::Link { dest_url, .. }) => {
                 in_link = true;
@@ -621,7 +946,7 @@ pub fn link_url_at(text: &str, byte_offset: usize) -> Option<String> {
             _ => {}
         }
     }
-    for (wiki_range, target) in scan_wiki_links(text) {
+    for (wiki_range, inner) in scan_wiki_links(text) {
         if protected
             .iter()
             .any(|p| p.start < wiki_range.end && p.end > wiki_range.start)
@@ -629,6 +954,8 @@ pub fn link_url_at(text: &str, byte_offset: usize) -> Option<String> {
             continue;
         }
         if byte_offset >= wiki_range.start && byte_offset <= wiki_range.end {
+            // `wiki:` 只带「目标」部分：别名/块号不参与文件定位
+            let target = inner.split('|').next().unwrap_or(&inner).trim().to_string();
             return Some(format!("wiki:{target}"));
         }
     }
@@ -667,6 +994,26 @@ fn push_rendered(
         range: start..rendered.text.len(),
         style,
     });
+}
+
+/// 整数 → Unicode 上标码点串（`12` → `¹²`）。
+///
+/// gpui 0.2.2 的 `TextRun` 只有 len/font/color/background/underline/
+/// strikethrough，没有 baseline shift，无法做真正的上标排版；用 Unicode
+/// 上标码点在视觉上等价，且不改变字节/字形映射模型。
+pub fn superscript_number(n: u32) -> String {
+    const DIGITS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+    let mut digits: Vec<char> = Vec::new();
+    let mut value = n;
+    if value == 0 {
+        return DIGITS[0].to_string();
+    }
+    while value > 0 {
+        digits.push(DIGITS[(value % 10) as usize]);
+        value /= 10;
+    }
+    digits.reverse();
+    digits.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -844,6 +1191,101 @@ mod tests {
         assert_eq!(inline_math_at("计算 $x^2 + y^2$ 的值", 0), None);
     }
 
+    // ---- 脚注引用（跨块定义，需要 DocDefs） ----
+
+    /// 用整篇文档构建 defs 与正文块文本（模拟真实调用路径）。
+    fn parse_block_of(md: &str, block_index: usize) -> (String, RenderedInline, Vec<InlineSpan>) {
+        let doc = crate::Document::from_markdown(md);
+        let defs = doc.defs();
+        let block = doc.block(block_index);
+        let text = doc.text_slice(block.start..block.end);
+        let (spans, rendered) = parse_inline_with_defs(&text, &defs);
+        (text, rendered, spans)
+    }
+
+    #[test]
+    fn footnote_ref_becomes_superscript_with_defs() {
+        let (_src, rendered, _) = parse_block_of("引用[^a]在此\n\n[^a]: 定义\n", 0);
+        assert_eq!(rendered.text, "引用¹在此");
+        assert_eq!(rendered.footnote_refs.len(), 1);
+        let (range, label) = &rendered.footnote_refs[0];
+        assert_eq!(label, "a");
+        assert_eq!(&rendered.text[range.clone()], "¹");
+        // 映射长度必须与文本一致（点击/选区的前提）
+        assert_eq!(rendered.source_map.len(), rendered.text.len());
+    }
+
+    #[test]
+    fn footnote_superscript_maps_back_to_source_bracket() {
+        let (src, rendered, _) = parse_block_of("引用[^a]在此\n\n[^a]: 定义\n", 0);
+        let (range, _) = rendered.footnote_refs[0].clone();
+        // 上标首字节应映射回源文本 `[` 的位置
+        assert_eq!(
+            rendered.source_offset(range.start),
+            src.find("[^a]").unwrap()
+        );
+    }
+
+    #[test]
+    fn footnote_numbers_follow_document_wide_order() {
+        let (_src, rendered, _) = parse_block_of("先[^b]后[^a]\n\n[^a]: A\n\n[^b]: B\n", 0);
+        assert_eq!(rendered.text, "先¹后²");
+    }
+
+    #[test]
+    fn multi_digit_footnote_numbers() {
+        assert_eq!(superscript_number(1), "¹");
+        assert_eq!(superscript_number(9), "⁹");
+        assert_eq!(superscript_number(10), "¹⁰");
+        assert_eq!(superscript_number(42), "⁴²");
+    }
+
+    #[test]
+    fn undefined_footnote_stays_literal() {
+        let (_, rendered) =
+            parse_inline_with_defs("引用[^ghost]", &crate::defs::DocDefs::default());
+        assert_eq!(rendered.text, "引用[^ghost]");
+        assert!(rendered.footnote_refs.is_empty());
+    }
+
+    #[test]
+    fn footnote_ref_inside_inline_code_is_ignored() {
+        let (_src, rendered, _) = parse_block_of("代码 `[^a]` 里不算引用\n\n[^a]: 定义\n", 0);
+        assert!(rendered.footnote_refs.is_empty());
+        assert!(rendered.text.contains("[^a]"));
+    }
+
+    #[test]
+    fn two_footnotes_in_one_block_keep_offsets_consistent() {
+        let (_src, rendered, _) = parse_block_of("甲[^a]乙[^b]丙\n\n[^a]: A\n\n[^b]: B\n", 0);
+        assert_eq!(rendered.text, "甲¹乙²丙");
+        assert_eq!(rendered.source_map.len(), rendered.text.len());
+        let mut starts: Vec<usize> = rendered
+            .footnote_refs
+            .iter()
+            .map(|(r, _)| r.start)
+            .collect();
+        starts.sort();
+        assert_eq!(starts.len(), 2);
+        assert!(starts[0] < starts[1]);
+    }
+
+    #[test]
+    fn replace_text_range_keeps_map_length_and_shifts_following_spans() {
+        let (_src, mut rendered, _) = parse_block_of("甲[^a]**乙**\n\n[^a]: A\n", 0);
+        assert_eq!(rendered.source_map.len(), rendered.text.len());
+        // 替换尾部的粗体区间，验证前面的上标与后面的跨度都保持自洽
+        let bold_start = rendered.text.find("乙").unwrap();
+        rendered.replace_text_range(
+            bold_start..bold_start + "乙".len(),
+            "丙丁",
+            BOLD,
+            bold_start,
+        );
+        assert_eq!(rendered.source_map.len(), rendered.text.len());
+        assert!(rendered.text.contains("丙丁"));
+    }
+
     #[test]
     fn bare_urls_and_footnotes_are_detected() {
         let line = "参考 https://rust-lang.org/，以及注脚[^note1]。";
@@ -885,6 +1327,43 @@ mod tests {
     }
 
     #[test]
+    fn wiki_links_render_without_brackets() {
+        let (_, rendered) = parse_inline("见[[设计笔记]]与[[路径/备忘|别名]]。");
+        assert_eq!(rendered.text, "见设计笔记与别名。");
+        assert_eq!(rendered.source_map.len(), rendered.text.len());
+        // 渲染位置映射回源 `[[` 起点（点击整段命中）
+        let wiki_start = rendered.text.find("设计笔记").unwrap();
+        assert_eq!(rendered.source_offset(wiki_start), "见".len());
+    }
+
+    #[test]
+    fn wiki_heading_and_block_targets_render_compactly() {
+        let (_, rendered) = parse_inline("见[[笔记#小节]]与[[笔记#小节^blk|别名]]。");
+        assert_eq!(rendered.text, "见笔记 › 小节与别名。");
+        assert_eq!(rendered.source_map.len(), rendered.text.len());
+    }
+
+    #[test]
+    fn parse_wiki_target_splits_path_heading_block_alias() {
+        let t = parse_wiki_target("路径/笔记#小节^blk|别名").unwrap();
+        assert_eq!(t.path.as_deref(), Some("路径/笔记"));
+        assert_eq!(t.heading.as_deref(), Some("小节"));
+        assert_eq!(t.block.as_deref(), Some("blk"));
+        assert_eq!(t.alias.as_deref(), Some("别名"));
+
+        let local = parse_wiki_target("#本文锚点").unwrap();
+        assert!(local.is_local_anchor());
+        assert_eq!(local.path, None);
+        assert_eq!(local.heading.as_deref(), Some("本文锚点"));
+        assert_eq!(local.display(), "本文 › 本文锚点");
+
+        let plain = parse_wiki_target("笔记").unwrap();
+        assert_eq!(plain.path.as_deref(), Some("笔记"));
+        assert_eq!(plain.display(), "笔记");
+        assert!(parse_wiki_target("   ").is_none());
+    }
+
+    #[test]
     fn highlight_markup_strips_markers_and_maps_offsets() {
         let src = "普通 ==关键词== 与 `==非高亮代码==`";
         let (src_spans, rendered) = parse_inline(src);
@@ -899,5 +1378,65 @@ mod tests {
                 .iter()
                 .any(|s| s.style.code && s.style.highlight)
         );
+    }
+
+    // ---- 参考式链接（跨块定义，需要 DocDefs） ----
+
+    fn defs_of(md: &str) -> crate::defs::DocDefs {
+        (*crate::Document::from_markdown(md).defs()).clone()
+    }
+
+    #[test]
+    fn reference_link_resolves_when_def_is_elsewhere() {
+        // 定义在另一个块里：单块解析（parse_inline）看不到，必须传 DocDefs
+        let defs = defs_of("[ref]: https://example.com\n");
+        let block = "参见[文档][ref]说明";
+        let (_, with_defs) = parse_inline_with_defs(block, &defs);
+        assert_eq!(with_defs.text, "参见文档说明");
+        assert!(
+            with_defs.spans.iter().any(|s| s.style.link),
+            "应产出链接样式"
+        );
+
+        // 无定义时保持原文（回归基线行为）
+        let (_, without) = parse_inline(block);
+        assert_eq!(without.text, "参见[文档][ref]说明");
+        assert!(!without.spans.iter().any(|s| s.style.link));
+    }
+
+    #[test]
+    fn reference_link_label_matching_is_case_insensitive() {
+        let defs = defs_of("[My Ref]: https://x.example\n");
+        let (_, rendered) = parse_inline_with_defs("见[文档][my   ref]", &defs);
+        assert_eq!(rendered.text, "见文档");
+    }
+
+    #[test]
+    fn collapsed_and_shortcut_reference_links() {
+        let defs = defs_of("[doc]: https://a.example\n\n[abbr]: https://b.example \"B\"\n");
+        let (_, collapsed) = parse_inline_with_defs("看[doc][]", &defs);
+        assert_eq!(collapsed.text, "看doc");
+        let (_, shortcut) = parse_inline_with_defs("看[abbr]", &defs);
+        assert_eq!(shortcut.text, "看abbr");
+    }
+
+    #[test]
+    fn unresolved_reference_keeps_original_text() {
+        let defs = defs_of("[other]: https://a.example\n");
+        let (_, rendered) = parse_inline_with_defs("看[doc][missing]", &defs);
+        assert_eq!(rendered.text, "看[doc][missing]");
+    }
+
+    #[test]
+    fn link_url_at_resolves_reference_links_with_defs() {
+        let defs = defs_of("[ref]: https://example.com\n");
+        let block = "参见[文档][ref]说明";
+        let inside = block.find("文档").unwrap();
+        assert_eq!(
+            link_url_at_with_defs(block, inside, &defs),
+            Some("https://example.com".to_string())
+        );
+        // 不带定义索引时解析不到
+        assert_eq!(link_url_at(block, inside), None);
     }
 }

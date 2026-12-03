@@ -22,7 +22,19 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
     let mut open_fence: Option<(char, usize)> = None;
     let mut open_html: Option<HtmlBlockEnd> = None;
 
-    let mut line_start = 0;
+    // YAML frontmatter 只在文档最开头生效（Jekyll/Hugo/Obsidian 约定）。
+    // 未闭合时**不**认作 frontmatter：退回原行为（`---` → 分割线 + Setext），
+    // 避免把整篇文档吞进一个块。
+    let mut scan_from = 0usize;
+    if let Some(fm_end) = frontmatter_end(text) {
+        blocks.push((0..fm_end, BlockKind::Frontmatter));
+        if fm_end >= text.len() {
+            return blocks;
+        }
+        scan_from = fm_end + 1;
+    }
+
+    let mut line_start = scan_from;
     loop {
         let line_end = text[line_start..]
             .find('\n')
@@ -419,6 +431,56 @@ pub fn is_html_block_closed(block_text: &str) -> bool {
     }
 }
 
+/// YAML frontmatter 的结束位置（闭合行**末字节**，不含其后的换行）。
+///
+/// 判定（与 Jekyll/Hugo/Obsidian 一致）：
+/// * 文档**首个字符**必须是 `-`（前面不允许空行/缩进）；
+/// * 首行去掉行尾空白后必须恰好是 `---`；
+/// * 向下找到独占一行的 `---` 或 `...`（允许行尾空白）。
+///
+/// 找不到闭合行返回 `None`——调用方应退回普通解析，不能把全文吞掉。
+pub fn frontmatter_end(text: &str) -> Option<usize> {
+    let first_end = text.find('\n').unwrap_or(text.len());
+    let first = text[..first_end].trim_end_matches([' ', '\t', '\r']);
+    if first != "---" {
+        return None;
+    }
+    let mut cursor = if first_end >= text.len() {
+        return None;
+    } else {
+        first_end + 1
+    };
+    while cursor <= text.len() {
+        let line_end = text[cursor..]
+            .find('\n')
+            .map_or(text.len(), |pos| cursor + pos);
+        let line = text[cursor..line_end].trim_end_matches([' ', '\t', '\r']);
+        if line == "---" || line == "..." {
+            return Some(line_end);
+        }
+        if line_end >= text.len() {
+            return None;
+        }
+        cursor = line_end + 1;
+    }
+    None
+}
+
+/// 剥掉 frontmatter，返回 `(正文, frontmatter 原文)`。
+///
+/// 导出层用它把元信息从正文里剔除（HTML/PDF/DOCX 三处各一行），
+/// 与块解析共用同一判定，避免「编辑器认、导出不认」的漂移。
+pub fn strip_frontmatter(markdown: &str) -> (&str, Option<&str>) {
+    match frontmatter_end(markdown) {
+        Some(end) => {
+            let fm = &markdown[..end];
+            let rest = &markdown[(end + 1).min(markdown.len())..];
+            (rest, Some(fm))
+        }
+        None => (markdown, None),
+    }
+}
+
 /// Footnote 定义头：`[^label]:` 或 `[^label]: 内容`。
 fn parse_footnote_def(trimmed: &str, indent: usize) -> Option<String> {
     if indent > 3 {
@@ -440,47 +502,162 @@ fn parse_footnote_def(trimmed: &str, indent: usize) -> Option<String> {
 
 /// Link Reference Definition：`[label]: url` 或 `[label]: <url> "title"`。
 fn is_link_def(trimmed: &str, indent: usize) -> bool {
+    parse_link_def(trimmed, indent).is_some()
+}
+
+/// 扫描块文本中的脚注引用 `[^label]`（返回 `(块内字节偏移, label)`）。
+///
+/// 只做字面扫描，不判断是否有对应定义——定义存在性由 `DocDefs` 判定。
+/// 跳过行内代码 `` `...` ``、行内数学 `$...$` 与反斜杠转义，避免把
+/// 代码里的 `[^x]` 当成引用。围栏代码块由调用方整块跳过。
+pub fn scan_footnote_refs(block_text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let bytes = block_text.as_bytes();
+    let mut i = 0usize;
+    let mut in_code = false;
+    let mut in_math = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'`' => {
+                in_code = !in_code;
+                i += 1;
+                continue;
+            }
+            b'$' if !in_code => {
+                in_math = !in_math;
+                i += 1;
+                continue;
+            }
+            b'[' if !in_code && !in_math => {
+                if bytes.get(i + 1) == Some(&b'^')
+                    && let Some(rest) = block_text.get(i + 2..)
+                    && let Some(close) = rest.find(']')
+                {
+                    let label = &rest[..close];
+                    if !label.is_empty()
+                        && !label.contains(['[', ']', '\n', '\r'])
+                        && !label.starts_with(' ')
+                    {
+                        out.push((i, label.to_string()));
+                        i += 2 + close + 1;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 解析链接引用定义 → `(归一化 label, destination, title)`。
+///
+/// label 按 CommonMark 归一：小写 + 连续空白折叠为单个空格（引用处同样归一，
+/// 因此 `[Ref]` 与 `[ref]: url` 能对上）。
+pub fn parse_link_def(trimmed: &str, indent: usize) -> Option<(String, String, String)> {
     if indent > 3 || !trimmed.starts_with('[') || trimmed.starts_with("[^") {
-        return false;
+        return None;
     }
     let inner = &trimmed[1..];
-    let Some(close) = inner.find("]:") else {
-        return false;
-    };
+    let close = inner.find("]:")?;
     let label = &inner[..close];
     if label.trim().is_empty() || label.contains('[') || label.contains(']') {
-        return false;
+        return None;
     }
     let after_colon = inner[close + 2..].trim_start_matches([' ', '\t']);
     if after_colon.is_empty() {
-        return false;
+        return None;
     }
-    let after_dest = if let Some(rest) = after_colon.strip_prefix('<') {
-        let Some(end) = rest.find('>') else {
-            return false;
-        };
+    let (dest, after_dest) = if let Some(rest) = after_colon.strip_prefix('<') {
+        let end = rest.find('>')?;
         if rest[..end].contains('<') {
-            return false;
+            return None;
         }
-        &rest[end + 1..]
+        (&rest[..end], &rest[end + 1..])
     } else {
         let end = after_colon.find([' ', '\t']).unwrap_or(after_colon.len());
         if end == 0 {
-            return false;
+            return None;
         }
-        &after_colon[end..]
+        (&after_colon[..end], &after_colon[end..])
     };
     let tail = after_dest.trim();
-    if tail.is_empty() {
-        return true;
+    let title = if tail.is_empty() {
+        String::new()
+    } else {
+        // destination 与 title 之间必须有空白分隔
+        if after_dest.len() == after_dest.trim_start_matches([' ', '\t']).len() {
+            return None;
+        }
+        let (open, close_ch) = match tail.chars().next()? {
+            '"' => ('"', '"'),
+            '\'' => ('\'', '\''),
+            '(' => ('(', ')'),
+            _ => return None,
+        };
+        if tail.len() < 2 || !tail.ends_with(close_ch) || !tail.starts_with(open) {
+            return None;
+        }
+        tail[1..tail.len() - 1].to_string()
+    };
+    Some((normalize_link_label(label), dest.to_string(), title))
+}
+
+/// 链接/脚注 label 归一：小写 + 空白折叠（引用处与定义处同一规则）。
+pub fn normalize_link_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut last_space = false;
+    for ch in label.trim().chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            last_space = false;
+        }
     }
-    // 允许 destination 与 title 之间以空白分隔，title 使用 "..." / '...' / (...) 包裹
-    if after_dest.len() == after_dest.trim_start_matches([' ', '\t']).len() {
-        return false;
+    out
+}
+
+/// 扫描文档中的全部行内标签（`#tag`），**跳过代码块 / HTML 块 / 定义块**。
+///
+/// 返回 `(源码字节偏移, 标签名)`，按出现顺序排列。工作区索引用它建标签面板。
+pub fn scan_tags(markdown: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (range, kind) in parse_blocks(markdown) {
+        // 代码/HTML/链接定义/脚注定义里的 `#` 不是正文标签
+        if matches!(
+            kind,
+            BlockKind::CodeBlock { .. }
+                | BlockKind::HtmlBlock
+                | BlockKind::LinkDef
+                | BlockKind::FootnoteDef { .. }
+        ) {
+            continue;
+        }
+        let text = &markdown[range.start..range.end];
+        for hit in crate::tags::scan_inline_tags(text) {
+            out.push((range.start + hit.range.start, hit.name));
+        }
     }
-    (tail.len() >= 2 && tail.starts_with('"') && tail.ends_with('"'))
-        || (tail.len() >= 2 && tail.starts_with('\'') && tail.ends_with('\''))
-        || (tail.len() >= 2 && tail.starts_with('(') && tail.ends_with(')'))
+    out
+}
+
+/// 脚注定义 → `label`（供文档级定义索引使用；与块解析同一判定）。
+pub fn footnote_def_label(block_text: &str) -> Option<String> {
+    let first = block_text.lines().next().unwrap_or("");
+    let trimmed = first.trim_start_matches([' ', '\t']);
+    let indent = first.len() - trimmed.len();
+    parse_footnote_def(trimmed, indent)
 }
 
 /// GFM 分隔行：只含 |、-、: 与空格，且至少一个分段有 '-'。
@@ -1240,6 +1417,21 @@ mod tests {
             ]
         );
         doc_check(inline_case);
+    }
+
+    #[test]
+    fn scan_tags_skips_code_and_definition_blocks() {
+        let md = "# 标题\n\n正文 #rust 与 #笔记\n\n```bash\n# 不是标签\n# include <x>\n```\n\n[ref]: https://example.com/#frag\n";
+        let tags: Vec<String> = scan_tags(md).into_iter().map(|(_, n)| n).collect();
+        assert_eq!(tags, ["rust", "笔记"], "代码块/链接定义里的 # 不算");
+    }
+
+    #[test]
+    fn scan_tags_reports_document_offsets() {
+        let md = "# 标题\n\n正文 #rust\n";
+        let hits = scan_tags(md);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(&md[hits[0].0..hits[0].0 + 5], "#rust");
     }
 
     #[test]

@@ -38,20 +38,21 @@ use nmd_ui::block_prototype::{
     Cut as BlockCut, DeleteForward as BlockDelete, Down as BlockDown,
     DuplicateLine as BlockDuplicateLine, EditorEvent, End as BlockEnd, Enter,
     ExportDocx as BlockExportDocx, ExportHtml as BlockExportHtml, ExportPdf as BlockExportPdf,
-    Heading1 as BlockHeading1, Heading2 as BlockHeading2, Heading3 as BlockHeading3,
-    Heading4 as BlockHeading4, Heading5 as BlockHeading5, Heading6 as BlockHeading6,
-    Home as BlockHome, Indent as BlockIndent, InsertCodeBlock as BlockInsertCodeBlock,
-    InsertLink as BlockInsertLink, InsertMathBlock as BlockInsertMathBlock, Left as BlockLeft,
-    MoveLineDown as BlockMoveLineDown, MoveLineUp as BlockMoveLineUp, New as BlockNew,
-    NextTab as BlockNextTab, Open as BlockOpen, OpenFolder as BlockOpenFolder,
-    OpenSettings as BlockOpenSettings, Outdent as BlockOutdent, PageDown as BlockPageDown,
-    PageUp as BlockPageUp, Paste as BlockPaste, PrevTab as BlockPrevTab,
-    QuickOpen as BlockQuickOpen, Redo as BlockRedo, Right as BlockRight, Save as BlockSave,
-    SaveAs as BlockSaveAs, SearchClose as BlockSearchClose, SearchNext as BlockSearchNext,
-    SearchOpen as BlockSearchOpen, SearchPrev as BlockSearchPrev, SelectAll as BlockSelectAll,
-    SelectDown as BlockSelectDown, SelectEnd as BlockSelectEnd, SelectHome as BlockSelectHome,
-    SelectLeft as BlockSelectLeft, SelectPageDown as BlockSelectPageDown,
-    SelectPageUp as BlockSelectPageUp, SelectRight as BlockSelectRight, SelectUp as BlockSelectUp,
+    GotoLine as BlockGotoLine, Heading1 as BlockHeading1, Heading2 as BlockHeading2,
+    Heading3 as BlockHeading3, Heading4 as BlockHeading4, Heading5 as BlockHeading5,
+    Heading6 as BlockHeading6, Home as BlockHome, Indent as BlockIndent,
+    InsertCodeBlock as BlockInsertCodeBlock, InsertLink as BlockInsertLink,
+    InsertMathBlock as BlockInsertMathBlock, Left as BlockLeft, MoveLineDown as BlockMoveLineDown,
+    MoveLineUp as BlockMoveLineUp, New as BlockNew, NextTab as BlockNextTab, Open as BlockOpen,
+    OpenFolder as BlockOpenFolder, OpenSettings as BlockOpenSettings, Outdent as BlockOutdent,
+    PageDown as BlockPageDown, PageUp as BlockPageUp, Paste as BlockPaste, PrevTab as BlockPrevTab,
+    QuickOpen as BlockQuickOpen, Redo as BlockRedo, ReopenClosedTab as BlockReopenClosedTab,
+    Right as BlockRight, Save as BlockSave, SaveAs as BlockSaveAs, SearchClose as BlockSearchClose,
+    SearchNext as BlockSearchNext, SearchOpen as BlockSearchOpen, SearchPrev as BlockSearchPrev,
+    SelectAll as BlockSelectAll, SelectDown as BlockSelectDown, SelectEnd as BlockSelectEnd,
+    SelectHome as BlockSelectHome, SelectLeft as BlockSelectLeft,
+    SelectPageDown as BlockSelectPageDown, SelectPageUp as BlockSelectPageUp,
+    SelectRight as BlockSelectRight, SelectUp as BlockSelectUp,
     SelectWordLeft as BlockSelectWordLeft, SelectWordRight as BlockSelectWordRight,
     ToggleBold as BlockToggleBold, ToggleBulletList as BlockToggleBulletList,
     ToggleHighlight as BlockToggleHighlight, ToggleInlineCode as BlockToggleInlineCode,
@@ -61,7 +62,8 @@ use nmd_ui::block_prototype::{
     ToggleSidebar as BlockToggleSidebar, ToggleSourceMode as BlockToggleSourceMode,
     ToggleStrikethrough as BlockToggleStrikethrough, ToggleTaskList as BlockToggleTaskList,
     Undo as BlockUndo, Up as BlockUp, WordLeft as BlockWordLeft, WordRight as BlockWordRight,
-    WorkspaceSearchOpen as BlockWorkspaceSearchOpen,
+    WorkspaceSearchOpen as BlockWorkspaceSearchOpen, ZoomIn as BlockZoomIn,
+    ZoomOut as BlockZoomOut, ZoomReset as BlockZoomReset,
 };
 use nmd_ui::settings_window;
 use std::path::PathBuf;
@@ -260,6 +262,23 @@ fn main() {
                 EditorEvent::OpenUrl(url) => {
                     if let Some(target) = url.strip_prefix("wiki:") {
                         open_wiki_link(&root, target, cx);
+                    } else if let Some(anchor) = url.strip_prefix('#') {
+                        // 文档内锚点 `[文本](#小节)`：在本文按 slug 查标题块，
+                        // 绝不能交给系统浏览器（会打开一个不存在的 URL）。
+                        let anchor = anchor.to_string();
+                        let found = root.update(cx, |view, cx| {
+                            match view.heading_offset_for_slug(&anchor) {
+                                Some(offset) => {
+                                    view.jump_to_offset(offset, cx);
+                                    true
+                                }
+                                None => false,
+                            }
+                        });
+                        if !found {
+                            let msg = format!("未找到文档内锚点：#{anchor}");
+                            root.update(cx, |view, cx| view.set_note(Some(msg), cx));
+                        }
                     } else {
                         cx.open_url(url);
                     }
@@ -512,6 +531,13 @@ fn editor_keymap() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-shift-e", BlockExportHtml, None),
         KeyBinding::new("secondary-shift-o", BlockOpenFolder, None),
         KeyBinding::new("secondary-w", BlockCloseTab, None),
+        KeyBinding::new("secondary-shift-t", BlockReopenClosedTab, None),
+        // 字号缩放（Ctrl+= / Ctrl+- / Ctrl+Shift+0 重置；Ctrl+0 已用于「正文段落」）
+        KeyBinding::new("secondary-=", BlockZoomIn, None),
+        KeyBinding::new("secondary-+", BlockZoomIn, None),
+        KeyBinding::new("secondary--", BlockZoomOut, None),
+        KeyBinding::new("secondary-shift-0", BlockZoomReset, None),
+        KeyBinding::new("secondary-g", BlockGotoLine, None),
         KeyBinding::new("secondary-tab", BlockNextTab, None),
         KeyBinding::new("secondary-shift-tab", BlockPrevTab, None),
         KeyBinding::new("secondary-k", BlockQuickOpen, None),

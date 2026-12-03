@@ -1145,6 +1145,17 @@ impl Render for SettingsWindow {
                         },
                         cx,
                     ))
+                    .child(toggle_switch_row(
+                        "显示行号栏",
+                        "在版心左侧显示行号（不改变正文宽度与点击定位）",
+                        self.settings.show_line_numbers,
+                        &theme,
+                        |this, _, _, cx| {
+                            this.settings.show_line_numbers = !this.settings.show_line_numbers;
+                            this.apply_settings(cx);
+                        },
+                        cx,
+                    ))
                     .into_any_element()
             }
             SettingsTab::Ai => {
@@ -1431,7 +1442,22 @@ impl Render for SettingsWindow {
                     .child(shortcut_row("Ctrl+K", "快速切换工作区/最近文件", &theme))
                     .child(shortcut_row(
                         "Ctrl+Tab / Ctrl+Shift+Tab",
-                        "切换下一/上一标签页",
+                        "切换下一/上一标签页（标签可拖拽重排）",
+                        &theme,
+                    ))
+                    .child(shortcut_row(
+                        "Ctrl+W / Ctrl+Shift+T",
+                        "关闭当前标签 / 恢复刚关闭的标签",
+                        &theme,
+                    ))
+                    .child(shortcut_row(
+                        "Ctrl+G",
+                        "跳转到指定行（42 或 42:8 行:列）",
+                        &theme,
+                    ))
+                    .child(shortcut_row(
+                        "Ctrl+= / Ctrl+- / Ctrl+Shift+0",
+                        "放大 / 缩小 / 重置字号",
                         &theme,
                     ))
                     .child(shortcut_row(

@@ -371,6 +371,49 @@ pub(crate) fn open_wiki_link(root: &Entity<BlockPrototype>, target: &str, cx: &m
     if raw.is_empty() {
         return;
     }
+    // 三段拆分：`路径#标题^块号`。只有路径部分参与文件定位/创建，
+    // 否则 `[[笔记#小节]]` 会被当成文件名 `笔记#小节.md` 并在磁盘上
+    // 撒出一个垃圾文件（这是接入 Obsidian 式双链后最容易踩的坑）。
+    let Some(parsed) = nmd_core::inline::parse_wiki_target(raw) else {
+        root.update(cx, |view, cx| {
+            view.set_note(Some(format!("无效的双链目标：[[{raw}]]")), cx);
+        });
+        return;
+    };
+    if let Some(block) = &parsed.block {
+        // 块引用（`^id`）需要文档模型支持块 ID，当前只提示不定位
+        root.update(cx, |view, cx| {
+            view.set_note(
+                Some(format!("块引用定位暂不支持：^{block}（已定位到笔记开头）")),
+                cx,
+            );
+        });
+    }
+    // 纯本文锚点 `[[#小节]]`：不涉及文件，直接在当前文档内跳转
+    if parsed.is_local_anchor() && parsed.path.is_none() {
+        let Some(heading) = parsed.heading.clone() else {
+            return;
+        };
+        let slug = nmd_core::slug::slugify_heading(&heading);
+        let found = root.update(cx, |view, cx| match view.heading_offset_for_slug(&slug) {
+            Some(offset) => {
+                view.jump_to_offset(offset, cx);
+                true
+            }
+            None => false,
+        });
+        if !found {
+            root.update(cx, |view, cx| {
+                view.set_note(Some(format!("未找到本文标题：#{heading}")), cx);
+            });
+        }
+        return;
+    }
+    let raw = parsed.path.clone().unwrap_or_default();
+    if raw.is_empty() {
+        return;
+    }
+    let raw = raw.as_str();
     let with_ext = if raw.ends_with(".md") || raw.ends_with(".markdown") {
         raw.to_string()
     } else {
@@ -410,7 +453,16 @@ pub(crate) fn open_wiki_link(root: &Entity<BlockPrototype>, target: &str, cx: &m
         None
     });
 
+    // 带 `#标题` 时，打开后按 slug 定位到对应标题
+    let heading_slug = parsed
+        .heading
+        .as_ref()
+        .map(|h| nmd_core::slug::slugify_heading(h));
+
     if let Some(path) = found {
+        root.update(cx, |view, _| {
+            view.set_pending_anchor(path.clone(), heading_slug.clone());
+        });
         open_paths_async(root, vec![path], true, cx);
     } else if !raw.contains("..") {
         // 目标笔记不存在时，自动在当前文档目录或工作区根目录创建并打开
@@ -713,11 +765,7 @@ pub(crate) fn build_session_state(
         active_tab: snap.active_tab,
         workspace_dir: snap.workspace_dir,
         sidebar_open: snap.sidebar_open,
-        sidebar_tab: match snap.sidebar_tab {
-            SidebarTab::Files => "files".to_string(),
-            SidebarTab::Search => "search".to_string(),
-            SidebarTab::Outline => "outline".to_string(),
-        },
+        sidebar_tab: snap.sidebar_tab.name().to_string(),
         preview_mode: snap.preview_mode,
         source_mode: snap.source_mode,
         expanded_folders: snap.expanded_folders,
@@ -789,11 +837,7 @@ pub(crate) fn restore_session_async(
                     active_tab,
                     workspace_dir: session.workspace_dir,
                     sidebar_open: session.sidebar_open,
-                    sidebar_tab: match session.sidebar_tab.as_str() {
-                        "outline" => SidebarTab::Outline,
-                        "search" => SidebarTab::Search,
-                        _ => SidebarTab::Files,
-                    },
+                    sidebar_tab: SidebarTab::from_name(&session.sidebar_tab),
                     preview_mode: session.preview_mode,
                     source_mode: session.source_mode,
                     expanded_folders: session.expanded_folders,

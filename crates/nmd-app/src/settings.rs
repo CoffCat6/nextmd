@@ -46,6 +46,9 @@ pub struct Settings {
     pub code_wrap: bool,
     /// 启动时是否恢复上次会话。
     pub restore_session: bool,
+    /// 是否显示行号栏（默认关闭）。
+    #[serde(default)]
+    pub show_line_numbers: bool,
     /// AI API 端点。
     pub ai_endpoint: String,
     /// AI 模型名。
@@ -145,6 +148,7 @@ impl Default for Settings {
             typewriter_scroll: false,
             code_wrap: false,
             restore_session: true,
+            show_line_numbers: false,
             ai_endpoint: "https://api.openai.com/v1".into(),
             ai_model: "gpt-4o-mini".into(),
             ai_api_key: String::new(),
@@ -177,6 +181,7 @@ impl Settings {
             typewriter_scroll: self.typewriter_scroll,
             code_wrap: self.code_wrap,
             restore_session: self.restore_session,
+            show_line_numbers: self.show_line_numbers,
             ai_endpoint: self.ai_endpoint.clone(),
             ai_model: self.ai_model.clone(),
             ai_api_key: self.ai_api_key.clone(),
@@ -219,6 +224,7 @@ impl Settings {
             typewriter_scroll: ui.typewriter_scroll,
             code_wrap: ui.code_wrap,
             restore_session: ui.restore_session,
+            show_line_numbers: ui.show_line_numbers,
             ai_endpoint: ui.ai_endpoint.clone(),
             ai_model: ui.ai_model.clone(),
             ai_api_key: ui.ai_api_key.clone(),

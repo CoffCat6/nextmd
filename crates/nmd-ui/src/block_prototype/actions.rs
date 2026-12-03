@@ -851,6 +851,15 @@ impl BlockPrototype {
         self.close_tab(self.active_tab, cx);
     }
 
+    pub(super) fn reopen_closed_tab_action(
+        &mut self,
+        _: &ReopenClosedTab,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reopen_closed_tab(cx);
+    }
+
     pub(super) fn export_docx_action(
         &mut self,
         _: &ExportDocx,
@@ -1117,6 +1126,46 @@ impl BlockPrototype {
 
     pub(super) fn body_text(&mut self, _: &BodyText, _: &mut Window, cx: &mut Context<Self>) {
         self.set_heading_level(0, cx);
+    }
+
+    /// 字号缩放（`Ctrl+=` / `Ctrl+-`）：按 1px 步进，落在设置窗口同一个区间内。
+    ///
+    /// 直接改 `settings.base_font_size` 并 bump `settings_gen`：行高表与视觉行数
+    /// 都靠这个代次做脏检测，因此不需要额外失效逻辑。同时 emit 设置变更以持久化。
+    pub(super) fn zoom_font_by(&mut self, delta: f32, cx: &mut Context<Self>) {
+        const MIN: f32 = 12.0;
+        const MAX: f32 = 28.0;
+        let next = (self.settings.base_font_size + delta).clamp(MIN, MAX);
+        if (next - self.settings.base_font_size).abs() < f32::EPSILON {
+            return;
+        }
+        self.settings.base_font_size = next;
+        self.settings_gen += 1;
+        let msg = format!("字号：{next:.0}px");
+        self.set_note(Some(msg), cx);
+        cx.emit(EditorEvent::SettingsChanged);
+        cx.notify();
+    }
+
+    pub(super) fn zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_font_by(1.0, cx);
+    }
+
+    pub(super) fn zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_font_by(-1.0, cx);
+    }
+
+    /// 恢复默认字号（18px，与 `UiSettings::default` 一致）。
+    pub(super) fn zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        let next = 18.0f32;
+        if (next - self.settings.base_font_size).abs() < f32::EPSILON {
+            return;
+        }
+        self.settings.base_font_size = next;
+        self.settings_gen += 1;
+        self.set_note(Some("字号已重置为 18px".into()), cx);
+        cx.emit(EditorEvent::SettingsChanged);
+        cx.notify();
     }
 
     pub(super) fn indent_action(

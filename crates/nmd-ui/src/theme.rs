@@ -571,6 +571,8 @@ pub struct UiSettings {
     pub code_wrap: bool,
     /// 启动时自动恢复上次会话（工作区/标签页/窗口几何）。
     pub restore_session: bool,
+    /// 在版心左侧显示行号栏（默认关闭；不影响布局与点击命中）。
+    pub show_line_numbers: bool,
     pub ai_endpoint: String,
     pub ai_model: String,
     pub ai_api_key: String,
@@ -613,6 +615,7 @@ impl Default for UiSettings {
             typewriter_scroll: false,
             code_wrap: false,
             restore_session: true,
+            show_line_numbers: false,
             ai_endpoint: "https://api.openai.com/v1".into(),
             ai_model: "gpt-4o-mini".into(),
             ai_api_key: String::new(),

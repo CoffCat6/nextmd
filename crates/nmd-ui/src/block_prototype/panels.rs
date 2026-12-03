@@ -288,8 +288,12 @@ pub(super) fn tabs_bar(
             tab_div
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         this.switch_tab(idx, cx);
+                        this.tab_drag = Some(TabDrag {
+                            index: idx,
+                            origin_x: f32::from(event.position.x),
+                        });
                     }),
                 )
                 .on_mouse_down(
@@ -335,6 +339,23 @@ pub(super) fn tabs_bar(
         .bg(rgb(theme.surface))
         .border_b_1()
         .border_color(rgb(theme.overlay))
+        // 松开鼠标即结束拖拽（标签栏不在编辑器元素内，需单独处理）
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                if this.tab_drag.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                if this.tab_drag.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        )
         .child(
             div()
                 .relative()
@@ -348,6 +369,35 @@ pub(super) fn tabs_bar(
                         .overflow_x_scroll()
                         .track_scroll(scroll_handle)
                         .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+                        // 拖拽重排：按下起点记在 `on_mouse_down`（见标签项），
+                        // 这里按位移逐格交换相邻标签；松开即结束（见根节点 on_mouse_up）。
+                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                            let Some(drag) = this.tab_drag else {
+                                return;
+                            };
+                            if !event.dragging() {
+                                return;
+                            }
+                            // 阈值 48px：小于半个标签宽度，避免点选时误触发
+                            const STEP: f32 = 48.0;
+                            let dx = f32::from(event.position.x) - drag.origin_x;
+                            if dx.abs() < STEP {
+                                return;
+                            }
+                            let dir: isize = if dx > 0.0 { 1 } else { -1 };
+                            let target = drag.index as isize + dir;
+                            if target < 0 || target as usize >= this.tabs.len() {
+                                this.tab_drag = None;
+                                return;
+                            }
+                            let target = target as usize;
+                            this.swap_tabs(drag.index, target, cx);
+                            // 交换后基准点随标签一起移动，避免连续触发
+                            this.tab_drag = Some(TabDrag {
+                                index: target,
+                                origin_x: f32::from(event.position.x),
+                            });
+                        }))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1103,7 +1153,7 @@ pub(super) fn table_floating_toolbar(
         .into_any_element()
 }
 
-/// 侧边栏抽屉：文件夹目录 / 全局搜索 / 文档大纲与反向链接切换。
+/// 侧边栏抽屉：文件夹目录 / 全局搜索 / 文档大纲 · 反向链接 / 标签面板。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sidebar_drawer(
     theme: &Theme,
@@ -1116,9 +1166,15 @@ pub(super) fn sidebar_drawer(
     collapsed_outline: &HashSet<usize>,
     cursor_offset: usize,
     backlinks: &[BacklinkHit],
+    tags: &[(String, Vec<(PathBuf, usize)>)],
+    selected_tag: Option<&str>,
+    tag_filter_input: &Entity<TextInput>,
     workspace_search_input: &Entity<TextInput>,
     workspace_search_case: bool,
+    workspace_search_whole_word: bool,
+    workspace_search_regex: bool,
     workspace_search_hits: &[WorkspaceSearchHit],
+    workspace_search_limited: bool,
     current_path: Option<&Path>,
     renaming_path: Option<&Path>,
     rename_input: &Entity<TextInput>,
@@ -1126,6 +1182,42 @@ pub(super) fn sidebar_drawer(
     scrollbar: &crate::scrollbar::ScrollbarState,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
+    /// 侧边栏选项卡按钮（选中态高亮）。
+    fn tab_button(
+        theme: &Theme,
+        label: &'static str,
+        active: bool,
+        on_click: impl Fn(&mut BlockPrototype, &mut Window, &mut Context<BlockPrototype>) + 'static,
+        cx: &mut Context<BlockPrototype>,
+    ) -> gpui::AnyElement {
+        div()
+            .flex_1()
+            .py_0p5()
+            .rounded_sm()
+            .text_center()
+            .text_xs()
+            .cursor_pointer()
+            .bg(if active {
+                rgb(theme.body_bg)
+            } else {
+                rgb(theme.surface)
+            })
+            .text_color(if active {
+                rgb(theme.fg)
+            } else {
+                rgb(theme.muted)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    on_click(this, window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(label)
+            .into_any_element()
+    }
+
     div()
         .w(px(248.))
         .flex_shrink_0()
@@ -1135,7 +1227,7 @@ pub(super) fn sidebar_drawer(
         .border_r_1()
         .border_color(rgb(theme.overlay))
         .child(
-            // 选项卡切换头：[📁 目录] [🔍 搜索] [📑 大纲]
+            // 选项卡切换头：[目录] [搜索] [大纲] [标签]
             div()
                 .h(px(32.))
                 .flex()
@@ -1146,90 +1238,50 @@ pub(super) fn sidebar_drawer(
                 .gap_1()
                 .border_b_1()
                 .border_color(rgb(theme.overlay))
-                .child(
-                    div()
-                        .flex_1()
-                        .py_0p5()
-                        .rounded_sm()
-                        .text_center()
-                        .text_xs()
-                        .cursor_pointer()
-                        .bg(if tab == SidebarTab::Files {
-                            rgb(theme.body_bg)
-                        } else {
-                            rgb(theme.surface)
-                        })
-                        .text_color(if tab == SidebarTab::Files {
-                            rgb(theme.fg)
-                        } else {
-                            rgb(theme.muted)
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.sidebar_tab = SidebarTab::Files;
-                                cx.notify();
-                            }),
-                        )
-                        .child("目录"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .py_0p5()
-                        .rounded_sm()
-                        .text_center()
-                        .text_xs()
-                        .cursor_pointer()
-                        .bg(if tab == SidebarTab::Search {
-                            rgb(theme.body_bg)
-                        } else {
-                            rgb(theme.surface)
-                        })
-                        .text_color(if tab == SidebarTab::Search {
-                            rgb(theme.fg)
-                        } else {
-                            rgb(theme.muted)
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.sidebar_tab = SidebarTab::Search;
-                                this.workspace_search_input.read(cx).focus(window);
-                                this.trigger_workspace_search(cx);
-                                cx.notify();
-                            }),
-                        )
-                        .child("搜索"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .py_0p5()
-                        .rounded_sm()
-                        .text_center()
-                        .text_xs()
-                        .cursor_pointer()
-                        .bg(if tab == SidebarTab::Outline {
-                            rgb(theme.body_bg)
-                        } else {
-                            rgb(theme.surface)
-                        })
-                        .text_color(if tab == SidebarTab::Outline {
-                            rgb(theme.fg)
-                        } else {
-                            rgb(theme.muted)
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.sidebar_tab = SidebarTab::Outline;
-                                this.refresh_backlinks(cx);
-                                cx.notify();
-                            }),
-                        )
-                        .child("大纲"),
-                ),
+                .child(tab_button(
+                    theme,
+                    "目录",
+                    tab == SidebarTab::Files,
+                    |this, _, cx| {
+                        this.sidebar_tab = SidebarTab::Files;
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(tab_button(
+                    theme,
+                    "搜索",
+                    tab == SidebarTab::Search,
+                    |this, window, cx| {
+                        this.sidebar_tab = SidebarTab::Search;
+                        this.workspace_search_input.read(cx).focus(window);
+                        this.trigger_workspace_search(cx);
+                    },
+                    cx,
+                ))
+                .child(tab_button(
+                    theme,
+                    "大纲",
+                    tab == SidebarTab::Outline,
+                    |this, _, cx| {
+                        this.sidebar_tab = SidebarTab::Outline;
+                        this.refresh_backlinks(cx);
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(tab_button(
+                    theme,
+                    "标签",
+                    tab == SidebarTab::Tags,
+                    |this, window, cx| {
+                        this.sidebar_tab = SidebarTab::Tags;
+                        this.tags_filter_input.read(cx).focus(window);
+                        this.refresh_tag_index(cx);
+                        cx.notify();
+                    },
+                    cx,
+                )),
         )
         .child(
             div()
@@ -1262,7 +1314,10 @@ pub(super) fn sidebar_drawer(
                                 dir,
                                 workspace_search_input,
                                 workspace_search_case,
+                                workspace_search_whole_word,
+                                workspace_search_regex,
                                 workspace_search_hits,
+                                workspace_search_limited,
                                 cx,
                             ),
                             SidebarTab::Outline => outline_tree_view(
@@ -1273,6 +1328,9 @@ pub(super) fn sidebar_drawer(
                                 backlinks,
                                 cx,
                             ),
+                            SidebarTab::Tags => {
+                                tags_tree_view(theme, dir, tags, selected_tag, tag_filter_input, cx)
+                            }
                         }),
                 )
                 .child(crate::scrollbar::Scrollbar::vertical(
@@ -1772,54 +1830,121 @@ fn folder_tree_view(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn workspace_search_view(
     theme: &Theme,
     dir: Option<&Path>,
     search_input: &Entity<TextInput>,
     case_sensitive: bool,
+    whole_word: bool,
+    use_regex: bool,
     hits: &[WorkspaceSearchHit],
+    limited: bool,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
     let query_empty = search_input.read(cx).content().trim().is_empty();
+    let query_text = search_input.read(cx).content();
+    let regex_invalid = use_regex && !nmd_engine::is_valid_regex(query_text.trim());
+
+    /// 搜索选项开关（Aa / 全词 / .*），与文档内查找栏同一套语义。
+    fn toggle_chip(
+        theme: &Theme,
+        label: &'static str,
+        active: bool,
+        error: bool,
+        on_click: impl Fn(&mut BlockPrototype, &mut Context<BlockPrototype>) + 'static,
+        cx: &mut Context<BlockPrototype>,
+    ) -> gpui::AnyElement {
+        let accent = if error { theme.red } else { theme.blue };
+        div()
+            .px_1p5()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_xs()
+            .border_1()
+            .border_color(if active || error {
+                rgb(accent)
+            } else {
+                rgb(theme.overlay)
+            })
+            .bg(if active {
+                rgba(theme.selection)
+            } else {
+                rgb(theme.body_bg)
+            })
+            .text_color(if active || error {
+                rgb(accent)
+            } else {
+                rgb(theme.muted)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    on_click(this, cx);
+                    cx.notify();
+                }),
+            )
+            .child(label)
+            .into_any_element()
+    }
+
     let header = div()
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
+        .flex_col()
         .gap_1()
-        .child(search_input.clone())
         .child(
             div()
-                .px_1p5()
-                .py_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_xs()
-                .border_1()
-                .border_color(if case_sensitive {
-                    rgb(theme.blue)
-                } else {
-                    rgb(theme.overlay)
-                })
-                .bg(if case_sensitive {
-                    rgba(theme.selection)
-                } else {
-                    rgb(theme.body_bg)
-                })
-                .text_color(if case_sensitive {
-                    rgb(theme.blue)
-                } else {
-                    rgb(theme.muted)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(search_input.clone()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(toggle_chip(
+                    theme,
+                    "Aa",
+                    case_sensitive,
+                    false,
+                    |this, cx| {
                         this.workspace_search_case = !this.workspace_search_case;
                         this.trigger_workspace_search(cx);
-                        cx.notify();
-                    }),
-                )
-                .child("Aa"),
+                    },
+                    cx,
+                ))
+                .child(toggle_chip(
+                    theme,
+                    "全词",
+                    whole_word,
+                    false,
+                    |this, cx| {
+                        this.workspace_search_whole_word = !this.workspace_search_whole_word;
+                        this.trigger_workspace_search(cx);
+                    },
+                    cx,
+                ))
+                .child(toggle_chip(
+                    theme,
+                    ".*",
+                    use_regex,
+                    regex_invalid,
+                    |this, cx| {
+                        this.workspace_search_regex = !this.workspace_search_regex;
+                        this.trigger_workspace_search(cx);
+                    },
+                    cx,
+                ))
+                .child(div().flex_1())
+                .children(
+                    regex_invalid
+                        .then(|| div().text_xs().text_color(rgb(theme.red)).child("正则无效")),
+                ),
         );
 
     let body: Vec<gpui::AnyElement> = if dir.is_none() {
@@ -1856,7 +1981,15 @@ fn workspace_search_view(
                 .px_1()
                 .text_xs()
                 .text_color(rgb(theme.muted))
-                .child(format!("共 {} 条匹配", hits.len()))
+                .child(format!(
+                    "共 {} 条匹配{}",
+                    hits.len(),
+                    if limited {
+                        "（已达上限，请细化关键词）"
+                    } else {
+                        ""
+                    }
+                ))
                 .into_any_element(),
         );
         for hit in hits {
@@ -2114,5 +2247,169 @@ pub(super) fn outline_tree_view(
         .flex_col()
         .gap_1()
         .children(sections)
+        .into_any_element()
+}
+
+/// 侧边栏标签面板：`#tag` 聚合列表 + 选中标签的文件清单。
+///
+/// 数据来自 `WorkspaceIndex::tag_index()`（会话内缓存，不再每次读盘）。
+/// 选中某个标签后列出含它的笔记，点击可按首次出现位置跳转。
+fn tags_tree_view(
+    theme: &Theme,
+    dir: Option<&Path>,
+    tags: &[(String, Vec<(PathBuf, usize)>)],
+    selected: Option<&str>,
+    filter_input: &Entity<TextInput>,
+    cx: &mut Context<BlockPrototype>,
+) -> gpui::AnyElement {
+    if dir.is_none() {
+        return div()
+            .p_3()
+            .text_xs()
+            .text_color(rgb(theme.muted))
+            .child("请先打开一个工作区文件夹。")
+            .into_any_element();
+    }
+    let filter = filter_input.read(cx).content().to_lowercase();
+    let visible: Vec<&(String, Vec<(PathBuf, usize)>)> = tags
+        .iter()
+        .filter(|(tag, _)| filter.is_empty() || tag.contains(&filter))
+        .collect();
+
+    let mut sections: Vec<gpui::AnyElement> = Vec::new();
+    sections.push(div().child(filter_input.clone()).into_any_element());
+
+    if tags.is_empty() {
+        sections.push(
+            div()
+                .p_3()
+                .text_xs()
+                .text_color(rgb(theme.muted))
+                .child("工作区暂无 #标签。在正文里写 #标签 即可（行首 # 后带空格是标题）。")
+                .into_any_element(),
+        );
+        return div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .children(sections)
+            .into_any_element();
+    }
+
+    if visible.is_empty() {
+        sections.push(
+            div()
+                .p_3()
+                .text_xs()
+                .text_color(rgb(theme.muted))
+                .child("没有匹配的标签")
+                .into_any_element(),
+        );
+        return div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .children(sections)
+            .into_any_element();
+    }
+
+    // 标签列表：名字 + 文件数；选中项展开其文件清单
+    let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(visible.len() + 4);
+    for (tag, files) in &visible {
+        let is_selected = selected == Some(tag.as_str());
+        let total: usize = files.iter().map(|(_, n)| *n).sum();
+        let tag_owned = (*tag).clone();
+        rows.push(
+            div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .bg(if is_selected {
+                    rgb(theme.body_bg)
+                } else {
+                    rgb(theme.surface)
+                })
+                .hover(|s| s.bg(rgb(theme.body_bg)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.select_tag(Some(tag_owned.clone()), cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if is_selected {
+                            rgb(theme.blue)
+                        } else {
+                            rgb(theme.fg)
+                        })
+                        .child(format!("#{tag}")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme.muted))
+                        .child(format!("{total}")),
+                )
+                .into_any_element(),
+        );
+        if is_selected {
+            for (path, count) in files {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                let target = path.clone();
+                rows.push(
+                    div()
+                        .pl_6()
+                        .pr_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .hover(|s| s.bg(rgb(theme.body_bg)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_tag_in_file(target.clone(), cx);
+                                window.focus(&this.focus.clone());
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme.fg))
+                                .truncate()
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme.muted))
+                                .child(format!("×{count}")),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .children(sections)
+        .children(rows)
         .into_any_element()
 }

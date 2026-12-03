@@ -28,6 +28,12 @@ pub(super) struct PrepaintState {
     image_boxes: Vec<ImageHitBox>,
     /// 行内及块级已渲染数学公式命中区。
     math_boxes: Vec<MathHitBox>,
+    /// 脚注上标命中区（点击跳到定义块）。
+    footnote_boxes: Vec<FootnoteHitBox>,
+    /// 脚注定义块编号前缀命中区（点击回跳到首次引用）。
+    footnote_back_boxes: Vec<FootnoteBackHitBox>,
+    /// 行号栏绘制数据（设置开启时收集；关闭时为空）。
+    line_numbers: Vec<LineNumberPaint>,
     /// 光标位于公式块或行内公式内时的实时预览浮层。
     math_preview: Option<MathPreviewCard>,
     /// AI 流式 Ghost Text 行几何（起始点 + 行高 + 分行塑形结果）。
@@ -300,6 +306,15 @@ pub(super) fn rebuild_heights(
             }
         }
 
+        if matches!(block.kind, BlockKind::Frontmatter) && active_block != Some(index) {
+            // 折叠为单行信息条：首行占一个行距 + 上下留白，其余行零高
+            heights[first_line] = pitch + top_margin + bottom_margin;
+            for line in first_line + 1..=last_line {
+                heights[line] = 0.0;
+            }
+            continue;
+        }
+
         if matches!(block.kind, BlockKind::MathBlock) && active_block != Some(index) {
             let formula = extract_math_formula(&doc.block_text(index));
             let key = math_cache_key(&formula, math_fg, px(base_size), false);
@@ -437,11 +452,22 @@ pub(super) struct RenderedRowInfo {
     pub(super) map: Vec<u32>,
 }
 
-/// 渲染态单行描述：`(内容, 行内跨度, 行首相对块起点的偏移, 行内 `$...$` 公式区间, 行内图片区间)`。
+/// 行号栏单条绘制数据（`show_line_numbers` 开启时收集）。
+#[derive(Clone, Copy)]
+pub(super) struct LineNumberPaint {
+    pub(super) line_no: usize,
+    pub(super) y: Pixels,
+    pub(super) height: Pixels,
+    pub(super) is_active_line: bool,
+}
+
+/// 渲染态单行描述：
+/// `(内容, 行内跨度, 行首相对块起点的偏移, 行内公式区间, 行内图片区间, 脚注引用区间)`。
 pub(super) type RenderedBlockLine = (
     String,
     Vec<InlineSpan>,
     usize,
+    Vec<(Range<usize>, String)>,
     Vec<(Range<usize>, String)>,
     Vec<(Range<usize>, String)>,
 );
@@ -458,6 +484,7 @@ pub(super) fn build_rendered_block(
     spans: &[InlineSpan],
     inline_maths: &[(Range<usize>, String)],
     inline_images: &[(Range<usize>, String)],
+    footnote_refs: &[(Range<usize>, String)],
 ) -> RenderedBlock {
     let mut lines = Vec::new();
     let mut offset = 0usize;
@@ -474,12 +501,18 @@ pub(super) fn build_rendered_block(
             .filter(|(r, _)| r.start >= offset && r.end <= end)
             .map(|(r, url)| ((r.start - offset)..(r.end - offset), url.clone()))
             .collect();
+        let line_footnotes = footnote_refs
+            .iter()
+            .filter(|(r, _)| r.start >= offset && r.end <= end)
+            .map(|(r, label)| ((r.start - offset)..(r.end - offset), label.clone()))
+            .collect();
         lines.push((
             line.to_string(),
             line_spans,
             offset,
             line_maths,
             line_images,
+            line_footnotes,
         ));
         offset = end + 1; // 跳过 '\n'
     }
@@ -502,6 +535,56 @@ pub(super) fn decode_image_bytes(key: &str) -> Option<(Arc<gpui::RenderImage>, u
         w,
         h,
     ))
+}
+
+/// 行号栏绘制：把行号画在版心左侧的 padding 区。
+///
+/// 刻意不做布局改动、不参与命中测试：`BlocksElement` 的几何、视口计算、
+/// 点击映射全部保持原样，行号纯粹是叠在上面的一层装饰。这样开启/关闭
+/// 行号栏对既有渲染路径零影响，代价是行号与正文的间距由版心的 `px_8`
+/// 内边距决定（约 32px，够放 4 位数行号）。
+fn paint_line_numbers(
+    numbers: &[LineNumberPaint],
+    bounds: Bounds<Pixels>,
+    theme: &crate::theme::Theme,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if numbers.is_empty() {
+        return;
+    }
+    // 右侧对齐到版心左边界再留 8px 间隙
+    let right_edge = bounds.origin.x - px(8.);
+    for item in numbers {
+        let label = item.line_no.to_string();
+        let color = if item.is_active_line {
+            rgb(theme.blue)
+        } else {
+            rgb(theme.muted)
+        };
+        let run = TextRun {
+            len: label.len(),
+            font: gpui::font("monospace"),
+            color: color.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped =
+            window
+                .text_system()
+                .shape_line(SharedString::from(label), px(11.), &[run], None);
+        let width = shaped.width;
+        let x = right_edge - width;
+        shaped
+            .paint(
+                point(x, item.y + (item.height - px(11. * 1.3)) / 2.0),
+                px(11. * 1.3),
+                window,
+                cx,
+            )
+            .ok();
+    }
 }
 
 /// 帧耗时 overlay（F12 开关；调试用，绘制在编辑区左上角）。
@@ -670,6 +753,9 @@ impl Element for BlocksElement {
             code_badges,
             image_boxes,
             math_boxes,
+            footnote_boxes,
+            footnote_back_boxes,
+            line_numbers,
             math_preview,
             ghost_lines,
             base_line,
@@ -684,6 +770,9 @@ impl Element for BlocksElement {
         ) = {
             let view = self.view.read(cx);
             let doc = &view.doc;
+            // 文档级定义索引（参考式链接 / 脚注）：同代次内复用同一份快照
+            let defs = doc.defs();
+            let defs_sig = defs.render_sig();
             let sel = view.sel;
             let marked_range = view.marked_range.clone();
             let preview_mode = view.preview_mode;
@@ -722,7 +811,7 @@ impl Element for BlocksElement {
                     if let Some(spans) = hit {
                         spans
                     } else {
-                        let spans = parse_inline(&doc.block_text(index)).0;
+                        let spans = parse_inline_with_defs(&doc.block_text(index), &defs).0;
                         *cache = Some((index, rev, binfo.start, binfo.end, spans.clone()));
                         spans
                     }
@@ -766,6 +855,11 @@ impl Element for BlocksElement {
             let mut code_badges: Vec<CodeCopyBadge> = Vec::new();
             let mut image_boxes: Vec<ImageHitBox> = Vec::new();
             let mut math_boxes: Vec<MathHitBox> = Vec::new();
+            let mut footnote_boxes: Vec<FootnoteHitBox> = Vec::new();
+            let mut footnote_back_boxes: Vec<FootnoteBackHitBox> = Vec::new();
+            let mut line_numbers: Vec<LineNumberPaint> = Vec::new();
+            let show_line_numbers = view.settings.show_line_numbers;
+            let active_line = doc.line_of(sel.head.min(doc.len_bytes()));
             // 当前块的渲染态行（跨行复用；每帧每块构建一次而非每行一次）
             let mut rendered_block: Option<RenderedBlock> = None;
             // 表格双阶段协商列宽缓存（整块一次，行进复用）
@@ -820,6 +914,83 @@ impl Element for BlocksElement {
                 let y = bounds.origin.y + px(prefix[line] + top_margin);
                 let line_h = heights.get(line).copied().unwrap_or(row_h);
                 let mut wrapped: Option<WrappedLine> = None;
+
+                // 行号栏：只记录「真实占高」的行（折叠块/零高行自然跳过）
+                if show_line_numbers && line_h > 1.0 {
+                    line_numbers.push(LineNumberPaint {
+                        line_no: line + 1,
+                        y,
+                        height: px(line_h),
+                        is_active_line: line == active_line,
+                    });
+                }
+
+                // YAML frontmatter 折叠信息条：仅在「非活动块 + 所见即所得模式」下
+                // 折叠为一行提示；光标进入该块（is_source 为真）时按源码显示。
+                if matches!(kind, Some(BlockKind::Frontmatter)) && !is_source {
+                    let first_line_of_block = block
+                        .map(|idx| doc.line_of(doc.block(idx).start))
+                        .unwrap_or(line);
+                    if line > first_line_of_block {
+                        // 其余行不占高度（与折叠标题的 hidden_line_entry 同策略）
+                        entries.push(hidden_line_entry(
+                            point(bounds.origin.x, y),
+                            bounds.size.width,
+                            font_size,
+                            line_height,
+                        ));
+                        continue;
+                    }
+                    let line_count = block.map_or(0, |idx| {
+                        let b = doc.block(idx);
+                        doc.line_of(b.end.saturating_sub(1).max(b.start)) - doc.line_of(b.start) + 1
+                    });
+                    let label = format!("  YAML 元信息 · {line_count} 行 · 点击展开");
+                    wrapped = window
+                        .text_system()
+                        .shape_text(
+                            SharedString::from(label.clone()),
+                            font_size,
+                            &[TextRun {
+                                len: label.len(),
+                                font: gpui::font(mono_font.clone()),
+                                color: rgb(theme.muted).into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }],
+                            None,
+                            None,
+                        )
+                        .ok()
+                        .and_then(|mut lines| lines.pop());
+                    // 背景条：整行淡色胶囊，hover 时略提亮（见 paint 的高亮分支）
+                    let mut bar = fill(
+                        Bounds::new(
+                            point(bounds.origin.x + px(4.), y + px(1.)),
+                            size(
+                                (bounds.size.width - px(8.)).max(px(12.)),
+                                px((row_h - 2.0).max(4.0)),
+                            ),
+                        ),
+                        rgb(theme.surface),
+                    );
+                    bar.corner_radii = (4.0).into();
+                    bar.border_widths = (1.0).into();
+                    bar.border_color = rgb(theme.overlay).into();
+                    underlays.push(bar);
+                    entries.push(LineEntry {
+                        wrapped,
+                        origin: point(bounds.origin.x, y),
+                        width: bounds.size.width,
+                        font_size,
+                        row_h,
+                        height: px(line_h),
+                        kind: kind.clone(),
+                        rendered_row: None,
+                    });
+                    continue;
+                }
 
                 if is_source {
                     // 源码态：源行 + 行内辅助色（表格/图片/分割线行也显示源码）
@@ -1351,6 +1522,7 @@ impl Element for BlocksElement {
                                 entry.revision == rev
                                     && entry.start == block_info.start
                                     && entry.end == block_info.end
+                                    && entry.defs_sig == defs_sig
                             });
                             let inline = if cached {
                                 let entry = &rendered_cache[index];
@@ -1360,15 +1532,18 @@ impl Element for BlocksElement {
                                     &entry.rendered.spans,
                                     &entry.rendered.inline_maths,
                                     &entry.rendered.inline_images,
+                                    &entry.rendered.footnote_refs,
                                 )
                             } else {
-                                let parsed = parse_inline(&doc.block_text(index)).1;
+                                let parsed =
+                                    parse_inline_with_defs(&doc.block_text(index), &defs).1;
                                 rendered_updates.push((
                                     index,
                                     RenderedEntry {
                                         revision: rev,
                                         start: block_info.start,
                                         end: block_info.end,
+                                        defs_sig,
                                         rendered: parsed.clone(),
                                     },
                                 ));
@@ -1378,6 +1553,7 @@ impl Element for BlocksElement {
                                     &parsed.spans,
                                     &parsed.inline_maths,
                                     &parsed.inline_images,
+                                    &parsed.footnote_refs,
                                 )
                             };
                             rendered_block = Some(inline);
@@ -1389,8 +1565,14 @@ impl Element for BlocksElement {
                                 && line_in_block == 0;
                         if let Some(rb) = rendered_block.as_ref()
                             && (rb.lines.len() == source_count || is_setext_first)
-                            && let Some((content, spans, line_off, line_maths, line_images)) =
-                                rb.lines.get(line_in_block)
+                            && let Some((
+                                content,
+                                spans,
+                                line_off,
+                                line_maths,
+                                line_images,
+                                line_footnotes,
+                            )) = rb.lines.get(line_in_block)
                         {
                             // 本帧新解析（缓存未命中）时从 rendered_updates 取映射
                             let fresh_map = rendered_updates.iter().rev().find_map(|(idx, e)| {
@@ -1432,7 +1614,11 @@ impl Element for BlocksElement {
                             );
                             let origin = point(bounds.origin.x + px(indent), y);
                             let width = bounds.size.width - px(indent);
-                            let prefix_text = item_prefix(&kind, line == first_line_of_block);
+                            let prefix_text = item_prefix(
+                                &kind,
+                                line == first_line_of_block,
+                                footnote_number_for(&kind, &defs),
+                            );
                             let prepared = prepare_rendered_line_with_inline_math(
                                 content,
                                 spans,
@@ -1499,6 +1685,26 @@ impl Element for BlocksElement {
                                 row_h,
                                 &mut images,
                             );
+                            place_footnote_refs(
+                                line_footnotes,
+                                wrapped.as_ref(),
+                                origin,
+                                row_h,
+                                &mut footnote_boxes,
+                            );
+                            // 脚注定义块首行的编号前缀：点击回跳到首次引用
+                            if line == first_line_of_block
+                                && !prefix_text.is_empty()
+                                && let Some(BlockKind::FootnoteDef { label }) = kind.as_ref()
+                            {
+                                footnote_back_boxes.push(FootnoteBackHitBox {
+                                    bounds: Bounds::new(
+                                        origin,
+                                        size(px(f32::from(width).min(48.0)), px(row_h)),
+                                    ),
+                                    label: nmd_core::parser::normalize_link_label(label),
+                                });
+                            }
                             entries.push(LineEntry {
                                 wrapped,
                                 origin,
@@ -2061,6 +2267,9 @@ impl Element for BlocksElement {
                 code_badges,
                 image_boxes,
                 math_boxes,
+                footnote_boxes,
+                footnote_back_boxes,
+                line_numbers,
                 math_preview,
                 ghost_lines,
                 first_line,
@@ -2088,6 +2297,7 @@ impl Element for BlocksElement {
                         revision: u64::MAX,
                         start: usize::MAX,
                         end: usize::MAX,
+                        defs_sig: u64::MAX,
                         rendered: RenderedInline::default(),
                     });
                 }
@@ -2137,6 +2347,9 @@ impl Element for BlocksElement {
             code_badges,
             image_boxes,
             math_boxes,
+            footnote_boxes,
+            footnote_back_boxes,
+            line_numbers,
             math_preview,
             ghost_lines,
         }
@@ -2260,12 +2473,17 @@ impl Element for BlocksElement {
             paint_perf_overlay(&self.view, bounds, window, cx, &theme);
         }
 
+        // 行号栏：画在版心左侧的 padding 区（不参与布局与命中测试）
+        paint_line_numbers(&prepaint.line_numbers, bounds, &theme, window, cx);
+
         let entries = std::mem::take(&mut prepaint.entries);
         let base_line = prepaint.base_line;
         let task_boxes = std::mem::take(&mut prepaint.task_boxes);
         let table_cells = std::mem::take(&mut prepaint.table_cells);
         let image_boxes = std::mem::take(&mut prepaint.image_boxes);
         let math_boxes = std::mem::take(&mut prepaint.math_boxes);
+        let footnote_boxes = std::mem::take(&mut prepaint.footnote_boxes);
+        let footnote_back_boxes = std::mem::take(&mut prepaint.footnote_back_boxes);
         let paint_us = t0.elapsed().as_secs_f64() * 1e6;
         {
             let view = self.view.read(cx);
@@ -2278,6 +2496,8 @@ impl Element for BlocksElement {
             ht.code_lang_boxes = code_lang_boxes;
             ht.image_boxes = image_boxes;
             ht.math_boxes = math_boxes;
+            ht.footnote_boxes = footnote_boxes;
+            ht.footnote_back_boxes = footnote_back_boxes;
             let mut perf = view.perf.get();
             perf.paint_us = paint_us;
             view.perf.set(perf);

@@ -205,7 +205,8 @@ impl BlockPrototype {
             } else {
                 self.tabs[tab_idx].dirty = false;
             }
-            self.close_tab(tab_idx, cx);
+            // 且不入「可恢复栈」——文件已不存在，恢复没有意义
+            self.force_close_tab_with(tab_idx, false, cx);
         } else if self.path.as_deref() == Some(path) {
             self.dirty = false;
             self.set_document(None, "", cx);
@@ -220,6 +221,8 @@ impl BlockPrototype {
             scan_markdown_files(&dir, &mut files);
             files.sort();
             self.workspace_files = files;
+            // 索引与工作区列表对齐：移除已不在工作区的缓存条目
+            self.sync_workspace_index();
         }
     }
 
@@ -374,9 +377,38 @@ impl BlockPrototype {
 
     /// 无确认直接移除标签（非脏标签关闭、确认保存/放弃或物理删除文件时调用）。
     pub fn force_close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.force_close_tab_with(index, true, cx);
+    }
+
+    /// `record_reopen = false` 用于「恢复刚关闭的标签」自身以及批量关闭，
+    /// 避免把恢复动作再次压栈造成来回抖动。
+    fn force_close_tab_with(&mut self, index: usize, record_reopen: bool, cx: &mut Context<Self>) {
         self.dismiss_overlays();
         if index >= self.tabs.len() {
             return;
+        }
+        // 关闭前把快照压入「可恢复栈」，供 Ctrl+Shift+T 还原
+        if record_reopen {
+            let snapshot = if index == self.active_tab {
+                self.current_snapshot()
+            } else {
+                self.tabs[index].clone()
+            };
+            // 恢复已删除文件没有意义：只在目标文件仍存在或无路径（未命名）时入栈
+            let keep = snapshot.path.as_ref().map(|p| p.is_file()).unwrap_or(true);
+            if keep && !snapshot.content.trim().is_empty() {
+                self.closed_tabs.push(ClosedTab {
+                    path: snapshot.path,
+                    content: snapshot.content,
+                    cursor: snapshot.cursor,
+                    scroll_y: snapshot.scroll_y,
+                    dirty: snapshot.dirty,
+                });
+                const REOPEN_CAP: usize = 20;
+                if self.closed_tabs.len() > REOPEN_CAP {
+                    self.closed_tabs.remove(0);
+                }
+            }
         }
         let is_active = index == self.active_tab;
         self.tabs.remove(index);
@@ -415,6 +447,61 @@ impl BlockPrototype {
         cx.notify();
     }
 
+    /// 恢复最近关闭的标签（`Ctrl+Shift+T`，最多回退 20 步）。
+    ///
+    /// 恢复顺序为「后关先开」；文件已被删除时跳过该条并继续尝试下一条。
+    pub fn reopen_closed_tab(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_overlays();
+        while let Some(closed) = self.closed_tabs.pop() {
+            // 路径已不存在（被外部删除）：跳过，继续找上一条
+            if let Some(path) = &closed.path
+                && !path.is_file()
+            {
+                continue;
+            }
+            // 该文件已在某个标签中打开：只切过去，不再新建重复标签
+            if let Some(path) = &closed.path
+                && let Some(slot) = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.path.as_deref() == Some(path.as_path()))
+            {
+                self.switch_tab(slot, cx);
+                self.jump_to_offset(closed.cursor, cx);
+                return;
+            }
+            self.new_tab_with(closed.path.as_deref(), &closed.content, cx);
+            self.dirty = closed.dirty;
+            self.jump_to_offset(closed.cursor, cx);
+            self.scroll_handle
+                .set_offset(point(px(0.), px(closed.scroll_y)));
+            self.set_note(Some("已恢复关闭的标签".into()), cx);
+            return;
+        }
+        self.set_note(Some("没有可恢复的标签".into()), cx);
+    }
+
+    /// 标签拖拽重排：把 `from` 处的标签移动到 `to`（保持当前活动标签跟随）。
+    ///
+    /// 只交换相邻标签即可满足「拖动逐格换位」的手感，避免跨多格插入时
+    /// 索引与活动标签的复杂映射。
+    pub fn swap_tabs(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        // 活动标签若参与交换，先落一次快照，保证正文/光标不丢
+        if self.active_tab < self.tabs.len() {
+            self.tabs[self.active_tab] = self.current_snapshot();
+        }
+        self.tabs.swap(from, to);
+        if self.active_tab == from {
+            self.active_tab = to;
+        } else if self.active_tab == to {
+            self.active_tab = from;
+        }
+        cx.notify();
+    }
+
     /// 批量关闭除指定标签之外的其余未修改标签。
     pub fn close_other_tabs(&mut self, keep_idx: usize, cx: &mut Context<Self>) {
         let mut skipped_dirty = 0usize;
@@ -430,7 +517,7 @@ impl BlockPrototype {
             if dirty {
                 skipped_dirty += 1;
             } else {
-                self.force_close_tab(i, cx);
+                self.force_close_tab_with(i, false, cx);
             }
         }
         if skipped_dirty > 0 {
@@ -450,7 +537,7 @@ impl BlockPrototype {
             if dirty {
                 skipped_dirty += 1;
             } else {
-                self.force_close_tab(i, cx);
+                self.force_close_tab_with(i, false, cx);
             }
         }
         if skipped_dirty > 0 {

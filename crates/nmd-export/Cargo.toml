@@ -6,6 +6,7 @@ license.workspace = true
 description = "NextMD 导出：HTML / PDF(typst) / DOCX"
 
 [dependencies]
+nmd-core.workspace = true
 nmd-platform.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false, features = ["simd", "html"] }
 typst = "0.15"

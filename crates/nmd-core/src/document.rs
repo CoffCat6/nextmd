@@ -54,7 +54,7 @@ pub struct EditLog {
 const EDIT_LOG_CAP: usize = 4096;
 
 /// 文档：全文文本 + 块映射。
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Document {
     text: Rope,
     blocks: Vec<BlockInfo>,
@@ -70,11 +70,51 @@ pub struct Document {
     /// 编辑日志（渲染层 take 后清空；Phase 2-G1 视觉行数增量维护）。
     edit_log: Vec<EditRecord>,
     edit_log_overflow: bool,
+    /// 文档级定义索引（链接引用 / 脚注）缓存。
+    ///
+    /// 编辑后首次读取时按 `edit_epoch` 重建一次（O(块数)），之后 O(1) 命中。
+    /// 用 `Mutex` 而非 `RefCell`：保持 `Document: Send`（后台任务需要），
+    /// 且读侧每次只在 prepaint 取一次引用，锁开销可忽略。
+    defs_cache: std::sync::Mutex<DefsCache>,
+}
+
+/// 定义索引缓存槽（`epoch` 与 `Document::edit_epoch` 相等时有效）。
+#[derive(Debug, Clone)]
+struct DefsCache {
+    epoch: u64,
+    defs: std::sync::Arc<crate::defs::DocDefs>,
+}
+
+impl Default for DefsCache {
+    fn default() -> Self {
+        Self {
+            // 用 u64::MAX 表示"未构建"，避免与 epoch 0 的合法缓存混淆
+            epoch: u64::MAX,
+            defs: std::sync::Arc::new(crate::defs::DocDefs::default()),
+        }
+    }
 }
 
 impl Default for Document {
     fn default() -> Self {
         Self::from_markdown("")
+    }
+}
+
+/// 克隆时**不**复制定义索引缓存（它是派生数据，重建成本远低于深拷贝，
+/// 且克隆后两边的 `edit_epoch` 语义各自独立）。
+impl Clone for Document {
+    fn clone(&self) -> Self {
+        Self {
+            text: self.text.clone(),
+            blocks: self.blocks.clone(),
+            block_revisions: self.block_revisions.clone(),
+            edit_epoch: self.edit_epoch,
+            char_count: self.char_count,
+            edit_log: self.edit_log.clone(),
+            edit_log_overflow: self.edit_log_overflow,
+            defs_cache: std::sync::Mutex::new(DefsCache::default()),
+        }
     }
 }
 
@@ -93,7 +133,32 @@ impl Document {
             char_count,
             edit_log: Vec::new(),
             edit_log_overflow: false,
+            defs_cache: std::sync::Mutex::new(DefsCache::default()),
         }
+    }
+
+    /// 文档级定义索引（链接引用 / 脚注引用编号）。
+    ///
+    /// 返回引用计数共享的只读快照：调用方可以把它随块文本一起带进
+    /// `parse_inline_with_defs`，无需反复查询 `Document`。
+    /// 编辑后首次调用会重建索引（O(块数)），之后同代次内为 O(1)。
+    pub fn defs(&self) -> std::sync::Arc<crate::defs::DocDefs> {
+        let mut cache = self
+            .defs_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.epoch != self.edit_epoch {
+            let blocks = &self.blocks;
+            let text = &self.text;
+            let defs = crate::defs::DocDefs::build(blocks, |range| {
+                let start = text.byte_to_char(range.start);
+                let end = text.byte_to_char(range.end);
+                text.slice(start..end).to_string()
+            });
+            cache.epoch = self.edit_epoch;
+            cache.defs = std::sync::Arc::new(defs);
+        }
+        std::sync::Arc::clone(&cache.defs)
     }
 
     fn build_blocks(text: &Rope) -> Vec<BlockInfo> {
@@ -116,7 +181,27 @@ impl Document {
     /// 字数（不含空白字符；状态栏统计用。缓存值，insert/delete 增量维护，
     /// 渲染层每帧读取不再触发全文扫描）。
     pub fn char_count(&self) -> usize {
+        // frontmatter 是元信息，不计入字数/阅读时长（Obsidian 行为）。
         self.char_count
+            .saturating_sub(self.frontmatter_char_count())
+    }
+
+    /// frontmatter 块内的非空白字符数（无 frontmatter 时为 0）。
+    pub fn frontmatter_char_count(&self) -> usize {
+        let Some(block) = self
+            .blocks
+            .first()
+            .filter(|b| matches!(b.kind, BlockKind::Frontmatter))
+        else {
+            return 0;
+        };
+        let start = self.text.byte_to_char(block.start);
+        let end = self.text.byte_to_char(block.end);
+        self.text
+            .slice(start..end)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .count()
     }
 
     /// 全局编辑代次（每次 insert/delete +1；渲染层脏检测用）。
@@ -348,6 +433,32 @@ impl Document {
             // 编辑行在所有块之后（尾部空行区）：窗口延伸到最后一块
             None => self.blocks.len().saturating_sub(1),
         };
+        // frontmatter 是「文档头状态」块：它的存在与闭合取决于文档首行，
+        // 而编辑点可能远在文末（例如在末尾补写 `---` 闭合行，或在首行删掉
+        // `---`）。因此只要文档头看起来是 frontmatter 候选（或当前首块就是
+        // Frontmatter），就必须把重解析窗口从块 0 开始，否则块 0 永远不更新。
+        let head_is_fm_candidate = self
+            .text
+            .line(0)
+            .to_string()
+            .trim_end_matches([' ', '\t', '\r', '\n'])
+            == "---";
+        let head_block_is_fm = matches!(
+            self.blocks.first().map(|b| &b.kind),
+            Some(BlockKind::Frontmatter)
+        );
+        let lo = if head_is_fm_candidate || head_block_is_fm {
+            0
+        } else {
+            lo
+        };
+        let window_start = if lo == 0 {
+            self.blocks
+                .first()
+                .map_or(start_line_byte, |b| b.start.min(start_line_byte))
+        } else {
+            start_line_byte
+        };
         self.push_edit_record(EditRecord {
             offset,
             byte_delta: delta,
@@ -355,7 +466,7 @@ impl Document {
             first_line: start_line,
             last_line: end_line,
         });
-        self.reparse_span(lo, hi, delta, start_line_byte, self.line_end(end_line));
+        self.reparse_span(lo, hi, delta, window_start, self.line_end(end_line));
     }
 
     /// 重解析 [lo, hi] 块区间并拼回映射；窗口文本至少覆盖
@@ -779,6 +890,128 @@ mod tests {
         assert_eq!(doc.block_count(), 1);
         let log = doc.take_edit_log();
         assert_eq!(log.records.len(), 1);
+    }
+
+    // ---- frontmatter ----
+
+    #[test]
+    fn frontmatter_is_its_own_block_and_roundtrips() {
+        let src = "---\ntitle: 我的笔记\ntags: [a, b]\n---\n\n# 真标题\n\n正文\n";
+        let doc = Document::from_markdown(src);
+        assert!(matches!(doc.block(0).kind, BlockKind::Frontmatter));
+        assert!(matches!(doc.block(1).kind, BlockKind::Heading { level: 1 }));
+        assert_eq!(doc.to_markdown(), src);
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn frontmatter_requires_doc_start() {
+        // 前有空行 → 不是 frontmatter，退回「分割线 + Setext」既有行为
+        let doc = Document::from_markdown("\n---\ntitle: x\n---\n");
+        assert!(!matches!(doc.block(0).kind, BlockKind::Frontmatter));
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn unclosed_frontmatter_falls_back_to_normal_parsing() {
+        let src = "---\ntitle: 未闭合\n\n正文仍然可见\n";
+        let doc = Document::from_markdown(src);
+        assert!(
+            !doc.blocks()
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::Frontmatter)),
+            "未闭合时不得吞并全文"
+        );
+        // 正文块必须仍然存在
+        assert!(doc.block_count() >= 2);
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn frontmatter_accepts_three_dots_terminator() {
+        let src = "---\ntitle: x\n...\n\n正文\n";
+        let doc = Document::from_markdown(src);
+        assert!(matches!(doc.block(0).kind, BlockKind::Frontmatter));
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn closing_frontmatter_at_end_of_document() {
+        let src = "---\ntitle: x\n---";
+        let doc = Document::from_markdown(src);
+        assert!(matches!(doc.block(0).kind, BlockKind::Frontmatter));
+        assert_eq!(doc.block_count(), 1);
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn edit_inside_frontmatter_keeps_block_type() {
+        let mut doc = Document::from_markdown("---\ntitle: 标题\n---\n\n正文\n");
+        // 在 title 值里打字
+        let at = doc.text_slice(0..doc.len_bytes()).find("标题").unwrap() + "标题".len();
+        doc.insert(at, "改");
+        assert!(matches!(doc.block(0).kind, BlockKind::Frontmatter));
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn appending_closing_fence_converts_document_head_to_frontmatter() {
+        // 起初未闭合（退化为分割线+段落），在末尾补 `---` 后应变为 frontmatter
+        let mut doc = Document::from_markdown("---\ntitle: 标题\n\n正文\n");
+        assert!(
+            !doc.blocks()
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::Frontmatter))
+        );
+        let at = doc.len_bytes();
+        doc.insert(at, "---\n");
+        assert!(
+            matches!(doc.block(0).kind, BlockKind::Frontmatter),
+            "补上闭合行后块 0 必须是 Frontmatter"
+        );
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn deleting_closing_fence_reverts_frontmatter() {
+        let mut doc = Document::from_markdown("---\ntitle: 标题\n---\n\n正文\n");
+        assert!(matches!(doc.block(0).kind, BlockKind::Frontmatter));
+        // 删掉闭合行（含其后的换行）
+        let closing = doc.text_slice(0..doc.len_bytes()).rfind("\n---\n").unwrap() + 1;
+        doc.delete(closing..closing + 4);
+        assert!(
+            !doc.blocks()
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::Frontmatter)),
+            "闭合行删除后应退回普通解析"
+        );
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn editing_first_line_away_from_dashes_removes_frontmatter() {
+        let mut doc = Document::from_markdown("---\ntitle: 标题\n---\n\n正文\n");
+        assert!(matches!(doc.block(0).kind, BlockKind::Frontmatter));
+        doc.delete(0..3); // 删掉首行的 `---`
+        assert!(
+            !doc.blocks()
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::Frontmatter))
+        );
+        doc.check_invariants();
+    }
+
+    #[test]
+    fn frontmatter_does_not_count_towards_char_count() {
+        let with_fm = Document::from_markdown("---\ntitle: 标题\ntags: [a]\n---\n\n正文\n");
+        let without_fm = Document::from_markdown("正文\n");
+        assert_eq!(
+            with_fm.char_count(),
+            without_fm.char_count(),
+            "frontmatter 不应计入字数"
+        );
+        assert!(with_fm.frontmatter_char_count() > 0);
+        assert_eq!(without_fm.frontmatter_char_count(), 0);
     }
 
     #[test]

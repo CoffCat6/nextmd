@@ -4069,6 +4069,7 @@ dependencies = [
  "base64 0.22.1",
  "docx-rs",
  "image",
+ "nmd-core",
  "nmd-platform",
  "pulldown-cmark",
  "resvg 0.45.1",

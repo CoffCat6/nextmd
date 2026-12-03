@@ -453,6 +453,8 @@ pub fn markdown_to_docx_with_base(
             | Options::ENABLE_FOOTNOTES,
     );
 
+    // frontmatter 是元信息，不进 Word 正文（与 HTML/PDF 一致）
+    let (markdown, _frontmatter) = nmd_core::parser::strip_frontmatter(markdown);
     let parser = Parser::new_ext(markdown, opts);
     let mut state = DocxExportState::new(image_base);
     state.footnote_defs = collect_footnote_defs(markdown);

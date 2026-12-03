@@ -654,6 +654,8 @@ pub fn markdown_to_typst_with_options(
         | Options::ENABLE_TABLES
         | Options::ENABLE_MATH
         | Options::ENABLE_FOOTNOTES;
+    // frontmatter 是元信息，不进 PDF 正文（与 HTML/DOCX 一致）
+    let (markdown, _frontmatter) = nmd_core::parser::strip_frontmatter(markdown);
     // 预扫：标题文本 → typst label（页内锚点跳转目标）与脚注定义文本
     let heading_labels = collect_heading_slugs(markdown, options);
     let footnote_defs = collect_footnote_defs(markdown);
@@ -1403,5 +1405,17 @@ mod tests {
         assert!(typ.contains("margin: 1.5cm"));
         assert!(typ.contains("size: 12.0pt"));
         assert!(!typ.contains("numbering:"));
+    }
+
+    #[test]
+    fn frontmatter_is_not_emitted_into_typst() {
+        let md = "---\ntitle: 我的笔记\ntags: [a, b]\n---\n\n= 真标题\n\n正文\n";
+        let src = markdown_to_typst(md, None);
+        assert!(
+            !src.contains("title: 我的笔记"),
+            "元信息泄漏到 typst：{src}"
+        );
+        assert!(!src.contains("#line(length: 100%)"), "伪分割线：{src}");
+        assert!(src.contains("真标题"));
     }
 }

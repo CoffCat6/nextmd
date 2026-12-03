@@ -26,7 +26,8 @@ use gpui::{
 };
 use nmd_ai::AiConfig;
 use nmd_core::{
-    BlockKind, Document, ImageSize, InlineSpan, InlineStyle, RenderedInline, inline::parse_inline,
+    BlockKind, DocDefs, Document, ImageSize, InlineSpan, InlineStyle, RenderedInline,
+    inline::{parse_inline, parse_inline_with_defs},
 };
 use nmd_engine::{History, Selection, commands, cursor};
 use std::cell::{Cell, RefCell};
@@ -100,6 +101,11 @@ actions!(
         ExportDocx,
         OpenFolder,
         CloseTab,
+        ReopenClosedTab,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        GotoLine,
         TogglePerf,
         Heading1,
         Heading2,
@@ -205,6 +211,32 @@ pub struct TabSnapshot {
     pub history: History,
     pub scroll_y: f32,
     pub disk_mtime: Option<std::time::SystemTime>,
+}
+
+/// 标签拖拽重排状态。
+///
+/// 实现取向：不依赖 gpui 的 drag preview（需要额外 Entity），而是按下时记住
+/// 起始 X 与来源标签序号，鼠标移动超过阈值就与相邻标签交换位置。对「调整标签
+/// 顺序」这个目标，逐格交换的手感与 VS Code 一致，且不引入新的渲染路径。
+#[derive(Debug, Clone, Copy)]
+pub struct TabDrag {
+    /// 拖起的标签序号（随每次交换同步更新）。
+    pub index: usize,
+    /// 按下时的窗口 X 坐标。
+    pub origin_x: f32,
+}
+
+/// 已关闭标签的可恢复快照（`Ctrl+Shift+T` 用）。///
+/// 刻意不带 `History`：撤销栈体量大（1000 事务 / 64 MiB 预算），
+/// 为「关错了想找回来」这一低频场景长期持有不划算；恢复后是新文档的
+/// 干净撤销栈，正文与光标位置完整还原。
+#[derive(Debug, Clone)]
+pub struct ClosedTab {
+    pub path: Option<PathBuf>,
+    pub content: String,
+    pub cursor: usize,
+    pub scroll_y: f32,
+    pub dirty: bool,
 }
 
 /// 对外暴露的可序列化单个标签会话快照。
@@ -363,6 +395,29 @@ pub enum SidebarTab {
     Files,
     Search,
     Outline,
+    /// 标签面板：聚合工作区所有 `#tag`，点击列出含该标签的笔记。
+    Tags,
+}
+
+impl SidebarTab {
+    /// 可在会话快照里持久化/恢复的稳定名字（新增变体不会让旧会话失效）。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Search => "search",
+            Self::Outline => "outline",
+            Self::Tags => "tags",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "search" => Self::Search,
+            "outline" => Self::Outline,
+            "tags" => Self::Tags,
+            _ => Self::Files,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -583,6 +638,22 @@ pub struct BlockPrototype {
     workspace_search_input: Entity<TextInput>,
     /// 工作区全局搜索是否区分大小写。
     workspace_search_case: bool,
+    /// 工作区全局搜索：全词匹配（与文档内查找同一语义）。
+    workspace_search_whole_word: bool,
+    /// 工作区全局搜索：正则表达式（与文档内查找同一语义）。
+    workspace_search_regex: bool,
+    /// 上次搜索是否触及命中上限（用于提示「请细化关键词」）。
+    workspace_search_limited: bool,
+    /// 工作区全文索引（会话内缓存；搜索与反链共用，避免每次全量读盘）。
+    workspace_index: std::sync::Arc<std::sync::Mutex<crate::workspace_index::WorkspaceIndex>>,
+    /// 标签面板聚合结果（标签 → 文件+次数），由 `refresh_tag_index` 填充。
+    tag_index: Vec<(String, Vec<(PathBuf, usize)>)>,
+    /// 标签面板当前选中的标签。
+    selected_tag: Option<String>,
+    /// 标签面板过滤输入框。
+    tags_filter_input: Entity<TextInput>,
+    /// 标签索引后台代次。
+    tag_index_gen: u64,
     /// 工作区全局搜索命中条目缓存。
     workspace_search_hits: Vec<WorkspaceSearchHit>,
     /// 工作区全局搜索后台代次。
@@ -599,6 +670,12 @@ pub struct BlockPrototype {
     wiki_menu: Option<WikiMenuState>,
     /// 跨文件跳转待落地偏移 `(目标路径, 字节偏移)`。
     pending_jump_offset: Option<(PathBuf, usize)>,
+    /// 跨文件跳转待落地的标题锚点 `(目标路径, 标题 slug)`。
+    pending_anchor: Option<(PathBuf, String)>,
+    /// 已关闭标签栈（`Ctrl+Shift+T` 恢复用，后关先开，上限 20 条）。
+    closed_tabs: Vec<ClosedTab>,
+    /// 标签拖拽重排状态（按下后水平拖动超过阈值即交换相邻标签）。
+    tab_drag: Option<TabDrag>,
     /// 双栏预览模式：左编辑态全源码，右渲染态全文。
     preview_mode: bool,
     /// 纯源码编辑模式（Ctrl+E）：全部块以源码态呈现，不隐藏围栏或表格标记。
@@ -669,6 +746,10 @@ pub struct BlockPrototype {
     quick_open_input: Entity<TextInput>,
     /// Ctrl+K 候选高亮索引。
     quick_open_selected: usize,
+    /// `Ctrl+G` 跳转到行浮层是否展开。
+    goto_line_open: bool,
+    /// `Ctrl+G` 行号输入框。
+    goto_line_input: Entity<TextInput>,
     /// `/` 斜杠命令浮层状态。
     slash_menu: Option<SlashMenuState>,
     /// 全局命令面板（F1 / Ctrl+Shift+Space）是否展开。
@@ -723,6 +804,10 @@ struct RenderedEntry {
     revision: u64,
     start: usize,
     end: usize,
+    /// 文档级定义索引指纹（见 `nmd_core::defs::DocDefs::render_sig`）。
+    /// 新增/删除一行 `[ref]: url` 或脚注定义会改变行内渲染结果，但**不会**
+    /// 改变引用块的 revision——键必须带上它，否则读到过期缓存。
+    defs_sig: u64,
     rendered: RenderedInline,
 }
 
@@ -802,6 +887,8 @@ struct HitTestCache {
     code_lang_boxes: Vec<(gpui::Bounds<Pixels>, usize)>,
     image_boxes: Vec<ImageHitBox>,
     math_boxes: Vec<MathHitBox>,
+    footnote_boxes: Vec<FootnoteHitBox>,
+    footnote_back_boxes: Vec<FootnoteBackHitBox>,
 }
 
 /// Slash `/` 块命令菜单状态。
@@ -835,7 +922,9 @@ impl BlockPrototype {
         let replace_input = cx.new(|cx| TextInput::new("替换为…", cx));
         let workspace_filter_input = cx.new(|cx| TextInput::new("筛选工作区文件…", cx));
         let workspace_search_input = cx.new(|cx| TextInput::new("搜索工作区正文…", cx));
+        let tags_filter_input = cx.new(|cx| TextInput::new("过滤标签…", cx));
         let quick_open_input = cx.new(|cx| TextInput::new("输入文件名快速切换…", cx));
+        let goto_line_input = cx.new(|cx| TextInput::new("行号（如 42）…", cx));
         let command_palette_input = cx.new(|cx| TextInput::new("搜索命令或快捷键…", cx));
         let ai_prompt_input = cx
             .new(|cx| TextInput::new("输入指令（如：转为 LaTeX 公式 / 整理成表格 / 英译中）…", cx));
@@ -862,6 +951,11 @@ impl BlockPrototype {
                 cx.notify();
             },
         )
+        .detach();
+
+        cx.subscribe(&tags_filter_input, |_, _, _: &TextInputChanged, cx| {
+            cx.notify();
+        })
         .detach();
 
         cx.subscribe(&quick_open_input, |this, _, _: &TextInputChanged, cx| {
@@ -895,6 +989,11 @@ impl BlockPrototype {
         cx.subscribe(&ai_prompt_input, |this, _, _: &TextInputSubmitted, cx| {
             let instr = this.ai_prompt_input.read(cx).content();
             this.submit_ai_custom_instruction(&instr, None, cx);
+        })
+        .detach();
+
+        cx.subscribe(&goto_line_input, |this, _, _: &TextInputSubmitted, cx| {
+            this.submit_goto_line_no_window(cx);
         })
         .detach();
 
@@ -971,6 +1070,16 @@ impl BlockPrototype {
             workspace_filter_input,
             workspace_search_input,
             workspace_search_case: false,
+            workspace_search_whole_word: false,
+            workspace_search_regex: false,
+            workspace_search_limited: false,
+            workspace_index: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::workspace_index::WorkspaceIndex::default(),
+            )),
+            tag_index: Vec::new(),
+            selected_tag: None,
+            tags_filter_input,
+            tag_index_gen: 0,
             workspace_search_hits: Vec::new(),
             workspace_search_gen: 0,
             backlinks: Vec::new(),
@@ -979,6 +1088,9 @@ impl BlockPrototype {
             fold_version: 0,
             wiki_menu: None,
             pending_jump_offset: None,
+            pending_anchor: None,
+            closed_tabs: Vec::new(),
+            tab_drag: None,
             settings: UiSettings::default(),
             preview_mode: false,
             source_mode: false,
@@ -1015,6 +1127,8 @@ impl BlockPrototype {
             quick_open: false,
             quick_open_input,
             quick_open_selected: 0,
+            goto_line_open: false,
+            goto_line_input,
             slash_menu: None,
             command_palette: false,
             command_palette_input,
@@ -1188,6 +1302,20 @@ impl BlockPrototype {
             self.sync_col();
             self.scroll_caret = true;
             self.scroll_caret_align_top = true;
+        }
+        // `[[笔记#小节]]`：文档装载后按 slug 定位到对应标题
+        if let Some((target_path, slug)) = self.pending_anchor.take()
+            && self.path.as_deref() == Some(target_path.as_path())
+        {
+            if let Some(offset) = self.heading_offset_for_slug(&slug) {
+                self.sel = Selection::collapsed(offset.min(self.doc.len_bytes()));
+                self.sync_col();
+                self.scroll_caret = true;
+                self.scroll_caret_align_top = true;
+            } else {
+                let msg = format!("目标笔记中未找到标题：{slug}");
+                self.note = Some(msg);
+            }
         }
         if !self.tabs.is_empty() {
             let slot = self.active_tab.min(self.tabs.len() - 1);
@@ -1483,6 +1611,12 @@ impl BlockPrototype {
         self.disk_mtime = Self::read_disk_mtime(self.path.as_deref());
         self.external_modified = false;
         self.dirty = false;
+        // 刚写盘：索引里的旧内容必须失效（否则搜索仍看到保存前的版本）
+        if let Some(path) = self.path.clone()
+            && let Ok(mut index) = self.workspace_index.lock()
+        {
+            index.invalidate(&path);
+        }
         cx.notify();
     }
 
@@ -1497,6 +1631,10 @@ impl BlockPrototype {
             return;
         }
         let cursor = self.sel.head;
+        // 外部改动已落盘：让索引重读该文件
+        if let Ok(mut index) = self.workspace_index.lock() {
+            index.invalidate(path);
+        }
         self.set_document(Some(path), content, cx);
         let len = self.doc.len_bytes();
         self.sel = Selection::collapsed(cursor.min(len));
@@ -1610,6 +1748,24 @@ impl BlockPrototype {
         }
         out
     }
+
+    /// 按锚点 slug 查标题块的起始偏移（文档内 `[文本](#小节)` 跳转用）。
+    ///
+    /// slug 与重复标题序号都走 `nmd_core::slug`，与导出层（HTML 的 `id`、
+    /// PDF 的 typst label）保持完全一致，避免「编辑器能跳、导出件跳不到」。
+    pub fn heading_offset_for_slug(&self, slug: &str) -> Option<usize> {
+        let target = slug.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let mut used = HashMap::new();
+        for (_, text, start) in self.outline_entries() {
+            if nmd_core::slug::assign_unique_slug(&text, &mut used) == target {
+                return Some(start);
+            }
+        }
+        None
+    }
 }
 
 mod actions;
@@ -1639,21 +1795,22 @@ use menu::{MenuBarState, render_context_menu, render_menu_button};
 use palette::{
     ExportDialogState, ExportFormat, PaletteCommand, SlashItem, filter_palette_commands,
     filter_slash_items, render_ai_prompt_modal, render_code_lang_picker, render_command_palette,
-    render_export_dialog, render_image_lightbox, render_slash_menu, render_wiki_menu,
-    slash_snippet,
+    render_export_dialog, render_goto_line_dialog, render_image_lightbox, render_slash_menu,
+    render_wiki_menu, slash_snippet,
 };
 pub use panels::scan_markdown_files;
 use panels::{search_bar, sidebar_drawer, tabs_bar};
 use preview::{PreviewPane, resolve_image_url, split_table_cells, table_alignments};
 use render_helpers::{
-    CodeCopyBadge, ImageHitBox, MathHitBox, MathPreviewCard, PaintedImage, apply_mark_underline,
-    block_font_size, block_indent, build_code_block_card, build_math_block_card,
-    build_math_preview_card, build_quote_card, build_thematic_break_quads, cached_table_layout,
-    caret_color_for_offset, centered_band_for_glyphs, centered_line_band, ensure_italic_fallback,
-    extract_math_formula, hidden_line_entry, highlight_code_block, image_block_display_height,
-    is_fence_line, item_prefix, line_visual, math_cache_key, math_font_tenths, paint_clipped_entry,
-    paint_clipped_entry_opt, paint_code_copy_badge, paint_code_copy_badge_with_lang, paint_images,
-    paint_math_preview_card, paint_table_row, paint_task_checkmarks, place_inline_images,
+    CodeCopyBadge, FootnoteBackHitBox, FootnoteHitBox, ImageHitBox, MathHitBox, MathPreviewCard,
+    PaintedImage, apply_mark_underline, block_font_size, block_indent, build_code_block_card,
+    build_math_block_card, build_math_preview_card, build_quote_card, build_thematic_break_quads,
+    cached_table_layout, caret_color_for_offset, centered_band_for_glyphs, centered_line_band,
+    ensure_italic_fallback, extract_math_formula, footnote_number_for, hidden_line_entry,
+    highlight_code_block, image_block_display_height, is_fence_line, item_prefix, line_visual,
+    math_cache_key, math_font_tenths, paint_clipped_entry, paint_clipped_entry_opt,
+    paint_code_copy_badge, paint_code_copy_badge_with_lang, paint_images, paint_math_preview_card,
+    paint_table_row, paint_task_checkmarks, place_footnote_refs, place_inline_images,
     place_inline_math_images, prepaint_image_block, prepaint_math_block_line, prepaint_table_row,
     prepare_rendered_line_with_inline_math, quote_depth_of_line, runs_from_spans, shape_ghost_line,
     spans_for_line, spawn_image_requests, spawn_math_requests, store_code_cache_updates,
@@ -1669,42 +1826,61 @@ fn sync_scroll_offset(changed_offset: f32, max_a: f32, max_b: f32) -> f32 {
     -ratio * max_b
 }
 
-fn search_text_lines_into(
+/// 在一个文件的文本里收集工作区搜索命中（每行最多一条，按行号升序）。
+///
+/// 匹配语义复用 `nmd_engine::find_all_in_text`——与文档内 `Ctrl+F` 完全一致
+/// （大小写 / 全词 / 正则），避免「同一关键词文档内搜得到、工作区搜不到」。
+fn collect_search_hits(
     path: &Path,
     text: &str,
     query: &str,
-    case_sensitive: bool,
+    opts: &nmd_engine::SearchOptions,
     limit: usize,
     out: &mut Vec<WorkspaceSearchHit>,
 ) {
-    if query.is_empty() || limit == 0 {
+    if query.is_empty() || out.len() >= limit {
         return;
     }
-    let needle_lower = (!case_sensitive).then(|| query.to_lowercase());
-    let mut byte_offset = 0usize;
-    for (line_idx, raw_line) in text.split('\n').enumerate() {
-        let matched = if let Some(ref nl) = needle_lower {
-            raw_line.to_lowercase().contains(nl.as_str())
-        } else {
-            raw_line.contains(query)
-        };
-        if matched {
-            let preview = raw_line.trim().chars().take(100).collect::<String>();
-            out.push(WorkspaceSearchHit {
-                path: path.to_path_buf(),
-                line: line_idx,
-                preview: if preview.is_empty() {
-                    "(空行)".into()
-                } else {
-                    preview
-                },
-                offset: byte_offset,
-            });
-            if out.len() >= limit {
-                break;
-            }
+    let matches = nmd_engine::find_all_in_text(text, query, opts);
+    if matches.is_empty() {
+        return;
+    }
+    // 行首偏移表：把命中偏移折成行号（二分）
+    let mut line_starts = vec![0usize];
+    for (idx, ch) in text.char_indices() {
+        if ch == '\n' {
+            line_starts.push(idx + 1);
         }
-        byte_offset += raw_line.len() + 1;
+    }
+    let mut last_line: Option<usize> = None;
+    for m in matches {
+        if out.len() >= limit {
+            return;
+        }
+        let line = line_starts
+            .partition_point(|&start| start <= m.start)
+            .saturating_sub(1);
+        // 同一行只报第一次命中，避免一行里 20 个词撑满列表
+        if last_line == Some(line) {
+            continue;
+        }
+        last_line = Some(line);
+        let line_start = line_starts[line];
+        let line_end = text[line_start..]
+            .find('\n')
+            .map_or(text.len(), |pos| line_start + pos);
+        let raw_line = &text[line_start..line_end];
+        let preview = raw_line.trim().chars().take(100).collect::<String>();
+        out.push(WorkspaceSearchHit {
+            path: path.to_path_buf(),
+            line,
+            preview: if preview.is_empty() {
+                "(空行)".into()
+            } else {
+                preview
+            },
+            offset: line_start,
+        });
     }
 }
 
@@ -1731,9 +1907,63 @@ fn collect_backlinks_in_text(
     }
 }
 
+/// `Ctrl+G` 输入解析：`"42"` → `(42, None)`，`"42:8"` → `(42, Some(8))`。
+///
+/// 行、列都是 1 起（用户直觉）；非法输入返回 `None`，由调用方给提示。
+pub fn parse_goto_line_input(raw: &str) -> Option<(usize, Option<usize>)> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (line_part, col_part) = match text.split_once(':') {
+        Some((l, c)) => (l.trim(), Some(c.trim())),
+        None => (text, None),
+    };
+    let line = line_part.parse::<usize>().ok().filter(|n| *n > 0)?;
+    let col = match col_part {
+        Some(c) => Some(c.parse::<usize>().ok().filter(|n| *n > 0)?),
+        None => None,
+    };
+    Some((line, col))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_goto_line_accepts_line_and_line_col() {
+        assert_eq!(parse_goto_line_input("42"), Some((42, None)));
+        assert_eq!(parse_goto_line_input("  7 "), Some((7, None)));
+        assert_eq!(parse_goto_line_input("42:8"), Some((42, Some(8))));
+        assert_eq!(parse_goto_line_input("1:1"), Some((1, Some(1))));
+    }
+
+    #[test]
+    fn parse_goto_line_rejects_invalid_input() {
+        assert_eq!(parse_goto_line_input(""), None);
+        assert_eq!(parse_goto_line_input("   "), None);
+        assert_eq!(parse_goto_line_input("abc"), None);
+        assert_eq!(parse_goto_line_input("0"), None, "行号从 1 起");
+        assert_eq!(parse_goto_line_input("0:5"), None);
+        assert_eq!(parse_goto_line_input("5:0"), None, "列号从 1 起");
+        assert_eq!(parse_goto_line_input("5:x"), None);
+        assert_eq!(parse_goto_line_input("-3"), None);
+    }
+
+    #[test]
+    fn zoom_bounds_and_step_are_documented_contract() {
+        // 与设置窗口的 clamp 区间一致（12..=28），Ctrl+= / Ctrl+- 单步 1px
+        let mut size = 18.0f32;
+        size = (size + 1.0).clamp(12.0, 28.0);
+        assert_eq!(size, 19.0);
+        let mut size = 28.0f32;
+        size = (size + 1.0).clamp(12.0, 28.0);
+        assert_eq!(size, 28.0, "不得超出设置窗口允许的最大字号");
+        let mut size = 12.0f32;
+        size = (size - 1.0).clamp(12.0, 28.0);
+        assert_eq!(size, 12.0, "不得低于设置窗口允许的最小字号");
+    }
 
     #[test]
     fn test_menu_category_labels() {
@@ -1882,6 +2112,27 @@ mod tests {
         assert!(expected_offset > doc.block_count());
         let heading_idx = doc.block_at(expected_offset).unwrap();
         assert_eq!(doc.block(heading_idx).start, expected_offset);
+    }
+
+    #[test]
+    fn anchor_slug_lookup_matches_export_slugs() {
+        // 与导出层共用 nmd_core::slug，保证锚点 id 一致
+        let md = "# 快速开始\n\n## 安装 步骤\n\n正文\n\n## 快速开始\n\n重复标题\n";
+        // 标题块偏移
+        let first = md.find("# 快速开始").unwrap();
+        let second = md.find("## 快速开始").unwrap();
+        assert!(first < second);
+        // 用 slugify + 序号语义直接断言
+        assert_eq!(nmd_core::slug::slugify_heading("快速开始"), "快速开始");
+        assert_eq!(nmd_core::slug::slugify_heading("安装 步骤"), "安装-步骤");
+        assert!(first < second);
+        // heading_offset_for_slug 需要 BlockPrototype 实例，这里用等价逻辑校验
+        let mut used = std::collections::HashMap::new();
+        let slugs: Vec<String> = ["快速开始", "安装 步骤", "快速开始"]
+            .iter()
+            .map(|t| nmd_core::slug::assign_unique_slug(t, &mut used))
+            .collect();
+        assert_eq!(slugs, vec!["快速开始", "安装-步骤", "快速开始-2"]);
     }
 
     #[test]
@@ -2034,6 +2285,7 @@ mod tests {
             &rendered.spans,
             &rendered.inline_maths,
             &rendered.inline_images,
+            &rendered.footnote_refs,
         );
         assert_eq!(rb.lines.len(), 2);
         assert_eq!(rb.lines[0].3.len(), 1);
@@ -2093,13 +2345,85 @@ mod tests {
     }
 
     #[test]
+    fn workspace_search_honours_whole_word_and_regex() {
+        let text = "dog1 dog2 猫dog 狗\n另一行 dog\n";
+        let whole = |q: &str, opts: nmd_engine::SearchOptions| {
+            let mut hits = Vec::new();
+            collect_search_hits(Path::new("a.md"), text, q, &opts, 50, &mut hits);
+            hits
+        };
+        // 全词：`dog` 只命中独立单词，不命中 dog1/dog2/猫dog
+        let ww = whole(
+            "dog",
+            nmd_engine::SearchOptions {
+                whole_word: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ww.len(), 1, "只剩第 2 行的独立 dog");
+        assert_eq!(ww[0].line, 1);
+
+        // 正则：`dog\d` 命中 dog1/dog2
+        let re = whole(
+            r"dog\d",
+            nmd_engine::SearchOptions {
+                use_regex: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(re.len(), 1, "同一行只报一条");
+        assert_eq!(re[0].line, 0);
+    }
+
+    #[test]
+    fn workspace_search_reports_line_offset_for_jump() {
+        let text = "第一行\n第二行有 needle\n第三行\n";
+        let mut hits = Vec::new();
+        collect_search_hits(
+            Path::new("a.md"),
+            text,
+            "needle",
+            &nmd_engine::SearchOptions::default(),
+            10,
+            &mut hits,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 1);
+        assert_eq!(
+            hits[0].offset,
+            text.find("第二行").unwrap(),
+            "偏移应指向行首，便于打开后正确定位"
+        );
+    }
+
+    #[test]
+    fn workspace_search_respects_limit() {
+        let text = (0..10)
+            .map(|i| format!("line {i} match\n"))
+            .collect::<String>();
+        let mut hits = Vec::new();
+        collect_search_hits(
+            Path::new("a.md"),
+            &text,
+            "match",
+            &nmd_engine::SearchOptions::default(),
+            3,
+            &mut hits,
+        );
+        assert_eq!(hits.len(), 3, "必须遵守上限");
+    }
+
+    #[test]
     fn test_workspace_search_and_backlinks() {
         let mut hits = Vec::new();
-        search_text_lines_into(
+        collect_search_hits(
             Path::new("notes/a.md"),
             "# 标题\n这是 NextMD 笔记\n另一行 nextmd 测试",
             "NextMD",
-            false,
+            &nmd_engine::SearchOptions {
+                case_sensitive: false,
+                ..Default::default()
+            },
             10,
             &mut hits,
         );

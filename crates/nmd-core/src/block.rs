@@ -34,6 +34,8 @@ pub enum BlockKind {
     LinkDef,
     /// 脚注定义块（`[^label]: 内容`）。
     FootnoteDef { label: String },
+    /// YAML frontmatter（文档首行的 `---` … `---`/`...` 元信息区）。
+    Frontmatter,
 }
 
 /// 图片显示尺寸标注（Typora 语法 `![alt](url =WxH)`；宽高均可省略，缺省按比例补齐）。
@@ -78,6 +80,8 @@ impl BlockKind {
                 | BlockKind::Quote
                 | BlockKind::CodeBlock { .. }
                 | BlockKind::MathBlock
+                // frontmatter 是多行键值结构，Enter 插空行会破坏 YAML 语义
+                | BlockKind::Frontmatter
         )
     }
 
@@ -100,5 +104,7 @@ mod tests {
         assert!(BlockKind::Quote.continues_with_newline());
         assert!(BlockKind::CodeBlock { info: None }.continues_with_newline());
         assert!(!BlockKind::ThematicBreak.continues_with_newline());
+        // frontmatter 内换行必须是单换行，否则会插空行破坏 YAML
+        assert!(BlockKind::Frontmatter.continues_with_newline());
     }
 }

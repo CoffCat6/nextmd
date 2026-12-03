@@ -393,6 +393,43 @@ impl BlockPrototype {
             window.focus(&self.focus.clone());
             return;
         }
+        // 脚注上标：点击跳到定义块（双向跳转的另一半见下方定义块编号）
+        let clicked_footnote = self
+            .hit_test
+            .borrow()
+            .footnote_boxes
+            .iter()
+            .rev()
+            .find(|b| b.bounds.contains(&event.position))
+            .map(|b| b.label.clone());
+        if let Some(label) = clicked_footnote {
+            if let Some(range) = self.doc.defs().footnote_def(&label).cloned() {
+                self.jump_to_offset(range.start, cx);
+            } else {
+                self.set_note(Some(format!("未找到脚注定义：[^{label}]")), cx);
+            }
+            window.focus(&self.focus.clone());
+            return;
+        }
+        // 脚注定义块的编号前缀：点击回跳到首次引用处
+        let clicked_back = self
+            .hit_test
+            .borrow()
+            .footnote_back_boxes
+            .iter()
+            .rev()
+            .find(|b| b.bounds.contains(&event.position))
+            .map(|b| b.label.clone());
+        if let Some(label) = clicked_back {
+            match self.doc.defs().footnote_first_ref(&label) {
+                Some(offset) => self.jump_to_offset(offset, cx),
+                None => {
+                    self.set_note(Some(format!("脚注 [^{label}] 尚未被引用")), cx);
+                }
+            }
+            window.focus(&self.focus.clone());
+            return;
+        }
         // 代码块左上角语言标签：点击弹出语言切换菜单
         let clicked_code_lang = self
             .hit_test
@@ -493,9 +530,11 @@ impl BlockPrototype {
         {
             let b = self.doc.block(blk_idx);
             let b_text = self.doc.block_text(blk_idx);
-            if let Some(url) =
-                nmd_core::inline::link_url_at(&b_text, offset.saturating_sub(b.start))
-            {
+            if let Some(url) = nmd_core::inline::link_url_at_with_defs(
+                &b_text,
+                offset.saturating_sub(b.start),
+                &self.doc.defs(),
+            ) {
                 cx.emit(EditorEvent::OpenUrl(url));
                 return;
             }
@@ -780,11 +819,17 @@ impl BlockPrototype {
         let blk_idx = self.doc.block_at(offset.min(self.doc.len_bytes()))?;
         let b = self.doc.block(blk_idx);
         let b_text = self.doc.block_text(blk_idx);
-        nmd_core::inline::link_url_at(&b_text, offset.saturating_sub(b.start))
+        nmd_core::inline::link_url_at_with_defs(
+            &b_text,
+            offset.saturating_sub(b.start),
+            &self.doc.defs(),
+        )
     }
 
     pub(super) fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.is_selecting = false;
+        // 标签拖拽结束：清空状态，避免之后单纯移动鼠标继续换位
+        self.tab_drag = None;
     }
 
     pub(super) fn on_editor_right_click(

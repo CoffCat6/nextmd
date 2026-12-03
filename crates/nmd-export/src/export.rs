@@ -42,27 +42,10 @@ impl Default for HtmlExportOptions {
 }
 
 /// GitHub 风格标题锚点：小写、空白转连字符、剔除标点（保留 CJK 与字母数字）。
-pub fn slugify_heading(text: &str) -> String {
-    let mut out = String::new();
-    let mut last_dash = false;
-    for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
-            }
-            last_dash = false;
-        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !last_dash {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "section".into()
-    } else {
-        trimmed
-    }
-}
+///
+/// 实现下沉到 `nmd-core`（编辑器内锚点跳转与导出层必须一致），此处仅 re-export
+/// 保持 `crate::export::slugify_heading` 的既有调用点可用。
+pub use nmd_core::slug::slugify_heading;
 
 /// Markdown → 完整 HTML 文档（无基准目录时图片保持原链接）。
 #[cfg(test)]
@@ -104,6 +87,9 @@ pub fn markdown_to_html_with_options(
     let mut quote_stack: Vec<QuoteFrame> = Vec::new();
     let mut callout = crate::CalloutDetector::default();
     let mut mapped_events: Vec<Event<'_>> = Vec::new();
+
+    // frontmatter 是元信息，不进正文（与编辑器折叠、PDF/DOCX 一致）
+    let (markdown, _frontmatter) = nmd_core::parser::strip_frontmatter(markdown);
 
     for event in Parser::new_ext(markdown, options) {
         if let Some((lang, buf)) = in_code.as_mut() {
@@ -176,17 +162,8 @@ pub fn markdown_to_html_with_options(
                     let clean = raw_text.trim().to_string();
                     let lv = lvl.clamp(1, 6);
                     // 锚点 id 基于标题文本 slug（GitHub 风格，外链稳定不漂移）；
-                    // 重复标题追加 -2/-3 序号
-                    let base = slugify_heading(&clean);
-                    let seq = used_anchor_ids
-                        .entry(base.clone())
-                        .and_modify(|c| *c += 1)
-                        .or_insert(1);
-                    let id = if *seq == 1 {
-                        base.clone()
-                    } else {
-                        format!("{base}-{}", seq)
-                    };
+                    // 重复标题追加 -1/-2 序号（与 nmd-core 同一实现）
+                    let id = nmd_core::slug::assign_unique_slug(&clean, &mut used_anchor_ids);
                     toc.push((lv, id.clone(), clean));
                     mapped_events.push(Event::Html(
                         format!("<h{lv} id=\"{id}\">{}</h{lv}>\n", html_escape(&raw_text)).into(),
@@ -548,5 +525,28 @@ mod tests {
         assert!(callout_html.contains("小心操作"));
         assert!(callout_html.contains("<blockquote>\n<p>普通引用</p>"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frontmatter_is_stripped_from_html_and_toc() {
+        let md = "---\ntitle: 我的笔记\ntags: [a, b]\n---\n\n# 真标题\n\n正文\n";
+        let html = markdown_to_html("测试", md);
+        // 元信息不得渲染为分割线/假标题，也不得进目录
+        assert!(
+            !html.contains("title: 我的笔记"),
+            "元信息泄漏到正文：{html}"
+        );
+        assert!(!html.contains("tags: "), "元信息泄漏到正文：{html}");
+        assert!(html.contains("<h1 id=\"真标题\">真标题</h1>"));
+        // TOC 只应有真标题（单条标题不生成目录，故断言不出现假条目）
+        assert!(!html.contains("id=\"title-"), "目录出现假条目：{html}");
+    }
+
+    #[test]
+    fn document_without_frontmatter_is_unchanged() {
+        let md = "# 标题\n\n正文\n";
+        let html = markdown_to_html("测试", md);
+        assert!(html.contains("<h1 id=\"标题\">标题</h1>"));
+        assert!(html.contains("<p>正文</p>"));
     }
 }

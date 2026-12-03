@@ -217,6 +217,48 @@ pub(super) const PALETTE_COMMANDS: &[PaletteCommand] = &[
         keywords: "sidebar tree outline",
     },
     PaletteCommand {
+        id: "goto_line",
+        label: "跳转到指定行",
+        category: "导航",
+        shortcut: "Ctrl+G",
+        keywords: "goto line jump 行号 tiaozhuan",
+    },
+    PaletteCommand {
+        id: "zoom_in",
+        label: "放大字号",
+        category: "视图",
+        shortcut: "Ctrl+=",
+        keywords: "zoom in font bigger 字号 fangda",
+    },
+    PaletteCommand {
+        id: "zoom_out",
+        label: "缩小字号",
+        category: "视图",
+        shortcut: "Ctrl+-",
+        keywords: "zoom out font smaller 字号 suoxiao",
+    },
+    PaletteCommand {
+        id: "zoom_reset",
+        label: "重置字号为默认",
+        category: "视图",
+        shortcut: "Ctrl+Shift+0",
+        keywords: "zoom reset font default 字号 chongzhi",
+    },
+    PaletteCommand {
+        id: "reopen_closed_tab",
+        label: "恢复刚关闭的标签",
+        category: "文件",
+        shortcut: "Ctrl+Shift+T",
+        keywords: "reopen closed tab restore 恢复标签",
+    },
+    PaletteCommand {
+        id: "toggle_tags_panel",
+        label: "打开标签面板（#tag）",
+        category: "导航",
+        shortcut: "",
+        keywords: "tags 标签 biaoqian 面板",
+    },
+    PaletteCommand {
         id: "open_settings",
         label: "打开设置窗口",
         category: "视图",
@@ -1637,5 +1679,105 @@ pub(super) fn render_export_dialog(
             ),
     )
     .with_priority(58)
+    .into_any_element()
+}
+
+/// `Ctrl+G` 跳转到行：极简单输入框浮层（`42` 或 `42:8`，Enter 确认 / Esc 取消）。
+pub(super) fn render_goto_line_dialog(
+    theme: &Theme,
+    input: &Entity<TextInput>,
+    cx: &mut Context<BlockPrototype>,
+) -> gpui::AnyElement {
+    deferred(
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(96.))
+            .bg(rgba(theme.modal_backdrop))
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.cancel_goto_line(window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(380.))
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(theme.surface))
+                    .border_1()
+                    .border_color(rgb(theme.overlay))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight(600.))
+                            .text_color(rgb(theme.fg))
+                            .child("跳转到行"),
+                    )
+                    .child(input.clone())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme.muted))
+                            .child("输入行号，或「行:列」（如 42:8）· Enter 跳转 · Esc 取消"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(rgb(theme.body_bg))
+                                    .text_color(rgb(theme.fg))
+                                    .border_1()
+                                    .border_color(rgb(theme.overlay))
+                                    .hover(|s| s.border_color(rgb(theme.blue)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.cancel_goto_line(window, cx);
+                                        }),
+                                    )
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(rgb(theme.blue))
+                                    .text_color(rgb(theme.bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.submit_goto_line(window, cx);
+                                        }),
+                                    )
+                                    .child("跳转"),
+                            ),
+                    ),
+            ),
+    )
+    .with_priority(59)
     .into_any_element()
 }

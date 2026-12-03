@@ -242,6 +242,13 @@ impl BlockPrototype {
             cx.notify();
             return;
         }
+        if self.goto_line_open {
+            self.goto_line_open = false;
+            let handle = self.focus_handle(cx);
+            window.focus(&handle);
+            cx.notify();
+            return;
+        }
         if self.quick_open {
             self.quick_open = false;
             let handle = self.focus_handle(cx);

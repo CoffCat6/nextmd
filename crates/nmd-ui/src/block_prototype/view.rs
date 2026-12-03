@@ -112,6 +112,11 @@ impl Render for BlockPrototype {
             .on_action(cx.listener(Self::export_docx_action))
             .on_action(cx.listener(Self::open_folder_action))
             .on_action(cx.listener(Self::close_tab_action))
+            .on_action(cx.listener(Self::reopen_closed_tab_action))
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
+            .on_action(cx.listener(Self::zoom_reset))
+            .on_action(cx.listener(Self::goto_line_action))
             .on_action(cx.listener(Self::next_tab_action))
             .on_action(cx.listener(Self::prev_tab_action))
             .on_action(cx.listener(Self::quick_open_action))
@@ -555,6 +560,10 @@ impl Render for BlockPrototype {
                     cx,
                 )
             }))
+            .children(
+                self.goto_line_open
+                    .then(|| render_goto_line_dialog(&theme, &self.goto_line_input, cx)),
+            )
             .children(self.render_confirm_dialog(&theme, cx))
             // 中间工作区（侧边栏抽屉 + 编辑预览区）
             .child(self.render_workspace(
@@ -748,9 +757,15 @@ impl BlockPrototype {
                     &self.collapsed_outline_headings,
                     outline_anchor,
                     &self.backlinks,
+                    &self.tag_index,
+                    self.selected_tag.as_deref(),
+                    &self.tags_filter_input,
                     &self.workspace_search_input,
                     self.workspace_search_case,
+                    self.workspace_search_whole_word,
+                    self.workspace_search_regex,
                     &self.workspace_search_hits,
+                    self.workspace_search_limited,
                     self.path.as_deref(),
                     self.renaming_path.as_deref(),
                     &self.rename_input,

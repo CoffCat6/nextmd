@@ -16,6 +16,7 @@ pub mod settings_window;
 pub mod table_layout;
 pub mod text_input;
 pub mod theme;
+pub mod workspace_index;
 
 pub use block_prototype::{
     BlockPrototype, ContextMenuKind, EditorEvent, MenuCategory, SubMenuCategory,

@@ -1253,7 +1253,14 @@ pub(super) fn paint_table_row(
 }
 
 /// 渲染态列表项前缀（首行；其余行不需要）。
-pub(super) fn item_prefix(kind: &Option<BlockKind>, is_first_line: bool) -> String {
+///
+/// `footnote_number`：脚注定义块的显示编号（按正文首次引用顺序，1 起）。
+/// 传 `None` 时退化为 `[^label]: `（定义未被任何地方引用）。
+pub(super) fn item_prefix(
+    kind: &Option<BlockKind>,
+    is_first_line: bool,
+    footnote_number: Option<u32>,
+) -> String {
     if !is_first_line {
         return String::new();
     }
@@ -1277,9 +1284,22 @@ pub(super) fn item_prefix(kind: &Option<BlockKind>, is_first_line: bool) -> Stri
             marker: nmd_core::ListMarker::Task { .. },
             ..
         }) => String::new(),
-        Some(BlockKind::FootnoteDef { label }) => format!("[^{label}]: "),
+        Some(BlockKind::FootnoteDef { label }) => match footnote_number {
+            Some(n) => format!("{n}. "),
+            None => format!("[^{label}]: "),
+        },
         _ => String::new(),
     }
+}
+
+/// 脚注定义块在渲染态前缀中显示的编号（按正文首次引用顺序，1 起）。
+///
+/// 定义未被引用时返回 `None`，调用方退化为 `[^label]: ` 原文前缀。
+pub(super) fn footnote_number_for(kind: &Option<BlockKind>, defs: &DocDefs) -> Option<u32> {
+    let Some(BlockKind::FootnoteDef { label }) = kind.as_ref() else {
+        return None;
+    };
+    defs.footnote_number(&nmd_core::parser::normalize_link_label(label))
 }
 
 /// 提取 `$$...$$` 数学块内部 LaTeX 正文。
@@ -1451,6 +1471,55 @@ pub(super) struct MathHitBox {
     pub(super) bounds: Bounds<Pixels>,
     pub(super) src_range: Range<usize>,
     pub(super) latex: String,
+}
+
+/// 脚注上标的鼠标命中区（点击跳转到定义块）。
+#[derive(Clone)]
+pub(super) struct FootnoteHitBox {
+    pub(super) bounds: Bounds<Pixels>,
+    /// 归一化 label（跳转时用它查定义块偏移）。
+    pub(super) label: String,
+}
+
+/// 脚注定义块的编号前缀命中区（点击回跳到首次引用位置）。
+#[derive(Clone)]
+pub(super) struct FootnoteBackHitBox {
+    pub(super) bounds: Bounds<Pixels>,
+    pub(super) label: String,
+}
+
+/// 定位一行内的脚注上标并生成命中区（与行内公式同一套 `position_for_index`）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn place_footnote_refs(
+    line_footnotes: &[(Range<usize>, String)],
+    wrapped: Option<&WrappedLine>,
+    origin: Point<Pixels>,
+    row_h: f32,
+    boxes: &mut Vec<FootnoteHitBox>,
+) {
+    let Some(wrapped) = wrapped else {
+        return;
+    };
+    for (range, label) in line_footnotes {
+        let Some(start) = wrapped.position_for_index(range.start, px(row_h)) else {
+            continue;
+        };
+        let Some(end) = wrapped.position_for_index(range.end, px(row_h)) else {
+            continue;
+        };
+        // 上标可能跨视觉行（极端窄栏），只取首个视觉行上的水平范围
+        if (f32::from(end.y) - f32::from(start.y)).abs() > 0.5 {
+            continue;
+        }
+        let width = (end.x - start.x).max(px(1.));
+        boxes.push(FootnoteHitBox {
+            bounds: Bounds::new(
+                point(origin.x + start.x, origin.y + start.y),
+                size(width, px(row_h.max(1.0))),
+            ),
+            label: label.clone(),
+        });
+    }
 }
 
 /// 编辑态数学公式实时预览浮层卡片。
@@ -2535,6 +2604,7 @@ pub(super) fn runs_from_spans(
                 s.link |= span.style.link;
                 s.highlight |= span.style.highlight;
                 s.math |= span.style.math;
+                s.footnote |= span.style.footnote;
             }
         }
     }
@@ -2557,7 +2627,10 @@ pub(super) fn runs_from_spans(
         if style.code {
             font.family = mono_font.to_string().into();
         }
-        let run_color = if style.link || style.math {
+        // 脚注上标：gpui 0.2.2 的 Font 无字号字段、TextRun 无 baseline shift，
+        // 上标观感完全由 Unicode 上标码点承担（见 nmd_core::inline::superscript_number）。
+        // 这里只用颜色区分，不做字号缩放。
+        let run_color = if style.link || style.math || style.footnote {
             rgb(theme.blue).into()
         } else if pos < spans_offset {
             rgba(theme.accent_bar).into()

@@ -132,6 +132,9 @@ impl Element for PreviewPane {
         ) = {
             let view = self.view.read(cx);
             let doc = &view.doc;
+            // 文档级定义索引（参考式链接 / 脚注），与编辑器面板同一份快照
+            let defs = doc.defs();
+            let defs_sig = defs.render_sig();
             let theme = theme_for_settings(&view.settings, window.appearance());
             let mono_font = view.settings.mono_font.clone();
             let line_height = view.settings.line_height.max(1.0);
@@ -233,6 +236,16 @@ impl Element for PreviewPane {
                 let kind = block_info.kind.clone();
 
                 match &kind {
+                    // 预览面板展示的是「导出后的正文」：frontmatter 与导出一样整段跳过
+                    BlockKind::Frontmatter => {
+                        entries.push(hidden_line_entry(
+                            point(bounds.origin.x, y),
+                            bounds.size.width,
+                            font_size,
+                            line_height,
+                        ));
+                        continue;
+                    }
                     BlockKind::CodeBlock { info } => {
                         let text = doc.text_slice(line_start..line_end);
                         let last_line_of_block =
@@ -432,6 +445,7 @@ impl Element for PreviewPane {
                                     entry.revision == rev
                                         && entry.start == block_info.start
                                         && entry.end == block_info.end
+                                        && entry.defs_sig == defs_sig
                                 });
                                 let inline = if cached {
                                     let entry = &rendered_cache[index];
@@ -441,15 +455,18 @@ impl Element for PreviewPane {
                                         &entry.rendered.spans,
                                         &entry.rendered.inline_maths,
                                         &entry.rendered.inline_images,
+                                        &entry.rendered.footnote_refs,
                                     )
                                 } else {
-                                    let parsed = parse_inline(&doc.block_text(index)).1;
+                                    let parsed =
+                                        parse_inline_with_defs(&doc.block_text(index), &defs).1;
                                     rendered_updates.push((
                                         index,
                                         RenderedEntry {
                                             revision: rev,
                                             start: block_info.start,
                                             end: block_info.end,
+                                            defs_sig,
                                             rendered: parsed.clone(),
                                         },
                                     ));
@@ -459,13 +476,20 @@ impl Element for PreviewPane {
                                         &parsed.spans,
                                         &parsed.inline_maths,
                                         &parsed.inline_images,
+                                        &parsed.footnote_refs,
                                     )
                                 };
                                 rendered_block = Some(inline);
                             }
                             if let Some(rb) = rendered_block.as_ref()
-                                && let Some((content, spans, _line_off, line_maths, line_images)) =
-                                    rb.lines.get(line_in_block)
+                                && let Some((
+                                    content,
+                                    spans,
+                                    _line_off,
+                                    line_maths,
+                                    line_images,
+                                    _line_footnotes,
+                                )) = rb.lines.get(line_in_block)
                             {
                                 let quote_depth = matches!(kind, BlockKind::Quote)
                                     .then(|| {
@@ -482,8 +506,11 @@ impl Element for PreviewPane {
                                 );
                                 let origin = point(bounds.origin.x + px(indent), y);
                                 let width = bounds.size.width - px(indent);
-                                let prefix_text =
-                                    item_prefix(&Some(kind.clone()), line_in_block == 0);
+                                let prefix_text = item_prefix(
+                                    &Some(kind.clone()),
+                                    line_in_block == 0,
+                                    footnote_number_for(&Some(kind.clone()), &defs),
+                                );
                                 let prepared = prepare_rendered_line_with_inline_math(
                                     content,
                                     spans,
@@ -714,6 +741,7 @@ impl Element for PreviewPane {
                         revision: u64::MAX,
                         start: usize::MAX,
                         end: usize::MAX,
+                        defs_sig: u64::MAX,
                         rendered: RenderedInline::default(),
                     });
                 }
