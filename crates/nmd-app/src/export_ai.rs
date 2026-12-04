@@ -9,6 +9,42 @@ use nmd_ai::{
 use nmd_export::{docx, export, pdf};
 use nmd_ui::block_prototype::BlockPrototype;
 
+/// 导出产物：字节 + 需要提示用户的告警（如缺失图片）。
+pub(crate) struct ExportOutcome {
+    pub bytes: Vec<u8>,
+    pub warnings: Vec<String>,
+}
+
+impl From<Vec<u8>> for ExportOutcome {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// 把告警拼成一句后缀（最多列 3 条，其余以「…」收尾）。
+fn warnings_suffix(warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("（");
+    out.push_str(
+        &warnings
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("；"),
+    );
+    if warnings.len() > 3 {
+        out.push_str("；…");
+    }
+    out.push('）');
+    out
+}
+
 fn default_export_dir() -> PathBuf {
     nmd_platform::home_dir()
 }
@@ -53,7 +89,8 @@ pub(crate) fn export_html(
                             doc_dir.as_deref(),
                             opts,
                         )
-                        .into_bytes())
+                        .into_bytes()
+                        .into())
                     },
                 );
             } else {
@@ -73,7 +110,8 @@ pub(crate) fn export_html(
                                 doc_dir.as_deref(),
                                 opts,
                             )
-                            .into_bytes())
+                            .into_bytes()
+                            .into())
                         },
                         cx,
                     )
@@ -85,7 +123,8 @@ pub(crate) fn export_html(
         None => prompt_and_write_export(root, cx, None, "未命名.html", "HTML", move || {
             Ok(
                 export::markdown_to_html_with_options(&title, &markdown, doc_dir.as_deref(), opts)
-                    .into_bytes(),
+                    .into_bytes()
+                    .into(),
             )
         }),
     }
@@ -106,7 +145,7 @@ fn prompt_and_write_export<F>(
     label: &'static str,
     generate: F,
 ) where
-    F: FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    F: FnOnce() -> Result<ExportOutcome, String> + Send + 'static,
 {
     let root = root.clone();
     let dir = dir
@@ -133,18 +172,20 @@ async fn run_export_and_notify<F>(
     generate: F,
     cx: &mut gpui::AsyncApp,
 ) where
-    F: FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    F: FnOnce() -> Result<ExportOutcome, String> + Send + 'static,
 {
     let target_bg = target.clone();
     let result = cx
         .background_executor()
         .spawn(async move {
-            generate()
-                .and_then(|bytes| std::fs::write(&target_bg, &bytes).map_err(|e| e.to_string()))
+            generate().and_then(|outcome| {
+                std::fs::write(&target_bg, &outcome.bytes).map_err(|e| e.to_string())?;
+                Ok(outcome.warnings)
+            })
         })
         .await;
     let note = match result {
-        Ok(()) => format!("已导出 {}", target.display()),
+        Ok(warnings) => format!("已导出 {}{}", target.display(), warnings_suffix(&warnings)),
         Err(err) => {
             eprintln!("导出 {label} 失败：{err}");
             format!("导出 {label} 失败：{err}")
@@ -175,11 +216,17 @@ pub(crate) fn export_pdf(root: &Entity<BlockPrototype>, cx: &mut App, opts: pdf:
                 prompt_dir.as_deref(),
                 &default_name,
                 "PDF",
-                move || pdf::markdown_to_pdf_with_options(&markdown, doc_dir.as_deref(), opts),
+                move || {
+                    pdf::markdown_to_pdf_with_options_report(&markdown, doc_dir.as_deref(), opts)
+                        .map(|(bytes, missing)| ExportOutcome {
+                            bytes,
+                            warnings: missing.iter().map(|u| format!("图片缺失：{u}")).collect(),
+                        })
+                },
             );
         } else {
             root.update(cx, |view, cx| {
-                view.set_note(Some("正在导出 PDF…".into()), cx);
+                view.set_note(Some("正在导出 PDF…（首次收集字体会慢几秒）".into()), cx);
             });
             let root_clone = root.clone();
             cx.spawn(async move |cx| {
@@ -194,7 +241,7 @@ pub(crate) fn export_pdf(root: &Entity<BlockPrototype>, cx: &mut App, opts: pdf:
         cx.spawn(async move |cx| {
             if let Ok(Ok(Some(target))) = receiver.await {
                 let _ = root_clone.update(cx, |view, cx| {
-                    view.set_note(Some("正在导出 PDF…".into()), cx);
+                    view.set_note(Some("正在导出 PDF…（首次收集字体会慢几秒）".into()), cx);
                 });
                 run_pdf_compile_and_notify(root_clone, markdown, doc_dir, target, opts, cx).await;
             }
@@ -215,12 +262,19 @@ async fn run_pdf_compile_and_notify(
     let result = cx
         .background_executor()
         .spawn(async move {
-            let bytes = pdf::markdown_to_pdf_with_options(&markdown, doc_dir.as_deref(), opts)?;
-            std::fs::write(&target_bg, &bytes).map_err(|e| e.to_string())
+            let (bytes, missing) =
+                pdf::markdown_to_pdf_with_options_report(&markdown, doc_dir.as_deref(), opts)?;
+            std::fs::write(&target_bg, &bytes).map_err(|e| e.to_string())?;
+            Ok::<_, String>(
+                missing
+                    .iter()
+                    .map(|u| format!("图片缺失：{u}"))
+                    .collect::<Vec<_>>(),
+            )
         })
         .await;
     let note = match result {
-        Ok(()) => format!("已导出 {}", target.display()),
+        Ok(warnings) => format!("已导出 {}{}", target.display(), warnings_suffix(&warnings)),
         Err(err) => {
             eprintln!("导出 PDF 失败：{err}");
             format!("导出 PDF 失败：{err}")
@@ -241,7 +295,9 @@ pub(crate) fn export_docx(root: &Entity<BlockPrototype>, cx: &mut App) {
     // generate 闭包按 move 捕获 doc_dir；覆盖确认的保存框需要目录，先克隆留底
     let prompt_dir = doc_dir.clone();
     let generate = move || {
-        docx::markdown_to_docx_with_base(&markdown, doc_dir.as_deref()).map_err(|e| e.to_string())
+        docx::markdown_to_docx_with_base(&markdown, doc_dir.as_deref())
+            .map_err(|e| e.to_string())
+            .map(Into::into)
     };
     match doc_path {
         Some(doc) => {

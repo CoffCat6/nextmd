@@ -26,20 +26,19 @@ static RECENT_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// 记录一条运行日志（供 panic 时追溯上下文）。
 pub fn note(message: impl Into<String>) {
-    if let Ok(mut log) = RECENT_LOG.lock() {
-        if log.len() >= RECENT_LOG_CAP {
-            log.remove(0);
-        }
-        log.push(message.into());
+    // 缓冲区是进程级单例，`panic!` 若发生在持锁期间会把锁标记为中毒；
+    // 这里恢复而不是 `.ok()` 静默丢弃——崩溃前后的日志恰恰最值得保留。
+    let mut log = RECENT_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if log.len() >= RECENT_LOG_CAP {
+        log.remove(0);
     }
+    log.push(message.into());
 }
 
 /// 取走并清空最近的运行日志（panic 落盘时使用）。
 fn take_recent() -> Vec<String> {
-    RECENT_LOG
-        .lock()
-        .map(|mut log| std::mem::take(&mut *log))
-        .unwrap_or_default()
+    let mut log = RECENT_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut log)
 }
 
 /// 安装 panic hook：把崩溃信息写入 `<cache>/nextmd/crash.log`。
@@ -170,6 +169,14 @@ fn timestamp() -> String {
 mod tests {
     use super::*;
 
+    /// `RECENT_LOG` 是进程级单例：并行跑测试时，一个用例的 `take_recent()`
+    /// 会把另一个用例刚写入的日志取走。用一把测试锁把它们串行化。
+    static TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("nmd-crash-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -179,6 +186,7 @@ mod tests {
 
     #[test]
     fn crash_log_keeps_only_recent_entries() {
+        let _serial = serial();
         let dir = temp_dir("rotate");
         for i in 0..(MAX_ENTRIES + 2) {
             append_crash_log(&dir, &format!("\n第 {i} 次\n")).unwrap();
@@ -199,6 +207,7 @@ mod tests {
 
     #[test]
     fn note_ring_buffer_is_capped() {
+        let _serial = serial();
         let _ = take_recent();
         for i in 0..(RECENT_LOG_CAP + 50) {
             note(format!("line {i}"));
@@ -216,6 +225,7 @@ mod tests {
 
     #[test]
     fn take_previous_crash_reports_summary_and_clears() {
+        let _serial = serial();
         let _ = take_recent();
         // 直接写一个崩溃文件到临时目录再由 append 读取不便，
         // 这里验证「读取后删除」的语义（用真实 cache 目录会污染用户环境，
@@ -237,6 +247,7 @@ mod tests {
 
     #[test]
     fn take_recent_clears_buffer() {
+        let _serial = serial();
         let _ = take_recent();
         note("唯一一条");
         assert_eq!(take_recent().len(), 1);

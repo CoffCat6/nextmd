@@ -36,6 +36,9 @@ struct FontIndex {
     sources: Vec<FontSource>,
     /// 已实际加载的字体，按 book 索引缓存（避免同一字体重复读盘）。
     loaded: Mutex<HashMap<usize, Font>>,
+    /// 每个索引的读盘次数（仅测试用，用来证明「重复加载命中缓存」）。
+    #[cfg(test)]
+    reads: Mutex<HashMap<usize, usize>>,
 }
 
 /// 一个字体面的来源：文件路径 + 集合内索引。
@@ -46,16 +49,42 @@ struct FontSource {
 }
 
 impl FontIndex {
+    /// 取锁并**恢复中毒**状态。
+    ///
+    /// 字体缓存是进程级 `OnceLock`：任何在持锁时发生的 panic（包括测试断言、
+    /// 渲染线程里的意外 panic）都会把锁标记为 poisoned。若像以前那样用
+    /// `.ok()?` 静默返回 None，整个进程后续的公式/PDF 渲染都会永久失效——
+    /// 一次局部故障升级成全局永久故障。这里取回内部数据继续工作。
+    fn locked(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Font>> {
+        self.loaded.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 按需加载第 `index` 个字体；读取失败返回 None（Typst 会继续回退）。
     fn font(&self, index: usize) -> Option<Font> {
-        if let Some(font) = self.loaded.lock().ok()?.get(&index) {
+        if let Some(font) = self.locked().get(&index) {
             return Some(font.clone());
         }
         let source = self.sources.get(index)?;
         let bytes = fs::read(&source.path).ok()?;
         let font = Font::new(Bytes::new(bytes), source.index)?;
-        self.loaded.lock().ok()?.insert(index, font.clone());
+        self.locked().insert(index, font.clone());
+        #[cfg(test)]
+        {
+            let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+            *reads.entry(index).or_default() += 1;
+        }
         Some(font)
+    }
+
+    /// 某个索引的读盘次数（仅测试用）。
+    #[cfg(test)]
+    fn test_reads(&self, index: usize) -> usize {
+        self.reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&index)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -673,6 +702,18 @@ pub fn markdown_to_typst_with_options(
     image_base: Option<&Path>,
     pdf_opts: PdfExportOptions,
 ) -> String {
+    render_typst(markdown, image_base, pdf_opts).0
+}
+
+/// Markdown → typst 源码，同时返回**磁盘上缺失的图片**原始 URL 列表。
+///
+/// 找不到的图片仍会渲染成灰色占位框（保证排版不断裂），但调用方（导出 UI）
+/// 应据此提醒用户「少了哪几张图」，否则只看到灰框却无从排查。
+pub(crate) fn render_typst(
+    markdown: &str,
+    image_base: Option<&Path>,
+    pdf_opts: PdfExportOptions,
+) -> (String, Vec<String>) {
     let numbering = if pdf_opts.page_numbers {
         ", numbering: \"1 / 1\""
     } else {
@@ -703,6 +744,8 @@ pub fn markdown_to_typst_with_options(
     let mut in_image = false;
     // 当前标题原文缓冲（End 时追加 typst label）
     let mut in_heading_raw: Option<String> = None;
+    // 磁盘上缺失的图片原始 URL（渲染为占位框，导出完成后提示用户）
+    let mut missing_images: Vec<String> = Vec::new();
     // 脚注定义块深度（正文跳过，内容由 #footnote 承载）
     let mut footnote_def_depth = 0usize;
 
@@ -819,6 +862,7 @@ pub fn markdown_to_typst_with_options(
                 let missing_on_disk =
                     image_base.is_some_and(|b| b.exists()) && !resolved_path.exists();
                 if missing_on_disk {
+                    missing_images.push(dest_url.to_string());
                     out.push_str(&format!(
                         "#rect(stroke: 0.6pt + gray, inset: 6pt)[[图片缺失: {}]]\n\n",
                         escape_typst(&dest_url)
@@ -863,7 +907,7 @@ pub fn markdown_to_typst_with_options(
             _ => {}
         }
     }
-    out
+    (out, missing_images)
 }
 
 /// 预扫标题文本：返回 typst label 集合（页内锚点跳转目标）。
@@ -1045,6 +1089,8 @@ fn collect_system_fonts() -> FontIndex {
         book,
         sources,
         loaded: Mutex::new(HashMap::new()),
+        #[cfg(test)]
+        reads: Mutex::new(HashMap::new()),
     }
 }
 
@@ -1257,7 +1303,16 @@ pub fn markdown_to_pdf_with_options(
     doc_dir: Option<&Path>,
     pdf_opts: PdfExportOptions,
 ) -> Result<Vec<u8>, String> {
-    let typst_source = markdown_to_typst_with_options(markdown, doc_dir, pdf_opts);
+    markdown_to_pdf_with_options_report(markdown, doc_dir, pdf_opts).map(|(bytes, _)| bytes)
+}
+
+/// 同 [`markdown_to_pdf_with_options`]，额外返回磁盘上缺失的图片 URL 列表。
+pub fn markdown_to_pdf_with_options_report(
+    markdown: &str,
+    doc_dir: Option<&Path>,
+    pdf_opts: PdfExportOptions,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    let (typst_source, missing_images) = render_typst(markdown, doc_dir, pdf_opts);
     let world = TypstWorld::new(&typst_source);
     let document = typst::compile(&world).output.map_err(|errors| {
         errors
@@ -1266,13 +1321,14 @@ pub fn markdown_to_pdf_with_options(
             .collect::<Vec<_>>()
             .join("\n")
     })?;
-    typst_pdf::pdf(&document, &PdfOptions::default()).map_err(|errors| {
+    let bytes = typst_pdf::pdf(&document, &PdfOptions::default()).map_err(|errors| {
         errors
             .iter()
             .map(|e| e.message.to_string())
             .collect::<Vec<_>>()
             .join("\n")
-    })
+    })?;
+    Ok((bytes, missing_images))
 }
 
 #[cfg(test)]
@@ -1309,15 +1365,39 @@ mod tests {
     }
 
     /// 按需加载：同一个字体只读盘一次，且能真正取出可用的 Font。
+    ///
+    /// 用**独立**的 FontIndex 而不是全局缓存：全局缓存与其它测试共享，
+    /// 断言「已加载条数 == 1」会被并行测试干扰（此前正是此处断言 panic，
+    /// 并且在持锁 panic 后毒化全局锁，导致后续公式渲染全部失败）。
     #[test]
     fn font_index_loads_lazily_and_caches() {
-        let index = cached_system_fonts();
-        let Some(first) = index.font(0) else {
+        let index = collect_system_fonts();
+        // 找一个可加载的字体面（个别字体文件可能不被 typst 接受）。
+        let Some(idx) = (0..index.sources.len()).find(|&i| index.font(i).is_some()) else {
             return; // 无字体的 CI 环境跳过
         };
-        let again = index.font(0).expect("第二次加载应命中缓存");
-        assert_eq!(first.info().family, again.info().family);
-        assert_eq!(index.loaded.lock().unwrap().len(), 1, "重复加载应命中缓存");
+        assert_eq!(index.test_reads(idx), 1, "首次加载应读盘一次");
+        let first = index.font(idx).expect("应能重复取出同一字体");
+        assert_eq!(index.test_reads(idx), 1, "重复加载不应再读盘");
+        assert!(!first.info().family.is_empty(), "字体应带家族名");
+    }
+
+    /// 缓存锁中毒后必须恢复，而不是让整个进程的公式/PDF 渲染永久失效。
+    #[test]
+    fn poisoned_font_lock_is_recovered() {
+        let index = FontIndex {
+            book: FontBook::new(),
+            sources: Vec::new(),
+            loaded: Mutex::new(HashMap::new()),
+            reads: Mutex::new(HashMap::new()),
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = index.locked();
+            panic!("故意在持锁时 panic，模拟渲染线程故障");
+        }));
+        assert!(index.loaded.is_poisoned(), "应确实制造出中毒状态");
+        assert!(index.locked().is_empty(), "中毒后仍应能取回内部数据");
+        assert!(index.font(0).is_none(), "空索引取字体应安全返回 None");
     }
 
     #[test]
@@ -1346,6 +1426,27 @@ mod tests {
         let src = markdown_to_typst("![图](pic.png)", Some(&base));
         let expected = format!("{}/pic.png", base.to_string_lossy().replace('\\', "/"));
         assert!(src.contains(&expected), "缺绝对路径：{src}");
+    }
+
+    /// 缺失图片：仍渲染占位框，且 report 返回缺失清单（供导出 UI 提示）。
+    #[test]
+    fn missing_image_is_placeholder_and_reported() {
+        let base = std::env::temp_dir().join(format!("nextmd-pdf-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let (src, missing) =
+            render_typst("![图](nope.png)", Some(&base), PdfExportOptions::default());
+        assert!(src.contains("图片缺失: nope.png"), "应渲染占位框：{src}");
+        assert_eq!(missing, vec!["nope.png".to_string()], "应报告缺失图片");
+
+        // 存在的图片不应被误报
+        std::fs::write(base.join("ok.png"), b"x").unwrap();
+        let (_, still_missing) =
+            render_typst("![图](ok.png)", Some(&base), PdfExportOptions::default());
+        assert!(
+            still_missing.is_empty(),
+            "存在的图片不应报告缺失：{still_missing:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

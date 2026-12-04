@@ -4117,7 +4117,7 @@ dependencies = [
 
 [[package]]
 name = "nmd-ai"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -4127,7 +4127,7 @@ dependencies = [
 
 [[package]]
 name = "nmd-app"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "fd-lock",
  "gpui",
@@ -4146,7 +4146,7 @@ dependencies = [
 
 [[package]]
 name = "nmd-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "criterion",
  "pulldown-cmark",
@@ -4155,7 +4155,7 @@ dependencies = [
 
 [[package]]
 name = "nmd-engine"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "nmd-core",
  "regex",
@@ -4164,7 +4164,7 @@ dependencies = [
 
 [[package]]
 name = "nmd-export"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "docx-rs",
@@ -4184,11 +4184,11 @@ dependencies = [
 
 [[package]]
 name = "nmd-platform"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "nmd-ui"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "gpui",
  "image",
