@@ -29,19 +29,19 @@ fn warnings_suffix(warnings: &[String]) -> String {
     if warnings.is_empty() {
         return String::new();
     }
-    let mut out = String::from("（");
+    let mut out = String::from(nmd_ui::locale::tr("（", " ("));
     out.push_str(
         &warnings
             .iter()
             .take(3)
             .cloned()
             .collect::<Vec<_>>()
-            .join("；"),
+            .join(nmd_ui::locale::tr("；", "; ")),
     );
     if warnings.len() > 3 {
-        out.push_str("；…");
+        out.push_str(nmd_ui::locale::tr("；…", "; …"));
     }
-    out.push('）');
+    out.push_str(nmd_ui::locale::tr("）", ")"));
     out
 }
 
@@ -185,10 +185,18 @@ async fn run_export_and_notify<F>(
         })
         .await;
     let note = match result {
-        Ok(warnings) => format!("已导出 {}{}", target.display(), warnings_suffix(&warnings)),
+        Ok(warnings) => format!(
+            "{} {}{}",
+            nmd_ui::locale::tr("已导出", "Exported"),
+            target.display(),
+            warnings_suffix(&warnings)
+        ),
         Err(err) => {
             eprintln!("导出 {label} 失败：{err}");
-            format!("导出 {label} 失败：{err}")
+            format!(
+                "{label} {}：{err}",
+                nmd_ui::locale::tr("导出失败", "export failed")
+            )
         }
     };
     let _ = root.update(cx, |view, cx| view.set_note(Some(note), cx));
@@ -274,7 +282,12 @@ async fn run_pdf_compile_and_notify(
         })
         .await;
     let note = match result {
-        Ok(warnings) => format!("已导出 {}{}", target.display(), warnings_suffix(&warnings)),
+        Ok(warnings) => format!(
+            "{} {}{}",
+            nmd_ui::locale::tr("已导出", "Exported"),
+            target.display(),
+            warnings_suffix(&warnings)
+        ),
         Err(err) => {
             eprintln!("导出 PDF 失败：{err}");
             format!("导出 PDF 失败：{err}")
