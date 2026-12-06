@@ -484,11 +484,11 @@ impl SnapshotSource {
     /// 界面上的名字。
     pub fn label(self) -> &'static str {
         match self {
-            Self::Autosave => "自动保存",
-            Self::Save => "手动保存",
-            Self::Replace => "跨文件替换前",
-            Self::Reload => "载入外部修改前",
-            Self::Restore => "恢复历史版本前",
+            Self::Autosave => crate::locale::tr("自动保存", "Autosave"),
+            Self::Save => crate::locale::tr("手动保存", "Manual save"),
+            Self::Replace => crate::locale::tr("跨文件替换前", "Before replace"),
+            Self::Reload => crate::locale::tr("载入外部修改前", "Before reload"),
+            Self::Restore => crate::locale::tr("恢复历史版本前", "Before restore"),
         }
     }
 

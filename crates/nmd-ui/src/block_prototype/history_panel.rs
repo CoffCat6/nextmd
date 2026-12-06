@@ -63,7 +63,7 @@ pub(super) fn history_view(
             )
             .child(side_button(
                 theme,
-                "清空",
+                crate::locale::tr("清空", "Clear"),
                 "history-clear",
                 false,
                 !panel.entries.is_empty(),
@@ -75,13 +75,19 @@ pub(super) fn history_view(
     if panel.path.is_none() {
         column.push(hint(
             theme,
-            "保存文档之后开始记录本地历史。",
+            crate::locale::tr(
+                "保存文档之后开始记录本地历史。",
+                "Save the document to start keeping local history.",
+            ),
             "history-untitled",
         ));
     } else if panel.entries.is_empty() {
         column.push(hint(
             theme,
-            "还没有历史版本。保存、跨文件替换、载入外部修改时会自动留底。",
+            crate::locale::tr(
+                "还没有历史版本。保存、跨文件替换、载入外部修改时会自动留底。",
+                "No versions yet. Saving, replacing across files, or reloading from disk creates one.",
+            ),
             "history-empty",
         ));
     }
@@ -129,7 +135,7 @@ pub(super) fn history_view(
                 .py_1()
                 .child(side_button(
                     theme,
-                    "恢复此版本",
+                    crate::locale::tr("恢复此版本", "Restore"),
                     "history-restore",
                     true,
                     true,
@@ -138,7 +144,7 @@ pub(super) fn history_view(
                 ))
                 .child(side_button(
                     theme,
-                    "另存为",
+                    crate::locale::tr("另存为", "Save As"),
                     "history-save-as",
                     false,
                     true,
@@ -147,7 +153,7 @@ pub(super) fn history_view(
                 ))
                 .child(side_button(
                     theme,
-                    "删除",
+                    crate::locale::tr("删除", "Delete"),
                     "history-delete",
                     false,
                     true,
