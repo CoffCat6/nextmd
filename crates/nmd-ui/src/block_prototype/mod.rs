@@ -697,6 +697,10 @@ pub struct BlockPrototype {
     math_loading: RefCell<HashSet<MathCacheKey>>,
     /// 图片/公式缓存版本：异步加载完成 +1，触发行高表重建。
     image_version: u64,
+    /// Mermaid 图：源码与亮暗 → 光栅化结果（`Err` 是可直接展示的错误说明）。
+    diagram_cache: RefCell<HashMap<DiagramKey, DiagramOutcome>>,
+    /// 正在后台渲染的图（避免同一张图重复提交）。
+    diagram_loading: RefCell<HashSet<DiagramKey>>,
     /// 代码块高亮缓存：(起止偏移, revision, 暗色) → 逐行 runs。
     code_runs_cache: RefCell<HashMap<CodeRunsKey, Vec<Vec<TextRun>>>>,
     /// 活动块源码行内跨度缓存（避免光标在长块内移动时逐帧重解析）。
@@ -983,6 +987,15 @@ pub struct BlockPrototype {
 /// 图片解码缓存：url 解析键 → (渲染图, 宽, 高)；None = 加载失败。
 pub type ImageCache = HashMap<String, Option<(Arc<gpui::RenderImage>, u32, u32)>>;
 
+/// Mermaid 图的缓存键：`(源码, 暗色)`。
+pub(super) type DiagramKey = (String, bool);
+
+/// Mermaid 图的光栅化结果；`Err` 是可以直接显示给用户的错误说明。
+pub(super) type DiagramOutcome = Result<(Arc<gpui::RenderImage>, u32, u32), String>;
+
+/// Mermaid 图缓存：`(源码, 暗色) → 光栅图或错误说明`。
+pub(super) type DiagramCache = HashMap<DiagramKey, DiagramOutcome>;
+
 /// 渲染态缓存条目：(块 revision, 起止偏移, 内容)。起止偏移参与校验：
 /// 块仅平移时偏移变化 → 未命中 → 可视时重解析，保证缓存 Sound。
 #[derive(Debug, Clone)]
@@ -1234,6 +1247,8 @@ impl BlockPrototype {
             rendered: RefCell::new(Vec::new()),
             image_cache: HashMap::new(),
             image_loading: RefCell::new(HashSet::new()),
+            diagram_cache: RefCell::new(HashMap::new()),
+            diagram_loading: RefCell::new(HashSet::new()),
             math_renderer: None,
             math_cache: HashMap::new(),
             math_loading: RefCell::new(HashSet::new()),
@@ -1508,6 +1523,8 @@ impl BlockPrototype {
         self.outline_texts.borrow_mut().clear();
         self.image_cache.clear();
         self.image_loading.borrow_mut().clear();
+        self.diagram_cache.borrow_mut().clear();
+        self.diagram_loading.borrow_mut().clear();
         self.image_version += 1;
         self.fold_version += 1;
         self.heights_sig = (u64::MAX, 0.0, 0, 0.0, None, false, u64::MAX, 0, 0, 0);
@@ -1741,6 +1758,7 @@ impl BlockPrototype {
             &self.image_cache,
             &self.math_cache,
             &self.table_layout_cache,
+            &self.diagram_cache.borrow(),
             doc_dir.as_deref(),
             base_size,
             self.editor_width,
@@ -1788,6 +1806,7 @@ impl BlockPrototype {
             &self.image_cache,
             &self.math_cache,
             &self.table_layout_cache,
+            &self.diagram_cache.borrow(),
             doc_dir.as_deref(),
             base_size,
             width,
@@ -2117,8 +2136,8 @@ use editor_element::line_visual_count;
 use editor_element::{
     BlocksElement, PreparedTableCell, RenderedBlock, RenderedRowInfo, TableRowPaint,
     build_rendered_block, decode_image_bytes, end_visible_line, first_visible_line,
-    fold_hidden_lines, line_visual_count_with_code_wrap, rebuild_heights, row_count_drives_height,
-    wrapped_row_count,
+    fold_hidden_lines, line_visual_count_with_code_wrap, mermaid_source, rebuild_heights,
+    row_count_drives_height, wrapped_row_count,
 };
 use history_panel::{HistoryPanel, history_view};
 use layout::{
@@ -2148,8 +2167,8 @@ use render_helpers::{
     paint_task_checkmarks, paint_toc_rows, place_footnote_refs, place_inline_images,
     place_inline_math_images, prepaint_image_block, prepaint_math_block_line, prepaint_table_row,
     prepare_rendered_line_with_inline_math, runs_from_spans, shape_ghost_line, shape_toc_rows,
-    spawn_image_requests, spawn_math_requests, store_code_cache_updates, theme_of_window,
-    toc_row_count,
+    spawn_diagram_requests, spawn_image_requests, spawn_math_requests, store_code_cache_updates,
+    theme_of_window, toc_row_count,
 };
 
 /// 按滚动比例将一侧面板滚动位置映射为另一侧面板目标偏移（`max_*` 为正滚动范围）。
@@ -2521,6 +2540,7 @@ mod tests {
             &imgs,
             &maths,
             &RefCell::new(HashMap::new()),
+            &HashMap::new(),
             None,
             18.0,
             800.0,
@@ -2536,6 +2556,7 @@ mod tests {
             &imgs,
             &maths,
             &RefCell::new(HashMap::new()),
+            &HashMap::new(),
             None,
             18.0,
             800.0,
@@ -2566,6 +2587,7 @@ mod tests {
             &imgs,
             &maths,
             &RefCell::new(HashMap::new()),
+            &HashMap::new(),
             None,
             18.0,
             800.0,
@@ -2586,6 +2608,7 @@ mod tests {
             &imgs,
             &maths,
             &RefCell::new(HashMap::new()),
+            &HashMap::new(),
             None,
             18.0,
             800.0,
@@ -2899,6 +2922,7 @@ mod tests {
             &ImageCache::new(),
             &MathCache::new(),
             &RefCell::new(HashMap::new()),
+            &HashMap::new(),
             None,
             18.0,
             800.0,

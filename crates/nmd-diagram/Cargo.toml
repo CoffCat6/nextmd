@@ -1,0 +1,23 @@
+[package]
+name = "nmd-diagram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NextMD Mermaid 图渲染：源码 → SVG / PNG（编辑区与导出共用）"
+
+[dependencies]
+# Mermaid 解析与布局（纯 Rust）。只启用常用的六种图与 dagre 布局，控制体积。
+merman = { version = "0.12", default-features = false, features = [
+    "diagram-flowchart",
+    "diagram-sequence",
+    "diagram-gantt",
+    "diagram-pie",
+    "diagram-state",
+    "diagram-class",
+    "svg",
+    "layout-dagre",
+] }
+# SVG → PNG（导出内嵌；编辑区用 resvg 光栅化成 BGRA 给 GPUI）
+# 要画图里的文字：开启 text 与系统字体（默认关闭时 usvg 没有 fontdb）
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
+image = { version = "0.25", default-features = false, features = ["png"] }

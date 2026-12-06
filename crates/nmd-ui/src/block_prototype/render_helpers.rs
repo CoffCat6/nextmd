@@ -116,6 +116,56 @@ pub(super) fn spawn_image_requests(
     }
 }
 
+/// 后台渲染尚未缓存的 Mermaid 图；同一张图在完成前不会重复提交。
+pub(super) fn spawn_diagram_requests(
+    view_entity: &Entity<BlockPrototype>,
+    requests: Vec<DiagramKey>,
+    cx: &mut App,
+) {
+    if requests.is_empty() {
+        return;
+    }
+    let view = view_entity.read(cx);
+    for key in requests {
+        if !view.diagram_loading.borrow_mut().insert(key.clone()) {
+            continue;
+        }
+        let bg = cx.background_executor().clone();
+        let view_handle = view_entity.downgrade();
+        cx.spawn(async move |cx| {
+            let (source, dark) = key.clone();
+            let outcome = bg
+                .spawn(async move {
+                    nmd_diagram::render_rgba(&source, dark).map(|(rgba, pw, ph, w, h)| {
+                        let mut buffer =
+                            image::RgbaImage::from_raw(pw, ph, rgba).expect("尺寸与像素数一致");
+                        for pixel in buffer.as_chunks_mut::<4>().0 {
+                            pixel.swap(0, 2);
+                        }
+                        let frame = image::Frame::new(buffer);
+                        (
+                            Arc::new(gpui::RenderImage::new(smallvec::smallvec![frame])),
+                            w,
+                            h,
+                        )
+                    })
+                })
+                .await;
+            let _ = view_handle.update(cx, |view, cx| {
+                view.diagram_loading.borrow_mut().remove(&key);
+                // 图的缓存比图片小得多，但仍给个上限，避免长期编辑无界增长
+                if view.diagram_cache.borrow().len() >= 64 {
+                    view.diagram_cache.borrow_mut().clear();
+                }
+                view.diagram_cache.borrow_mut().insert(key, outcome);
+                view.image_version += 1;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 pub(super) fn theme_of_window(window: &Window, settings: &UiSettings) -> Theme {
     theme_for_settings(settings, window.appearance())
 }

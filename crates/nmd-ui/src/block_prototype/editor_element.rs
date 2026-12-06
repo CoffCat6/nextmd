@@ -103,6 +103,22 @@ pub(super) fn wrapped_row_count(wrapped: &WrappedLine) -> u32 {
     (wrapped.wrap_boundaries().len() + 1) as u32
 }
 
+/// Mermaid 代码块的正文（去掉首尾围栏行）。缓存键与渲染都用它，
+/// 避免光标进出块时（围栏显示与否不同）算出两份结果。
+pub(super) fn mermaid_source(block_text: &str) -> String {
+    let lines: Vec<&str> = block_text.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let start = if is_fence_line(lines[0].trim()) { 1 } else { 0 };
+    let end = if lines.len() > start && is_fence_line(lines[lines.len() - 1].trim()) {
+        lines.len() - 1
+    } else {
+        lines.len()
+    };
+    lines[start.min(end)..end].join("\n")
+}
+
 /// 该行的行高是否由「视觉行数 × 行距」推导——只有这类行才能用真实折行数校正行高表。
 ///
 /// `at_block_edge`：该行是所在块的首行或末行。表格（渲染态）的行高来自列宽协商，
@@ -268,6 +284,7 @@ pub(super) fn rebuild_heights(
     image_cache: &ImageCache,
     math_cache: &MathCache,
     table_cache: &RefCell<HashMap<TableLayoutKey, crate::table_layout::TableLayout>>,
+    diagram_cache: &DiagramCache,
     doc_dir: Option<&Path>,
     base_size: f32,
     avail_width: f32,
@@ -322,6 +339,34 @@ pub(super) fn rebuild_heights(
                     row_h += bottom_margin;
                 }
                 heights[line] = row_h;
+            }
+            continue;
+        }
+
+        // Mermaid 代码块（渲染态、非活动）：按图的显示尺寸占高，与 prepaint 一致
+        if hide_code_fences
+            && active_block != Some(index)
+            && let BlockKind::CodeBlock { info } = &block.kind
+            && nmd_diagram::is_mermaid(info.as_deref().unwrap_or(""))
+        {
+            let source = mermaid_source(&doc.block_text(index));
+            // 行高表不知道当前是亮主题还是暗主题：两种配色各查一次，
+            // 命中哪份都行（同一张图在两套配色下的逻辑尺寸几乎一致）
+            let cached = diagram_cache
+                .get(&(source.clone(), false))
+                .or_else(|| diagram_cache.get(&(source, true)));
+            let h = match cached {
+                Some(Ok((_, w, h))) => {
+                    let avail = (avail_width - 32.0).max(60.0);
+                    let scale = (avail / *w as f32).min(1.0);
+                    (*h as f32 * scale).max(font * lh_scale) + top_margin + bottom_margin
+                }
+                // 还没渲染出来 / 渲染失败：按一行错误提示占高
+                _ => pitch + top_margin + bottom_margin,
+            };
+            heights[first_line] = h;
+            for line in first_line + 1..=last_line {
+                heights[line] = 0.0;
             }
             continue;
         }
@@ -934,6 +979,7 @@ impl Element for BlocksElement {
                 .and_then(|p| p.parent().map(Path::to_path_buf));
             let image_cache = &view.image_cache;
             let math_cache = &view.math_cache;
+            let diagram_cache = view.diagram_cache.borrow();
             let has_math_renderer = view.math_renderer.is_some();
             let rendered_cache = view.rendered.borrow();
             let code_cache = view.code_runs_cache.borrow();
@@ -968,6 +1014,7 @@ impl Element for BlocksElement {
             let mut code_updates: Vec<(CodeRunsKey, Vec<Vec<TextRun>>)> = Vec::new();
             let mut image_requests: Vec<String> = Vec::new();
             let mut math_requests: Vec<MathCacheKey> = Vec::new();
+            let mut diagram_requests: Vec<DiagramKey> = Vec::new();
 
             // ---- 视口计算（Phase 1-D）：滚动容器的 content_mask 即裁剪区。
             let mask = window.content_mask().bounds;
@@ -1140,6 +1187,101 @@ impl Element for BlocksElement {
                         kind: kind.clone(),
                         rendered_row: None,
                     });
+                    continue;
+                }
+
+                // Mermaid 代码块（渲染态、非活动）：画成图；光标进入该块时显示源码
+                if !is_active
+                    && !all_source
+                    && let Some(BlockKind::CodeBlock { info }) = &kind
+                    && nmd_diagram::is_mermaid(info.as_deref().unwrap_or(""))
+                    && let Some(index) = block
+                {
+                    let binfo = doc.block(index);
+                    let first_line_of_block = doc.line_of(binfo.start);
+                    if line > first_line_of_block {
+                        // 图的其余行不占高度（行高表里已归零）
+                        entries.push(hidden_line_entry(
+                            point(bounds.origin.x, y),
+                            bounds.size.width,
+                            font_size,
+                            line_height,
+                        ));
+                        continue;
+                    }
+                    let source = mermaid_source(&doc.block_text(index));
+                    let key = (source, dark);
+                    match diagram_cache.get(&key) {
+                        Some(Ok((image, w, h))) => {
+                            let avail = (f32::from(bounds.size.width) - 32.0).max(60.0);
+                            let scale = (avail / *w as f32).min(1.0);
+                            let disp_w = px(*w as f32 * scale);
+                            let disp_h = px(*h as f32 * scale);
+                            let x_offset = ((avail - f32::from(disp_w)) * 0.5).max(0.0);
+                            let origin = point(bounds.origin.x + px(16. + x_offset), y);
+                            images.push(PaintedImage::formula(
+                                image.clone(),
+                                Bounds::new(origin, size(disp_w, disp_h)),
+                            ));
+                            entries.push(LineEntry {
+                                wrapped: None,
+                                origin,
+                                width: disp_w,
+                                font_size,
+                                row_h,
+                                height: px(line_h.max(f32::from(disp_h))),
+                                kind: kind.clone(),
+                                rendered_row: None,
+                            });
+                        }
+                        Some(Err(err)) => {
+                            // 渲染失败：显示错误说明，源码仍留在文档里
+                            let text = format!("Mermaid 渲染失败：{err}");
+                            let run = TextRun {
+                                len: text.len(),
+                                font: base_font.clone(),
+                                color: rgb(theme.red).into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            wrapped = window
+                                .text_system()
+                                .shape_text(
+                                    SharedString::from(text),
+                                    font_size,
+                                    &[run],
+                                    Some(bounds.size.width.max(px(40.))),
+                                    None,
+                                )
+                                .ok()
+                                .and_then(|mut lines| lines.pop());
+                            entries.push(LineEntry {
+                                wrapped,
+                                origin: point(bounds.origin.x + px(16.), y),
+                                width: bounds.size.width,
+                                font_size,
+                                row_h,
+                                height: px(line_h),
+                                kind: kind.clone(),
+                                rendered_row: None,
+                            });
+                        }
+                        None => {
+                            // 还没渲染：先占位，同时提交后台渲染
+                            diagram_requests.push(key);
+                            entries.push(LineEntry {
+                                wrapped: None,
+                                origin: point(bounds.origin.x, y),
+                                width: bounds.size.width,
+                                font_size,
+                                row_h,
+                                height: px(line_h),
+                                kind: kind.clone(),
+                                rendered_row: None,
+                            });
+                        }
+                    }
                     continue;
                 }
 
@@ -2555,6 +2697,7 @@ impl Element for BlocksElement {
                 toc_rows,
                 toc_boxes,
                 code_numbers,
+                diagram_requests,
             )
         };
 
@@ -2591,6 +2734,7 @@ impl Element for BlocksElement {
             toc_rows,
             toc_boxes,
             code_numbers,
+            diagram_requests,
         ) = loop {
             pass += 1;
             let mut out = layout_pass(window, cx);
@@ -2665,6 +2809,7 @@ impl Element for BlocksElement {
         }
         spawn_image_requests(&self.view, image_requests, cx);
         spawn_math_requests(&self.view, math_requests, cx);
+        spawn_diagram_requests(&self.view, diagram_requests, cx);
 
         PrepaintState {
             base_line,
@@ -2866,6 +3011,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &RefCell::new(HashMap::new()),
+            &HashMap::new(),
             None,
             BASE,
             800.0,

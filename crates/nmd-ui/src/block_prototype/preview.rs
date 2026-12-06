@@ -174,6 +174,7 @@ impl Element for PreviewPane {
             let mut code_badges: Vec<CodeCopyBadge> = Vec::new();
             let mut toc_rows: Vec<TocRowPaint> = Vec::new();
             let mut toc_boxes: Vec<(Bounds<Pixels>, usize)> = Vec::new();
+            let mut diagram_requests: Vec<DiagramKey> = Vec::new();
             let mut rendered_block: Option<RenderedBlock> = None;
             // 表格双阶段协商列宽缓存（整块一次，行进复用）
             let mut current_table_layout: Option<(usize, Arc<Vec<Pixels>>)> = None;
@@ -230,6 +231,91 @@ impl Element for PreviewPane {
                 let kind = block_info.kind.clone();
 
                 match &kind {
+                    // Mermaid 代码块：画成图（预览栏永远渲染态）
+                    BlockKind::CodeBlock { info }
+                        if nmd_diagram::is_mermaid(info.as_deref().unwrap_or("")) =>
+                    {
+                        if line_in_block > 0 {
+                            entries.push(hidden_line_entry(
+                                point(bounds.origin.x, y),
+                                bounds.size.width,
+                                font_size,
+                                line_height,
+                            ));
+                            continue;
+                        }
+                        let source = mermaid_source(&doc.block_text(index));
+                        let key = (source, dark);
+                        match view.diagram_cache.borrow().get(&key) {
+                            Some(Ok((image, w, h))) => {
+                                let avail = (f32::from(bounds.size.width) - 32.0).max(60.0);
+                                let scale = (avail / *w as f32).min(1.0);
+                                let disp_w = px(*w as f32 * scale);
+                                let disp_h = px(*h as f32 * scale);
+                                let origin = point(bounds.origin.x + px(16.), y);
+                                images.push(PaintedImage::formula(
+                                    image.clone(),
+                                    Bounds::new(origin, size(disp_w, disp_h)),
+                                ));
+                                entries.push(LineEntry {
+                                    wrapped: None,
+                                    origin,
+                                    width: disp_w,
+                                    font_size,
+                                    row_h,
+                                    height: px(line_h.max(f32::from(disp_h))),
+                                    kind: Some(kind.clone()),
+                                    rendered_row: None,
+                                });
+                            }
+                            Some(Err(err)) => {
+                                let text = format!("Mermaid 渲染失败：{err}");
+                                let run = TextRun {
+                                    len: text.len(),
+                                    font: base_font.clone(),
+                                    color: rgb(theme.red).into(),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                };
+                                wrapped = window
+                                    .text_system()
+                                    .shape_text(
+                                        SharedString::from(text),
+                                        font_size,
+                                        &[run],
+                                        Some(bounds.size.width.max(px(40.))),
+                                        None,
+                                    )
+                                    .ok()
+                                    .and_then(|mut lines| lines.pop());
+                                entries.push(LineEntry {
+                                    wrapped,
+                                    origin: point(bounds.origin.x + px(16.), y),
+                                    width: bounds.size.width,
+                                    font_size,
+                                    row_h,
+                                    height: px(line_h),
+                                    kind: Some(kind.clone()),
+                                    rendered_row: None,
+                                });
+                            }
+                            None => {
+                                diagram_requests.push(key);
+                                entries.push(LineEntry {
+                                    wrapped: None,
+                                    origin: point(bounds.origin.x, y),
+                                    width: bounds.size.width,
+                                    font_size,
+                                    row_h,
+                                    height: px(line_h),
+                                    kind: Some(kind.clone()),
+                                    rendered_row: None,
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     // 目录块：按文档大纲逐行画出标题，点击某一行跳过去
                     BlockKind::Toc => {
                         let (rows, boxes) = shape_toc_rows(
@@ -793,6 +879,7 @@ impl Element for PreviewPane {
                 row_fixes,
                 toc_rows,
                 toc_boxes,
+                diagram_requests,
             )
         };
 
@@ -814,6 +901,7 @@ impl Element for PreviewPane {
             _,
             toc_rows,
             toc_boxes,
+            diagram_requests,
         ) = loop {
             pass += 1;
             let mut out = layout_pass(window, cx);
@@ -869,6 +957,7 @@ impl Element for PreviewPane {
         }
         spawn_image_requests(&self.view, image_requests, cx);
         spawn_math_requests(&self.view, math_requests, cx);
+        spawn_diagram_requests(&self.view, diagram_requests, cx);
 
         PreviewPrepaintState {
             entries,

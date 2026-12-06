@@ -7,6 +7,7 @@ members = [
     "crates/nmd-ui",
     "crates/nmd-ai",
     "crates/nmd-export",
+    "crates/nmd-diagram",
     "crates/nmd-app",
 ]
 
@@ -23,6 +24,7 @@ nmd-engine = { path = "crates/nmd-engine" }
 nmd-platform = { path = "crates/nmd-platform" }
 nmd-ai = { path = "crates/nmd-ai" }
 nmd-export = { path = "crates/nmd-export" }
+nmd-diagram = { path = "crates/nmd-diagram" }
 nmd-ui = { path = "crates/nmd-ui" }
 
 [patch.crates-io]

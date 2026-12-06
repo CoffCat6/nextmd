@@ -751,6 +751,8 @@ pub(crate) fn render_typst(
     let mut missing_images: Vec<String> = Vec::new();
     // 脚注定义块深度（正文跳过，内容由 #footnote 承载）
     let mut footnote_def_depth = 0usize;
+    // 正在收集的 Mermaid 源码（围着代码块的 Text 事件累积）
+    let mut in_mermaid: Option<String> = None;
 
     for event in Parser::new_ext(&markdown, options) {
         // 脚注定义块整体跳过 + 脚注引用 → typst 原生脚注
@@ -848,10 +850,44 @@ pub(crate) fn render_typst(
             Event::Start(Tag::BlockQuote(_)) => out.push_str("#quote["),
             Event::End(TagEnd::BlockQuote(_)) => out.push_str("]\n"),
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-                out.push_str(&format!("```{}\n", escape_typst(&info)));
+                // Mermaid 代码块：等 End 时换成图片，先只记下语言
+                if nmd_diagram::is_mermaid(&info) {
+                    in_mermaid = Some(String::new());
+                } else {
+                    out.push_str(&format!("```{}\n", escape_typst(&info)));
+                }
             }
             Event::Start(Tag::CodeBlock(_)) => out.push_str("```\n"),
-            Event::End(TagEnd::CodeBlock) => out.push_str("```\n\n"),
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(source) = in_mermaid.take() {
+                    // typst 直接嵌 SVG（矢量，缩放不糊）；typst 只能读文件，
+                    // 所以先写到临时目录
+                    match nmd_diagram::render_svg(&source, false).and_then(|svg| {
+                        write_temp_asset("svg", svg.as_bytes())
+                            .ok_or_else(|| "临时文件写入失败".to_string())
+                    }) {
+                        Ok(path) => {
+                            let literal = path
+                                .to_string_lossy()
+                                .replace('\\', "/")
+                                .replace('"', "\\\"");
+                            out.push_str(&format!(
+                                "#figure(image(\"{literal}\", width: 100%))\n\n"
+                            ));
+                        }
+                        Err(err) => {
+                            // 渲染失败：退回代码块，源码不丢
+                            out.push_str(&format!(
+                                "```mermaid\n{}\n```\n\n",
+                                escape_typst(&source)
+                            ));
+                            out.push_str(&format!("#text(fill: red)[{}]\n\n", escape_typst(&err)));
+                        }
+                    }
+                } else {
+                    out.push_str("```\n\n");
+                }
+            }
             Event::Start(Tag::Table { .. }) => {
                 out.push_str("#table(\n  columns: auto,\n");
             }
@@ -888,10 +924,15 @@ pub(crate) fn render_typst(
             }
             Event::Text(_) if in_image => {}
             Event::Text(t) => {
-                if let Some(buf) = in_heading_raw.as_mut() {
+                if let Some(buf) = in_mermaid.as_mut() {
+                    // 图里的文字只是 Mermaid 源码，不进正文
                     buf.push_str(&t);
+                } else {
+                    if let Some(buf) = in_heading_raw.as_mut() {
+                        buf.push_str(&t);
+                    }
+                    out.push_str(&escape_typst(&t));
                 }
-                out.push_str(&escape_typst(&t));
             }
             Event::Code(t) => {
                 if let Some(buf) = in_heading_raw.as_mut() {
@@ -909,7 +950,9 @@ pub(crate) fn render_typst(
                 out.push_str(&latex_to_typst_math(&latex));
                 out.push_str(" $\n\n");
             }
+            Event::SoftBreak if in_mermaid.is_some() => {}
             Event::SoftBreak => out.push('\n'),
+            Event::HardBreak if in_mermaid.is_some() => out.push('\n'),
             Event::HardBreak => out.push_str(" \\ \\\n"),
             Event::Html(t) | Event::InlineHtml(t) if t.trim() == crate::TOC_SENTINEL => {
                 // 目录块：typst 原生大纲（标题、层级与页码都由排版引擎给出）
@@ -1008,6 +1051,21 @@ fn escape_typst(text: &str) -> String {
 }
 
 /// 图片路径解析：相对路径以文档目录为基准转为绝对路径。
+/// 把数据写到一次导出用的临时目录（typst 与 docx-rs 都只能从文件读图）。
+pub(crate) fn write_temp_asset(ext: &str, bytes: &[u8]) -> Option<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join("nextmd-export-assets");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!(
+        "asset-{}-{}.{ext}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, bytes).ok()?;
+    Some(path)
+}
+
 fn resolve_image(url: &str, image_base: Option<&Path>) -> String {
     let path = Path::new(url);
     let resolved = if path.is_absolute() {
@@ -1586,6 +1644,24 @@ mod tests {
             "代码里的标记不应变成目录：{code}"
         );
         assert!(code.contains("TOC"));
+    }
+
+    #[test]
+    fn mermaid_block_becomes_an_embedded_image() {
+        let src = markdown_to_typst(
+            "```mermaid\nflowchart TD\n  A[开始] --> B[结束]\n```\n",
+            None,
+        );
+        assert!(src.contains("#figure(image("), "应嵌成图：{src}");
+        assert!(src.contains(".svg"), "应嵌入矢量 SVG");
+        assert!(!src.contains("```mermaid"), "不应再是代码块");
+        // 语法错误：退回代码块并附错误说明
+        let broken = markdown_to_typst(
+            "```mermaid\nflowchart TD\n  A[开始 --> B{未闭合\n```\n",
+            None,
+        );
+        assert!(broken.contains("```mermaid"), "{broken}");
+        assert!(broken.contains("Mermaid 无法渲染"), "{broken}");
     }
 
     #[test]

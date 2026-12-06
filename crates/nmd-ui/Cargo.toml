@@ -16,7 +16,9 @@ nmd-engine.workspace = true
 nmd-ai.workspace = true
 nmd-platform.workspace = true
 # SVG 图片解码（矢量 → 位图）：与 PDF/DOCX 导出用同一个光栅化器
-resvg = { version = "0.45", default-features = false }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
+# Mermaid 图渲染（与导出共用同一份实现）
+nmd-diagram.workspace = true
 
 [dev-dependencies]
 # 无窗口的界面测试：不出窗口、不需要显示器

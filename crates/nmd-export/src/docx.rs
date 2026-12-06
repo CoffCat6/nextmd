@@ -16,7 +16,7 @@ use docx_rs::{
     Table, TableCell, TableRow,
 };
 use image::{GenericImageView, ImageFormat};
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// 表格内允许嵌入的最大像素宽度（约 5.6 英寸 @ 96 DPI）。
 const MAX_IMAGE_PX: u32 = 540;
@@ -155,6 +155,8 @@ struct DocxExportState<'a> {
     current_link: Option<(String, Vec<Run>)>,
     current_image: Option<(String, String)>,
     in_code_block: bool,
+    /// 当前代码块的语言（`Mermaid` 要换成图）。
+    code_lang: String,
     code_buf: String,
     table: Option<TableBuilder>,
     /// 脚注定义（预扫收集）：引用处据此构造 Word 脚注。
@@ -184,6 +186,7 @@ impl<'a> DocxExportState<'a> {
             current_link: None,
             current_image: None,
             in_code_block: false,
+            code_lang: String::new(),
             code_buf: String::new(),
             table: None,
             footnote_defs: Vec::new(),
@@ -301,7 +304,19 @@ impl<'a> DocxExportState<'a> {
         self.headings = headings;
     }
 
-    fn push_code_block(&mut self) {
+    fn push_code_block(&mut self, lang: &str) {
+        // Mermaid 代码块：换成图片；渲染失败退回灰底代码块，源码不丢
+        if nmd_diagram::is_mermaid(lang)
+            && let Ok((png, w, h)) = nmd_diagram::render_png(&self.code_buf, false)
+        {
+            let content = std::mem::take(&mut self.code_buf);
+            let _ = content;
+            let pic = Pic::new_with_dimensions(png, w, h);
+            self.flush_para(false);
+            self.docx = std::mem::take(&mut self.docx)
+                .add_paragraph(Paragraph::new().add_run(Run::new().add_image(pic)));
+            return;
+        }
         let content = std::mem::take(&mut self.code_buf);
         let mut cell = TableCell::new().shading(Shading::new().fill("F8FAFC"));
         let lines: Vec<&str> = if content.is_empty() {
@@ -587,11 +602,17 @@ pub fn markdown_to_docx_with_base(
                         state.quote_callouts.push(None);
                         state.callout.reset_for_quote();
                     }
-                    Tag::CodeBlock(_) => {
+                    Tag::CodeBlock(kind) => {
                         if let Some(pending) = state.callout.cancel() {
                             let r = state.styled_run(&pending);
                             state.push_run(r);
                         }
+                        state.code_lang = match kind {
+                            CodeBlockKind::Fenced(info) => {
+                                info.split_whitespace().next().unwrap_or("").to_string()
+                            }
+                            CodeBlockKind::Indented => String::new(),
+                        };
                         state.flush_para(false);
                         state.in_code_block = true;
                         state.code_buf.clear();
@@ -666,7 +687,8 @@ pub fn markdown_to_docx_with_base(
                 }
                 TagEnd::CodeBlock => {
                     state.in_code_block = false;
-                    state.push_code_block();
+                    let lang = std::mem::take(&mut state.code_lang);
+                    state.push_code_block(&lang);
                 }
                 TagEnd::List(_) => {
                     state.flush_para(false);
@@ -902,6 +924,23 @@ mod tests {
             doc_xml.contains("w:val=\"Heading1\""),
             "标题应带 Heading1 样式"
         );
+    }
+
+    #[test]
+    fn mermaid_block_becomes_an_embedded_png() {
+        let md = "```mermaid\nflowchart TD\n  A[开始] --> B[结束]\n```\n";
+        let bytes = markdown_to_docx(md).expect("docx");
+        let doc_xml = read_docx_xml(&bytes);
+        assert!(
+            doc_xml.contains("<w:drawing>"),
+            "图应作为图片嵌入：{doc_xml}"
+        );
+        assert!(!doc_xml.contains("flowchart TD"), "不应再是代码块");
+        // 语法错误：退回灰底代码块
+        let broken = markdown_to_docx("```mermaid\nflowchart TD\n  A[开始 --> B{未闭合\n```\n")
+            .expect("docx");
+        let doc_xml = read_docx_xml(&broken);
+        assert!(doc_xml.contains("flowchart"), "源码应作为代码保留");
     }
 
     #[test]

@@ -987,6 +987,100 @@ fn svg_images_decode_into_a_renderable_bitmap(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn mermaid_block_becomes_a_diagram_and_falls_back_on_errors(cx: &mut TestAppContext) {
+    let md = "```mermaid\nflowchart TD\n  A[开始] --> B[结束]\n```\n\n正文\n";
+    let (view, cx) = cx.add_window_view(|_, cx| BlockPrototype::new(cx));
+    cx.run_until_parked();
+    let load = |cx: &mut VisualTestContext, text: &str| {
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.set_document(None, text, cx);
+                this.sel = Selection::collapsed(text.len());
+                this.sync_col();
+            })
+        });
+        cx.run_until_parked();
+        draw(cx);
+    };
+    load(cx, md);
+    // 图在后台渲染：等缓存里出现结果
+    let size = (0..200)
+        .find_map(|_| {
+            pass(cx, std::time::Duration::from_millis(20));
+            view.read_with(cx, |this, _| {
+                let cache = this.diagram_cache.borrow();
+                cache
+                    .values()
+                    .find_map(|outcome| outcome.as_ref().ok().map(|(_, w, h)| (*w, *h)))
+            })
+        })
+        .unwrap_or_else(|| {
+            let (cache_len, loading, requests) = view.read_with(cx, |this, _| {
+                (
+                    this.diagram_cache.borrow().len(),
+                    this.diagram_loading.borrow().len(),
+                    this.diagram_cache
+                        .borrow()
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            });
+            panic!(
+                "Mermaid 图应在后台渲染完成：cache={cache_len} loading={loading} keys={requests:?}"
+            );
+        });
+    assert!(size.0 > 100 && size.1 > 50, "图尺寸异常：{size:?}");
+    // 代码块的第一行高度按图算（明显高于一行代码），其余行零高
+    let heights = view.read_with(cx, |this, _| this.line_heights.clone());
+    assert!(
+        heights[0] > 50.0,
+        "图的块首行应占图的高度，实际 {}",
+        heights[0]
+    );
+    assert!(
+        heights[1..4].iter().all(|h| *h == 0.0),
+        "其余行应不占高：{:?}",
+        &heights[..4]
+    );
+
+    // 语法错误：显示错误说明，不 panic
+    let broken = "```mermaid\nflowchart TD\n  A[开始 --> B{未闭合\n```\n\n正文\n";
+    load(cx, broken);
+    let err = (0..200)
+        .find_map(|_| {
+            pass(cx, std::time::Duration::from_millis(20));
+            view.read_with(cx, |this, _| {
+                this.diagram_cache
+                    .borrow()
+                    .values()
+                    .find_map(|outcome| outcome.as_ref().err().cloned())
+            })
+        })
+        .expect("语法错误应记录在缓存里");
+    assert!(err.contains("Mermaid"), "错误说明应可读：{err}");
+
+    // 光标进入该块：回到源码，不再画图
+    load(cx, md);
+    cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.sel = Selection::collapsed(0);
+            this.sync_col();
+            this.mark_dirty(cx);
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    let heights = view.read_with(cx, |this, _| this.line_heights.clone());
+    // 源码态：围栏行与两行代码各占一行（渲染态时后三行是零高）
+    assert!(
+        heights[0] < 80.0 && heights[1] > 0.0 && heights[2] > 0.0,
+        "光标在块内时应显示源码：{:?}",
+        &heights[..4]
+    );
+}
+
 #[test]
 fn temp_workspace_files_exist_under_the_workspace_dir() {
     let ws = TempWorkspace::new("smoke");

@@ -118,7 +118,21 @@ pub fn markdown_to_html_with_options(
                     let lang_name = std::mem::take(lang);
                     let code = std::mem::take(buf);
                     in_code = None;
-                    let rendered = render_code_block_html(&lang_name, &code);
+                    // Mermaid 代码块：换成内嵌 SVG 的图；渲染失败退回高亮代码块
+                    let rendered = if nmd_diagram::is_mermaid(&lang_name) {
+                        match nmd_diagram::render_svg(&code, false) {
+                            Ok(svg) => {
+                                format!("<figure class=\"mermaid-diagram\">{svg}</figure>\n")
+                            }
+                            Err(err) => format!(
+                                "<p class=\"mermaid-error\">{}</p>\n{}",
+                                html_escape(&err),
+                                render_code_block_html(&lang_name, &code)
+                            ),
+                        }
+                    } else {
+                        render_code_block_html(&lang_name, &code)
+                    };
                     mapped_events.push(Event::Html(rendered.into()));
                 }
                 _ => {}
@@ -480,6 +494,23 @@ mod tests {
         let html = markdown_to_html("<script>", "正文");
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<title><script>"));
+    }
+
+    #[test]
+    fn mermaid_code_block_becomes_an_inline_svg() {
+        let md = "```mermaid\nflowchart TD\n  A[开始] --> B[结束]\n```\n\n正文\n";
+        let html = markdown_to_html("笔记", md);
+        assert!(html.contains("mermaid-diagram"), "应换成图：{html}");
+        assert!(html.contains("<svg"), "HTML 里应内嵌 SVG");
+        assert!(!html.contains("language-mermaid"), "不应再是高亮代码块");
+        // 语法错误：显示错误说明并保留源码
+        let broken = "```mermaid\nflowchart TD\n  A[开始 --> B{未闭合\n```\n";
+        let html = markdown_to_html("笔记", broken);
+        assert!(html.contains("mermaid-error"), "{html}");
+        assert!(
+            html.contains("flowchart TD"),
+            "源码应作为代码块保留：{html}"
+        );
     }
 
     #[test]
