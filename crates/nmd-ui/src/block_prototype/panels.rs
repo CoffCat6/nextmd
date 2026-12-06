@@ -1249,7 +1249,7 @@ pub(super) fn sidebar_drawer(
                 .border_color(rgb(theme.overlay))
                 .child(tab_button(
                     theme,
-                    "目录",
+                    crate::locale::tr("目录", "Files"),
                     tab == SidebarTab::Files,
                     |this, _, cx| {
                         this.sidebar_tab = SidebarTab::Files;
@@ -1259,7 +1259,7 @@ pub(super) fn sidebar_drawer(
                 ))
                 .child(tab_button(
                     theme,
-                    "搜索",
+                    crate::locale::tr("搜索", "Search"),
                     tab == SidebarTab::Search,
                     |this, window, cx| {
                         this.sidebar_tab = SidebarTab::Search;
@@ -1270,7 +1270,7 @@ pub(super) fn sidebar_drawer(
                 ))
                 .child(tab_button(
                     theme,
-                    "大纲",
+                    crate::locale::tr("大纲", "Outline"),
                     tab == SidebarTab::Outline,
                     |this, _, cx| {
                         this.sidebar_tab = SidebarTab::Outline;
@@ -1281,7 +1281,7 @@ pub(super) fn sidebar_drawer(
                 ))
                 .child(tab_button(
                     theme,
-                    "标签",
+                    crate::locale::tr("标签", "Tags"),
                     tab == SidebarTab::Tags,
                     |this, window, cx| {
                         this.sidebar_tab = SidebarTab::Tags;
@@ -1297,7 +1297,7 @@ pub(super) fn sidebar_drawer(
                         .flex_1()
                         .child(tab_button(
                             theme,
-                            "历史",
+                            crate::locale::tr("历史", "History"),
                             tab == SidebarTab::History,
                             |this, _, cx| this.open_history_tab(cx),
                             cx,

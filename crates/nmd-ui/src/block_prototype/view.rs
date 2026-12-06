@@ -70,7 +70,7 @@ impl Render for BlockPrototype {
             .flatten();
         let match_count = self.matches.len();
         let match_label = if match_count == 0 {
-            "无匹配".to_string()
+            crate::locale::tr("无匹配", "No matches").to_string()
         } else {
             format!("{}/{}", self.match_index + 1, match_count)
         };
@@ -81,26 +81,29 @@ impl Render for BlockPrototype {
         let char_count = self.doc.char_count();
         let read_mins = char_count.div_ceil(400).max(1);
         let status = if self.sel.is_empty() {
-            format!(
+            crate::locale::tr(
                 "行 {}/{} · 列 {} · 块 {}/{} · {} 字 · 约 {} 分钟",
-                line + 1,
-                self.doc.line_count(),
-                self.desired_col,
-                block_label,
-                self.doc.block_count(),
-                char_count,
-                read_mins,
+                "Ln {}/{}, Col {} · Block {}/{} · {} words · ~{} min",
             )
+            .replace("{}", &(line + 1).to_string())
+            .replacen("{}", &self.doc.line_count().to_string(), 1)
+            .replacen("{}", &self.desired_col.to_string(), 1)
+            .replacen("{}", &block_label, 1)
+            .replacen("{}", &self.doc.block_count().to_string(), 1)
+            .replacen("{}", &char_count.to_string(), 1)
+            .replacen("{}", &read_mins.to_string(), 1)
         } else {
-            format!(
+            crate::locale::tr(
                 "行 {}/{} · 已选 {selection_len} 字符 · 块 {}/{} · {} 字 · 约 {} 分钟",
-                line + 1,
-                self.doc.line_count(),
-                block_label,
-                self.doc.block_count(),
-                char_count,
-                read_mins,
+                "Ln {}/{} · {selection_len} selected · Block {}/{} · {} words · ~{} min",
             )
+            .replacen("{}", &(line + 1).to_string(), 1)
+            .replacen("{}", &self.doc.line_count().to_string(), 1)
+            .replacen("{selection_len}", &selection_len.to_string(), 1)
+            .replacen("{}", &block_label, 1)
+            .replacen("{}", &self.doc.block_count().to_string(), 1)
+            .replacen("{}", &char_count.to_string(), 1)
+            .replacen("{}", &read_mins.to_string(), 1)
         };
 
         div()
