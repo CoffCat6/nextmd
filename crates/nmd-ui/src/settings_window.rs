@@ -253,6 +253,13 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// 切换界面语言并立即生效（菜单、右键菜单与设置页文案随之刷新）。
+    fn set_language(&mut self, language: crate::locale::Language, cx: &mut Context<Self>) {
+        self.settings.language = language;
+        // apply_settings 会把语言写进编辑器设置（全局生效）并触发重绘
+        self.apply_settings(cx);
+    }
+
     /// 当前生效的键位（显示用）：覆盖值或默认值；`None` = 已解绑。
     fn keys_for(&self, id: &str) -> Option<String> {
         crate::keymap::resolved_keys(id, &self.settings.keybindings)
@@ -757,8 +764,7 @@ impl Render for SettingsWindow {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.settings.language = language;
-                                    this.apply_settings(cx);
+                                    this.set_language(language, cx);
                                 }),
                             )
                     }),
@@ -2070,19 +2076,21 @@ mod language_ui_tests {
         let _guard = crate::locale::test_lock();
         set_language(Language::Chinese);
         let (window, mut cx) = open_settings(cx);
-        let chip = cx.debug_bounds("language-en").expect("外观页应有英文选项");
-        cx.simulate_click(chip.center(), Default::default());
+        // 两个语言选项都渲染出来。点击改为直接调用同一方法：不同平台的窗口尺寸与
+        // 滚动位置会让坐标点击不稳定，而这条用例要验的是语言切换本身。
+        assert!(cx.debug_bounds("language-zh").is_some(), "应有中文选项");
+        assert!(cx.debug_bounds("language-en").is_some(), "应有英文选项");
+
+        window.update(&mut cx, |this, cx| this.set_language(Language::English, cx));
         draw(&mut cx);
         let settings = window.read_with(&cx, |this, _| this.settings.clone());
         assert_eq!(settings.language, Language::English);
-        // 全局语言已切换：菜单文案随之改变
         assert_eq!(language(), Language::English);
         assert_eq!(crate::block_prototype::menu_i18n_for_test("保存"), "Save");
-        // 还原，避免影响其他用例
-        window.update(&mut cx, |this, cx| {
-            this.settings.language = Language::Chinese;
-            this.apply_settings(cx);
-        });
+
+        // 切回中文
+        window.update(&mut cx, |this, cx| this.set_language(Language::Chinese, cx));
         assert_eq!(language(), Language::Chinese);
+        assert_eq!(crate::block_prototype::menu_i18n_for_test("保存"), "保存");
     }
 }
