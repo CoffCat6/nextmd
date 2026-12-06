@@ -22,7 +22,7 @@ pub mod tags;
 
 pub use block::{BlockKind, ImageSize, ListMarker, TableAlignment};
 pub use defs::{DocDefs, LinkDef};
-pub use document::{BlockInfo, Document, EditLog, EditRecord};
+pub use document::{BlockInfo, Document, EditLog, EditRecord, LineIndex};
 pub use html::{html_to_markdown, is_inline_fragment, markdown_for_paste};
 pub use inline::{InlineSpan, InlineStyle, RenderedInline};
 pub use line_ending::{LineEnding, apply_line_ending, detect_line_ending, normalize_to_lf};

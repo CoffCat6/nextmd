@@ -91,7 +91,7 @@ nextmd/
 └── docs/              # 设计文档与重构路线
 ```
 
-依赖原则：`nmd-core` / `nmd-engine` 是纯逻辑 crate，不依赖 GPUI，可 headless 测试；GPUI 的使用被隔离在 `nmd-ui` / `nmd-app`；全工作区当前包含 309 个单元测试。
+依赖原则：`nmd-core` / `nmd-engine` 是纯逻辑 crate，不依赖 GPUI，可 headless 测试；GPUI 的使用被隔离在 `nmd-ui` / `nmd-app`；全工作区当前包含 344 个单元测试。
 
 ## 路线图
 
@@ -113,6 +113,7 @@ nextmd/
 cargo app                            # 块编辑器（alias: run --release -p nmd-app）
 NMD_VIEW=ime cargo app               # IME 沙盒（M0 W2 遗产，IME 诊断工具）
 cargo test-all                       # 全部单元测试（alias: test --release --workspace）
+NMD_PERF_PROBE=perf.txt cargo app -- 文档副本.md   # 自动测量键入/滚动帧耗时并退出（会修改文档，务必用副本）
 cargo run -p nmd-app                 # debug 构建：仅排查崩溃时用，不要再堆积 target/debug
 ```
 

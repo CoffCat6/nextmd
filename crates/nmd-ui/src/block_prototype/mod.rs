@@ -130,7 +130,7 @@ actions!(block_editor, [AiContinue, AiPolish, AiCustomOpen]);
 
 /// 编辑器向 app 层上报的事件（文件持久化在 app 层执行，计划书 4.1）。
 pub enum EditorEvent {
-    /// 防抖期满且不再有编辑：执行自动保存 + 恢复快照。
+    /// 防抖期满且不再有编辑：执行自动保存（有路径写盘，未命名文档写恢复快照）。
     AutosaveDue,
     /// 立即落盘一份内容（关闭脏标签前抢救：恢复快照总是写，有路径则保存）。
     SaveSnapshot {
@@ -527,8 +527,19 @@ pub type MathCacheKey = (String, u32, u32, bool);
 /// 数学公式渲染缓存：`(latex_body, fg_rgb, font_size_tenths, is_inline) -> Option<(RenderImage, w, h)>`。
 pub type MathCache = HashMap<MathCacheKey, Option<(Arc<gpui::RenderImage>, u32, u32)>>;
 
-/// 表格布局缓存键：`(block_revision, start, end, avail_w_tenths, font_tenths)`。
-pub type TableLayoutKey = (u64, usize, usize, u32, u32);
+/// 标题块的显示文本：首行去掉前导 `#` 与首尾空白。
+fn heading_text(block_text: &str) -> String {
+    block_text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('#')
+        .trim()
+        .to_string()
+}
+
+/// 表格布局缓存键：`(表格文本内容哈希, avail_w_tenths, font_tenths)`。
+pub type TableLayoutKey = (u64, u32, u32);
 
 /// 活动块源码跨度缓存：`(block_idx, block_revision, start, end, spans)`。
 type ActiveSpansCache = Option<(usize, u64, usize, usize, Vec<InlineSpan>)>;
@@ -566,6 +577,8 @@ pub struct BlockPrototype {
     active_spans_cache: RefCell<ActiveSpansCache>,
     /// 表格双阶段列宽缓存（共享给行高表、主编辑区与预览面板）。
     table_layout_cache: RefCell<HashMap<TableLayoutKey, crate::table_layout::TableLayout>>,
+    /// 大纲标题文本缓存 `(块修订, 块字节长, 文本)`，与大纲条目顺序对齐。
+    outline_texts: RefCell<Vec<(u64, usize, String)>>,
     /// 行高表（按全文行号；edit_epoch/字号/图片版本/宽度 变化时重建）。
     line_heights: Vec<f32>,
     /// 行高前缀和：prefix[i] = Σ heights[..i]，prefix[n] = 总高。
@@ -644,7 +657,7 @@ pub struct BlockPrototype {
     workspace_dir: Option<PathBuf>,
     /// 工作区内的 .md 文件（app 层注入）。
     workspace_files: Vec<PathBuf>,
-    /// 多标签快照（路径 + 内容 + 光标；快照式切换，撤销栈不跨标签保留）。
+    /// 多标签快照（路径 + 内容 + 光标 + 各自独立的撤销栈；快照式切换）。
     tabs: Vec<TabSnapshot>,
     /// 当前标签索引。
     active_tab: usize,
@@ -858,6 +871,8 @@ struct Perf {
     show: bool,
     /// 编辑区已完成排版的帧序号（自动测量用来确认窗口确实在重绘）。
     frame: u64,
+    /// `render()` 里派生缓存同步（编辑日志 → 视觉行数 → 行高表 → 大纲）的耗时。
+    render_us: f64,
     layout_us: f64,
     prepaint_us: f64,
     paint_us: f64,
@@ -1077,6 +1092,7 @@ impl BlockPrototype {
             code_runs_cache: RefCell::new(HashMap::new()),
             active_spans_cache: RefCell::new(None),
             table_layout_cache: RefCell::new(HashMap::new()),
+            outline_texts: RefCell::new(Vec::new()),
             line_heights: Vec::new(),
             line_prefix: vec![0.0],
             block_spans: Vec::new(),
@@ -1334,6 +1350,8 @@ impl BlockPrototype {
         self.code_runs_cache.borrow_mut().clear();
         *self.active_spans_cache.borrow_mut() = None;
         self.table_layout_cache.borrow_mut().clear();
+        // 换文档后所有块的修订都从 0 重新计起，旧文本缓存不能再命中
+        self.outline_texts.borrow_mut().clear();
         self.image_cache.clear();
         self.image_loading.borrow_mut().clear();
         self.image_version += 1;
@@ -1563,6 +1581,7 @@ impl BlockPrototype {
             &self.visual_counts,
             &self.image_cache,
             &self.math_cache,
+            &self.table_layout_cache,
             doc_dir.as_deref(),
             base_size,
             self.editor_width,
@@ -1609,6 +1628,7 @@ impl BlockPrototype {
             &self.preview_counts,
             &self.image_cache,
             &self.math_cache,
+            &self.table_layout_cache,
             doc_dir.as_deref(),
             base_size,
             width,
@@ -1709,11 +1729,24 @@ impl BlockPrototype {
         self.set_note(Some("已从磁盘重新加载".into()), cx);
     }
 
-    /// 最近一帧的序号与三段耗时：`(帧序号, request_layout, prepaint, paint)`，
-    /// 耗时单位为微秒。供自动测量（`NMD_PERF_PROBE`）读取，正常使用不受影响。
-    pub fn perf_frame(&self) -> (u64, f64, f64, f64) {
+    /// 最近一帧的序号与四段耗时：`(帧序号, render, request_layout, prepaint, paint)`，
+    /// 耗时单位为微秒。`render` 是 `render()` 里派生缓存同步（行高表重建）的时间，
+    /// 只看编辑区三段会漏掉它。供自动测量（`NMD_PERF_PROBE`）读取，正常使用不受影响。
+    pub fn perf_frame(&self) -> (u64, f64, f64, f64, f64) {
         let perf = self.perf.get();
-        (perf.frame, perf.layout_us, perf.prepaint_us, perf.paint_us)
+        (
+            perf.frame,
+            perf.render_us,
+            perf.layout_us,
+            perf.prepaint_us,
+            perf.paint_us,
+        )
+    }
+
+    /// 请求编辑区重绘，不改动任何状态。供自动测量确认窗口确实在绘制：
+    /// 被完全遮挡的窗口不会重绘，帧序号不会前进。
+    pub fn request_editor_repaint(&self, window: &mut Window) {
+        window.refresh();
     }
 
     /// 把编辑区滚动到纵向偏移 `y`（内容坐标，像素）并请求重绘。供自动测量使用。
@@ -1820,15 +1853,26 @@ impl BlockPrototype {
 
     /// 大纲条目：标题层级、文本（剥离 ATX # 与 Setext 底线）、块起始偏移。
     pub(super) fn outline_entries(&self) -> Vec<(u8, String, usize)> {
+        // 标题偏移随每次编辑平移，条目每次重算；文本按「块修订 + 块长」复用，
+        // 没被改动的标题不重新取文本（取文本要按块切 rope，标题多时是笔帧内开销）
         let mut out = Vec::new();
+        let mut texts: Vec<(u64, usize, String)> = Vec::new();
+        let mut cached = self.outline_texts.borrow_mut();
         for (index, block) in self.doc.blocks().iter().enumerate() {
             if let BlockKind::Heading { level } = &block.kind {
-                let text = self.doc.block_text(index);
-                let first_line = text.lines().next().unwrap_or("");
-                let stripped = first_line.trim_start_matches('#').trim().to_string();
-                out.push((*level, stripped, block.start));
+                let revision = self.doc.block_revision(index);
+                let len = block.end - block.start;
+                let text = match cached.get(out.len()) {
+                    Some(&(rev, text_len, ref text)) if rev == revision && text_len == len => {
+                        text.clone()
+                    }
+                    _ => heading_text(&self.doc.block_text(index)),
+                };
+                out.push((*level, text.clone(), block.start));
+                texts.push((revision, len, text));
             }
         }
+        *cached = texts;
         out
     }
 
@@ -2273,6 +2317,7 @@ mod tests {
             &counts,
             &imgs,
             &maths,
+            &RefCell::new(HashMap::new()),
             None,
             18.0,
             800.0,
@@ -2287,6 +2332,7 @@ mod tests {
             &counts,
             &imgs,
             &maths,
+            &RefCell::new(HashMap::new()),
             None,
             18.0,
             800.0,
@@ -2316,6 +2362,7 @@ mod tests {
             &counts,
             &imgs,
             &maths,
+            &RefCell::new(HashMap::new()),
             None,
             18.0,
             800.0,
@@ -2335,6 +2382,7 @@ mod tests {
             &counts,
             &imgs,
             &maths,
+            &RefCell::new(HashMap::new()),
             None,
             18.0,
             800.0,
@@ -2647,6 +2695,7 @@ mod tests {
             &counts,
             &ImageCache::new(),
             &MathCache::new(),
+            &RefCell::new(HashMap::new()),
             None,
             18.0,
             800.0,

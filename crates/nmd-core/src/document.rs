@@ -58,6 +58,11 @@ const EDIT_LOG_CAP: usize = 4096;
 pub struct Document {
     text: Rope,
     blocks: Vec<BlockInfo>,
+    /// 行结构代次：插入或删除的文本里含换行时才递增。行内编辑不改变任何行首，
+    /// [`Self::line_index`] 据此复用上一次的行首偏移表。
+    line_structure_epoch: u64,
+    /// 行首偏移表缓存 `(建立时的行结构代次, 表)`；表为空表示尚未建立。
+    line_starts_cache: std::cell::RefCell<(u64, Vec<usize>)>,
     /// 每块的内容版本：blocks[i] 最后一次内容变更时的编辑代次。
     /// 块随窗口平移时 revision 不变（内容未变）；重解析窗口内的新块
     /// 取当前代次。渲染层据此做按块缓存失效（Phase 1，见路线文档）。
@@ -101,6 +106,26 @@ impl Default for Document {
     }
 }
 
+/// 行索引：行首偏移表与每个块的行跨，由 [`Document::line_index`] 产出。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineIndex {
+    /// 每一行的首字节偏移，升序，长度等于行数。
+    pub starts: Vec<usize>,
+    /// 每块 `(首行, 末行)`，与 [`Document::blocks`] 对齐。
+    pub spans: Vec<(usize, usize)>,
+}
+
+impl LineIndex {
+    /// 第 `line` 行的内容结束偏移（不含换行符）。内存文本统一为 LF，
+    /// 所以行尾只需去掉一个换行符；与 [`Document::line_end`] 在 LF 文本上一致。
+    pub fn line_end(&self, line: usize, len_bytes: usize) -> usize {
+        match self.starts.get(line + 1) {
+            Some(next) => next - 1,
+            None => len_bytes,
+        }
+    }
+}
+
 /// 克隆时**不**复制定义索引缓存（它是派生数据，重建成本远低于深拷贝，
 /// 且克隆后两边的 `edit_epoch` 语义各自独立）。
 impl Clone for Document {
@@ -114,6 +139,8 @@ impl Clone for Document {
             edit_log: self.edit_log.clone(),
             edit_log_overflow: self.edit_log_overflow,
             defs_cache: std::sync::Mutex::new(DefsCache::default()),
+            line_structure_epoch: self.line_structure_epoch,
+            line_starts_cache: std::cell::RefCell::new((0, Vec::new())),
         }
     }
 }
@@ -133,6 +160,8 @@ impl Document {
             char_count,
             edit_log: Vec::new(),
             edit_log_overflow: false,
+            line_structure_epoch: 0,
+            line_starts_cache: std::cell::RefCell::new((0, Vec::new())),
             defs_cache: std::sync::Mutex::new(DefsCache::default()),
         }
     }
@@ -272,6 +301,83 @@ impl Document {
         self.text.line_to_byte(line)
     }
 
+    /// 每个块的行跨 `(首行, 末行)`，与 [`Self::blocks`] 对齐。等价于对每块各做两次
+    /// [`Self::line_of`]，见 [`Self::line_index`]。
+    pub fn block_line_spans(&self) -> Vec<(usize, usize)> {
+        self.line_index().spans
+    }
+
+    /// 行索引：行首偏移表 + 每个块的行跨（与 [`Self::blocks`] 对齐）。
+    ///
+    /// 行高表每次编辑都会整表重建，这两样是它仅有的「与全文规模成正比」的前置工作：
+    ///
+    /// * 行跨等价于对每块各做两次 [`Self::line_of`]，这里改为一次线性归并；
+    /// * 行首表需要扫一遍全文找换行符，但只有增删了换行它才会变，所以按
+    ///   行结构代次缓存——普通的行内键入直接复用上一次的结果。
+    pub fn line_index(&self) -> LineIndex {
+        let mut cache = self.line_starts_cache.borrow_mut();
+        if cache.0 != self.line_structure_epoch || cache.1.is_empty() {
+            cache.0 = self.line_structure_epoch;
+            cache.1 = self.scan_line_starts();
+        }
+        let starts = &cache.1;
+        // 块按字节升序且互不重叠，行号只增不减：一次线性归并
+        let mut spans = Vec::with_capacity(self.blocks.len());
+        let mut li = 0usize;
+        for block in &self.blocks {
+            while li + 1 < starts.len() && starts[li + 1] <= block.start {
+                li += 1;
+            }
+            let first_line = li;
+            let end_off = block.end.saturating_sub(1).max(block.start);
+            while li + 1 < starts.len() && starts[li + 1] <= end_off {
+                li += 1;
+            }
+            spans.push((first_line, li));
+        }
+        LineIndex {
+            starts: starts.clone(),
+            spans,
+        }
+    }
+
+    /// 行首偏移表（升序，长度 = 行数）。逐块找换行符做一次线性扫描；不用
+    /// `Rope::lines()`，它每取一行都要重新定位一次。末尾换行之后没有新行
+    /// （与 `byte_to_line` 一致）。
+    fn scan_line_starts(&self) -> Vec<usize> {
+        let len = self.text.len_bytes();
+        let mut starts = Vec::with_capacity(self.text.len_lines());
+        starts.push(0);
+        let mut offset = 0usize;
+        for chunk in self.text.chunks() {
+            for (pos, _) in chunk.match_indices('\n') {
+                let next = offset + pos + 1;
+                if next < len {
+                    starts.push(next);
+                }
+            }
+            offset += chunk.len();
+        }
+        starts
+    }
+
+    /// `offset` 处的单个字节；越界返回 `None`。
+    pub fn byte_at(&self, offset: usize) -> Option<u8> {
+        (offset < self.text.len_bytes()).then(|| self.text.byte(offset))
+    }
+
+    /// 区间内文本的内容哈希（逐块读取，不拼接、不拷贝）。渲染层拿它给「只由内容
+    /// 决定的结果」（如表格列宽协商）做缓存键：在文档前部编辑会把后面所有块的
+    /// 字节偏移一起平移，按偏移做键等于每次编辑都失效，按内容做键则不受影响。
+    pub fn text_hash(&self, range: Range<usize>) -> u64 {
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for chunk in self.text.byte_slice(range).chunks() {
+            hasher.write(chunk.as_bytes());
+        }
+        hasher.finish()
+    }
+
     /// 行内容结束偏移（不含换行符）。全文末尾没有换行时即 len。
     pub fn line_end(&self, line: usize) -> usize {
         let next_start = self.text.line_to_byte(line + 1);
@@ -364,6 +470,9 @@ impl Document {
     /// 在 offset 处插入文本，返回插入的结束偏移。
     pub fn insert(&mut self, offset: usize, text: &str) -> usize {
         self.edit_epoch += 1;
+        if text.contains('\n') {
+            self.line_structure_epoch += 1;
+        }
         self.char_count += text.chars().filter(|c| !c.is_whitespace()).count();
         let char_offset = self.text.byte_to_char(offset);
         self.text.insert(char_offset, text);
@@ -376,6 +485,9 @@ impl Document {
     pub fn delete(&mut self, range: Range<usize>) -> String {
         self.edit_epoch += 1;
         let removed = self.text_slice(range.clone());
+        if removed.contains('\n') {
+            self.line_structure_epoch += 1;
+        }
         self.char_count = self
             .char_count
             .saturating_sub(removed.chars().filter(|c| !c.is_whitespace()).count());
@@ -890,6 +1002,95 @@ mod tests {
         assert_eq!(doc.block_count(), 1);
         let log = doc.take_edit_log();
         assert_eq!(log.records.len(), 1);
+    }
+
+    // ---- 行跨与内容哈希（渲染层行高表重建用） ----
+
+    #[test]
+    fn block_line_spans_match_per_block_lookups() {
+        let cases = [
+            "",
+            "只有一段",
+            "甲段\n\n# 标题\n\n- 项一\n- 项二\n\n```rust\nfn main() {}\n```\n\n> 引用\n> 续行\n\n",
+            "\n\n\n前导空行后的段落\n\n",
+            "末尾没有换行的段落",
+            "表格\n| 甲 | 乙 |\n|---|---|\n| 1 | 2 |\n",
+        ];
+        for text in cases {
+            let doc = Document::from_markdown(text);
+            let spans = doc.block_line_spans();
+            assert_eq!(spans.len(), doc.blocks().len());
+            for (block, &(first, last)) in doc.blocks().iter().zip(&spans) {
+                assert_eq!(first, doc.line_of(block.start), "首行，文本 {text:?}");
+                assert_eq!(
+                    last,
+                    doc.line_of(block.end.saturating_sub(1).max(block.start)),
+                    "末行，文本 {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_index_tracks_edits() {
+        let mut doc = Document::from_markdown("甲\n乙\n\n丙");
+        // 行首表连续两次取的是同一份缓存；增删换行后才重扫
+        let check = |doc: &Document| {
+            let index = doc.line_index();
+            assert_eq!(index.starts.len(), doc.line_count());
+            for line in 0..doc.line_count() {
+                assert_eq!(index.starts[line], doc.line_start(line), "第 {line} 行行首");
+                assert_eq!(
+                    index.line_end(line, doc.len_bytes()),
+                    doc.line_end(line),
+                    "第 {line} 行行尾"
+                );
+            }
+            assert_eq!(index.spans.len(), doc.blocks().len());
+            for (block, &(first, last)) in doc.blocks().iter().zip(&index.spans) {
+                assert_eq!(first, doc.line_of(block.start));
+                assert_eq!(
+                    last,
+                    doc.line_of(block.end.saturating_sub(1).max(block.start))
+                );
+            }
+        };
+        check(&doc);
+        let cache = doc.line_starts_cache.borrow().1.clone();
+        doc.insert(doc.len_bytes(), "尾");
+        // 纯行内编辑：行结构代次没变，行首表必须是复用的那一份
+        assert_eq!(doc.line_starts_cache.borrow().1, cache);
+        check(&doc);
+        doc.insert(0, "新行\n");
+        // 增删换行后下一次取行索引必须重扫（缓存是惰性重建的）
+        doc.line_index();
+        assert_ne!(doc.line_starts_cache.borrow().1, cache);
+        check(&doc);
+        assert_eq!(doc.delete(0.."新行\n".len()), "新行\n");
+        check(&doc);
+        // 「甲」占 3 个字节，换行符在第 3 字节
+        assert_eq!(doc.byte_at(0), Some("甲".as_bytes()[0]));
+        assert_eq!(doc.byte_at(3), Some(b'\n'));
+        assert_eq!(doc.byte_at(doc.len_bytes()), None);
+    }
+
+    #[test]
+    fn text_hash_follows_content_not_position() {
+        let table = "| 甲 | 乙 |\n|---|---|\n| 1 | 2 |\n";
+        let before = Document::from_markdown(table).text_hash(0..table.len());
+        // 同样的表格挪到文档后面：字节偏移变了，内容哈希不变
+        let shifted = format!("{}\n\n{table}", "前面多出来的段落");
+        let start = shifted.len() - table.len();
+        assert_eq!(
+            Document::from_markdown(&shifted).text_hash(start..shifted.len()),
+            before
+        );
+        // 内容变了，哈希随之变化
+        let changed = table.replace("| 1 |", "| 3 |");
+        assert_ne!(
+            Document::from_markdown(&changed).text_hash(0..changed.len()),
+            before
+        );
     }
 
     // ---- frontmatter ----

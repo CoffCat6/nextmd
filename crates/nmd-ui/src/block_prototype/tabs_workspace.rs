@@ -718,32 +718,44 @@ impl BlockPrototype {
     }
 
     /// 导出当前编辑器完整会话快照（多标签 + 工作区 + 侧栏与预览开关状态）。
+    ///
+    /// 标签正文只在该标签会被存成草稿时才填充（见 [`session_draft_text`]），其余留空。
+    /// app 层每 1.5 秒轮询一次本函数，这里不再整篇序列化当前文档、克隆撤销栈
+    /// 与其余标签的全文——长文档长会话下那是一笔周期性的主线程开销。
     pub fn export_session(&self) -> UiSessionSnapshot {
         let mut tabs: Vec<UiSessionTab> = Vec::with_capacity(self.tabs.len().max(1));
+        let current = |text: String| UiSessionTab {
+            path: self.path.clone(),
+            content: text,
+            cursor: self.sel.head.min(self.doc.len_bytes()),
+            scroll_y: f32::from(self.scroll_handle.offset().y),
+            dirty: self.dirty,
+        };
         if self.tabs.is_empty() {
-            let cur = self.current_snapshot();
-            tabs.push(UiSessionTab {
-                path: cur.path,
-                content: cur.content,
-                cursor: cur.cursor,
-                scroll_y: cur.scroll_y,
-                dirty: cur.dirty,
-            });
+            tabs.push(current(session_draft_text(
+                self.dirty,
+                self.path.as_deref(),
+                !self.doc.is_empty(),
+                || self.doc.to_markdown(),
+            )));
         } else {
             for (i, tab) in self.tabs.iter().enumerate() {
                 if i == self.active_tab {
-                    let cur = self.current_snapshot();
-                    tabs.push(UiSessionTab {
-                        path: cur.path,
-                        content: cur.content,
-                        cursor: cur.cursor,
-                        scroll_y: cur.scroll_y,
-                        dirty: cur.dirty,
-                    });
+                    tabs.push(current(session_draft_text(
+                        self.dirty,
+                        self.path.as_deref(),
+                        !self.doc.is_empty(),
+                        || self.doc.to_markdown(),
+                    )));
                 } else {
                     tabs.push(UiSessionTab {
                         path: tab.path.clone(),
-                        content: tab.content.clone(),
+                        content: session_draft_text(
+                            tab.dirty,
+                            tab.path.as_deref(),
+                            !tab.content.is_empty(),
+                            || tab.content.clone(),
+                        ),
                         cursor: tab.cursor,
                         scroll_y: tab.scroll_y,
                         dirty: tab.dirty,
@@ -842,4 +854,46 @@ pub(super) fn relative_display_path(path: &Path, workspace_dir: Option<&Path>) -
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"))
+}
+
+/// 会话快照里某个标签的正文：只有会被存成草稿的标签才需要——有未保存修改，或者是
+/// 非空的未命名文档（与 app 层 `build_session_state` 丢弃草稿的条件互为反面）。
+/// 其余标签返回空串，不调用 `text`，省掉整篇复制。
+pub(super) fn session_draft_text(
+    dirty: bool,
+    path: Option<&Path>,
+    non_empty: bool,
+    text: impl FnOnce() -> String,
+) -> String {
+    if dirty || (path.is_none() && non_empty) {
+        text()
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::session_draft_text;
+    use std::{cell::Cell, path::Path};
+
+    #[test]
+    fn draft_text_is_only_taken_for_tabs_that_keep_a_draft() {
+        let calls = Cell::new(0);
+        let text = || {
+            calls.set(calls.get() + 1);
+            "正文".to_string()
+        };
+        let named = Some(Path::new("/w/a.md"));
+        // 已保存的命名文档（空或非空都一样）：不取正文
+        assert_eq!(session_draft_text(false, named, true, text), "");
+        assert_eq!(session_draft_text(false, named, false, text), "");
+        assert_eq!(calls.get(), 0);
+        // 有未保存修改的命名文档：取正文
+        assert_eq!(session_draft_text(true, named, false, text), "正文");
+        // 非空的未命名文档：取正文；空白的未命名文档不取
+        assert_eq!(session_draft_text(false, None, true, text), "正文");
+        assert_eq!(session_draft_text(false, None, false, text), "");
+        assert_eq!(calls.get(), 2);
+    }
 }

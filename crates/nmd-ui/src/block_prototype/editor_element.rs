@@ -249,15 +249,19 @@ pub(super) struct HeightTable {
     pub(super) total: f32,
 }
 
-/// 重建行高表（O(行数) 纯算术，无逐行块二分）。高度规则与 prepaint 一致：
+/// 重建行高表（O(行数)，无逐行块二分）。高度规则与 prepaint 一致：
 /// 块行 = block_font_size × 1.45 + 语义外边距（图片行为缩放后显示高），
 /// 块间空行 = base × 1.45，每行后加 LINE_GAP。
+///
+/// 每次编辑都会整表重建，所以表格的行高必须走 `table_cache`：列宽协商是这里
+/// 唯一的非算术开销，表格多的文档若每次都重新协商，键入一帧要十几毫秒。
 #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 pub(super) fn rebuild_heights(
     doc: &Document,
     counts: &[u32],
     image_cache: &ImageCache,
     math_cache: &MathCache,
+    table_cache: &RefCell<HashMap<TableLayoutKey, crate::table_layout::TableLayout>>,
     doc_dir: Option<&Path>,
     base_size: f32,
     avail_width: f32,
@@ -270,12 +274,10 @@ pub(super) fn rebuild_heights(
     let lh_scale = line_height.max(1.0);
     let line_count = doc.line_count();
     let mut heights = vec![0.0f32; line_count];
-    let mut spans = Vec::with_capacity(doc.block_count());
+    let lines = doc.line_index();
     let blank_pitch = base_size * lh_scale + LINE_GAP;
     for (index, block) in doc.blocks().iter().enumerate() {
-        let first_line = doc.line_of(block.start);
-        let last_line = doc.line_of(block.end.saturating_sub(1).max(block.start));
-        spans.push((first_line, last_line));
+        let (first_line, last_line) = lines.spans[index];
         let font = f32::from(block_font_size(&block.kind, px(base_size)));
         let pitch = font * lh_scale + LINE_GAP;
         let (top_margin, bottom_margin) = block_vertical_margins(&block.kind);
@@ -284,9 +286,10 @@ pub(super) fn rebuild_heights(
             && hide_code_fences
         {
             let _ = active_block;
-            let table_text = doc.text_slice(block.start..block.end);
-            let layout = crate::table_layout::compute_table_layout(
-                &table_text,
+            let layout = cached_table_layout(
+                table_cache,
+                doc,
+                index,
                 alignments,
                 px(avail_width),
                 px(base_size),
@@ -315,8 +318,10 @@ pub(super) fn rebuild_heights(
             && hide_code_fences
             && active_block != Some(index)
         {
-            let first_txt = doc.text_slice(doc.line_start(first_line)..doc.line_end(first_line));
-            let last_txt = doc.text_slice(doc.line_start(last_line)..doc.line_end(last_line));
+            let len = doc.len_bytes();
+            let first_txt =
+                doc.text_slice(lines.starts[first_line]..lines.line_end(first_line, len));
+            let last_txt = doc.text_slice(lines.starts[last_line]..lines.line_end(last_line, len));
             let hide_open = is_fence_line(first_txt.trim());
             let hide_close = last_line > first_line && is_fence_line(last_txt.trim());
             if hide_open || hide_close {
@@ -437,7 +442,7 @@ pub(super) fn rebuild_heights(
     }
     // 块前空行（首块之前含文档首空行）与尾部空行
     let mut cursor = 0usize;
-    for &(first_line, last_line) in &spans {
+    for &(first_line, last_line) in &lines.spans {
         for line in cursor..first_line.min(line_count) {
             heights[line] = counts.get(line).copied().unwrap_or(1) as f32 * blank_pitch;
         }
@@ -466,7 +471,7 @@ pub(super) fn rebuild_heights(
     HeightTable {
         heights,
         prefix,
-        spans,
+        spans: lines.spans,
         total: acc,
     }
 }
@@ -659,8 +664,8 @@ fn paint_perf_overlay(
 ) {
     let perf = view.read(cx).perf.get();
     let line1 = format!(
-        "layout {:.0}µs · prepaint {:.0}µs (ema {:.0}) · paint {:.0}µs",
-        perf.layout_us, perf.prepaint_us, perf.prepaint_ema_us, perf.paint_us,
+        "render {:.0}µs · layout {:.0}µs · prepaint {:.0}µs (ema {:.0}) · paint {:.0}µs",
+        perf.render_us, perf.layout_us, perf.prepaint_us, perf.prepaint_ema_us, perf.paint_us,
     );
     let line2 = format!(
         "可视行 {}/{} · 帧预算 16667µs",
@@ -685,7 +690,7 @@ fn paint_perf_overlay(
     let shaped2 = window
         .text_system()
         .shape_line(SharedString::from(line2), px(12.), &runs2, None);
-    let panel_w = px(340.).min(bounds.size.width);
+    let panel_w = px(460.).min(bounds.size.width);
     window.paint_quad(fill(
         Bounds::new(bounds.origin, size(panel_w, px(40.))),
         rgba(0x000000a0),
@@ -2653,6 +2658,7 @@ mod tests {
             counts,
             &HashMap::new(),
             &HashMap::new(),
+            &RefCell::new(HashMap::new()),
             None,
             BASE,
             800.0,

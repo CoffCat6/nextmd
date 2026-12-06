@@ -19,8 +19,8 @@ pub(crate) fn detect_disk_line_ending(path: &Path) -> nmd_core::LineEnding {
     nmd_core::detect_line_ending(&String::from_utf8_lossy(&buf))
 }
 
-/// 自动保存：恢复快照总是写；有路径时后台原子写盘，**写盘成功后才清 dirty**，
-/// 失败在顶栏提示——磁盘满/权限等写盘错误不再静默丢弃。
+/// 自动保存：有路径时后台原子写盘（未命名文档没有落盘目标，写恢复快照），
+/// **写盘成功后才清 dirty**，失败在顶栏提示——磁盘满/权限等写盘错误不再静默丢弃。
 pub(crate) fn autosave_now(root: &Entity<BlockPrototype>, cx: &mut App) {
     let (content, path) = root.update(cx, |view, _| {
         let content = view.content();

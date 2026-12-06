@@ -82,27 +82,31 @@ impl DocDefs {
                 _ => {}
             }
         }
-        // 正文引用扫描：按块顺序、块内偏移顺序，只记首次出现
-        for block in blocks {
-            if matches!(
-                block.kind,
-                BlockKind::FootnoteDef { .. } | BlockKind::CodeBlock { .. }
-            ) {
-                continue;
-            }
-            let text = slice(block.start..block.end);
-            for (rel, label) in parser::scan_footnote_refs(&text) {
-                let key = parser::normalize_link_label(&label);
-                if !this.footnote_defs.contains_key(&key) {
-                    // 无定义的引用不编号（渲染态保持原文，见 inline 层说明）
+        // 正文引用扫描：按块顺序、块内偏移顺序，只记首次出现。
+        // 没有脚注定义时下面的循环必然一事无成（无定义的引用不编号），整段跳过——
+        // 索引在每次编辑后的第一帧重建，逐块取文本是这里唯一的大头。
+        if !this.footnote_defs.is_empty() {
+            for block in blocks {
+                if matches!(
+                    block.kind,
+                    BlockKind::FootnoteDef { .. } | BlockKind::CodeBlock { .. }
+                ) {
                     continue;
                 }
-                let next = this.footnote_numbers.len() as u32 + 1;
-                this.footnote_numbers.entry(key.clone()).or_insert(next);
-                if !this.footnote_first_ref.contains_key(&key) {
-                    this.footnote_first_ref
-                        .insert(key.clone(), block.start + rel);
-                    this.footnote_order.push(key);
+                let text = slice(block.start..block.end);
+                for (rel, label) in parser::scan_footnote_refs(&text) {
+                    let key = parser::normalize_link_label(&label);
+                    if !this.footnote_defs.contains_key(&key) {
+                        // 无定义的引用不编号（渲染态保持原文，见 inline 层说明）
+                        continue;
+                    }
+                    let next = this.footnote_numbers.len() as u32 + 1;
+                    this.footnote_numbers.entry(key.clone()).or_insert(next);
+                    if !this.footnote_first_ref.contains_key(&key) {
+                        this.footnote_first_ref
+                            .insert(key.clone(), block.start + rel);
+                        this.footnote_order.push(key);
+                    }
                 }
             }
         }

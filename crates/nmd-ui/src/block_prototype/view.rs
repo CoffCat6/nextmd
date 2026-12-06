@@ -4,6 +4,7 @@ use super::*;
 
 impl Render for BlockPrototype {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let render_t0 = std::time::Instant::now();
         if std::mem::take(&mut self.pending_focus_editor) {
             window.focus(&self.focus.clone());
         }
@@ -40,6 +41,12 @@ impl Render for BlockPrototype {
         if self.outline_epoch != self.doc.edit_epoch() {
             self.outline = self.outline_entries();
             self.outline_epoch = self.doc.edit_epoch();
+        }
+        {
+            // 以上是随文档变化的派生工作，计入帧耗时（F12 浮层与自动测量用）
+            let mut perf = self.perf.get();
+            perf.render_us = render_t0.elapsed().as_secs_f64() * 1e6;
+            self.perf.set(perf);
         }
         let line = self.doc.line_of(self.sel.head.min(self.doc.len_bytes()));
         let selection_len = self.sel.range().count();

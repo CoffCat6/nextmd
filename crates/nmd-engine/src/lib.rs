@@ -10,8 +10,7 @@
 //!   期望列、Home/End 行首尾
 //! * [`commands`]：插入/退格/Enter，跨块语义即 Markdown 语义
 //! * [`history`]：事务 + 撤销栈（同类型 800ms 成组，计划书难点 4）
-//!
-//! M1 后续：选区、查找替换。
+//! * [`selection`] / [`search`]：选区，以及文档内与跨文本的查找替换
 
 /// 当前版本号（供上层展示与调试使用）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

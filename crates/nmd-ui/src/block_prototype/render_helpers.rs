@@ -42,7 +42,14 @@ pub(super) fn store_code_cache_updates(
     code_runs_cache.extend(code_updates);
 }
 
-/// 从 `view.table_layout_cache` 查询或计算并缓存表格双阶段协商列宽（上限 256 项）。
+/// 表格布局缓存条目上限，超出后整体清空。键是内容哈希，常见文档远达不到。
+const TABLE_CACHE_CAP: usize = 4096;
+
+/// 从 `view.table_layout_cache` 查询或计算并缓存表格双阶段协商列宽。
+///
+/// 键取表格文本的内容哈希而不是块的字节偏移：行高表每次编辑都会整表重建，
+/// 在文档前部键入会把后面所有表格的偏移一起平移，按偏移做键等于每次都未命中。
+/// 列对齐方式由表格文本里的分隔行决定，所以哈希文本已经覆盖了它。
 pub(super) fn cached_table_layout(
     cache: &std::cell::RefCell<HashMap<TableLayoutKey, crate::table_layout::TableLayout>>,
     doc: &Document,
@@ -52,11 +59,8 @@ pub(super) fn cached_table_layout(
     font_size: Pixels,
 ) -> crate::table_layout::TableLayout {
     let b = doc.block(block_idx);
-    let rev = doc.block_revision(block_idx);
     let key: TableLayoutKey = (
-        rev,
-        b.start,
-        b.end,
+        doc.text_hash(b.start..b.end),
         math_font_tenths(avail_width),
         math_font_tenths(font_size),
     );
@@ -67,7 +71,7 @@ pub(super) fn cached_table_layout(
     let layout =
         crate::table_layout::compute_table_layout(&table_text, alignments, avail_width, font_size);
     let mut map = cache.borrow_mut();
-    if map.len() >= 256 {
+    if map.len() >= TABLE_CACHE_CAP {
         map.clear();
     }
     map.insert(key, layout.clone());
