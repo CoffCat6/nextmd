@@ -226,9 +226,12 @@
 ### 已知限制
 
 - 产物**未做代码签名**：macOS 需右键「打开」，Windows 会触发 SmartScreen 提示。
-- 嵌套列表/引用尚未聚合为容器块渲染，按行内缩进近似；与 Typora 的嵌套容器表现有差距。
+- 嵌套列表已按层级画连线，但尚未聚合为容器块；嵌套引用的容器仍是分段绘制。
 - PDF 导出代码块为纯文本（无语法高亮）。
-- 仅 Linux 做过本地运行验证；macOS/Windows 仅通过 CI 编译与单元测试，实机冒烟待补。
+- 仅 Linux 做过本地运行验证；macOS/Windows 仅通过 CI 编译与自动化测试，实机冒烟待补。
+- 英文界面覆盖菜单、右键菜单、状态栏、侧栏页签、历史页、导出提示与快捷键设置页；
+  设置窗口其余页签的说明文字仍为中文。
 
 [0.8.0]: https://github.com/CoffCat6/nextmd/releases/tag/v0.8.0
 [0.9.0]: https://github.com/CoffCat6/nextmd/releases/tag/v0.9.0
+[0.10.0]: https://github.com/CoffCat6/nextmd/releases/tag/v0.10.0
