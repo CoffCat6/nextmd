@@ -2142,8 +2142,8 @@ use editor_element::{
 use history_panel::{HistoryPanel, history_view};
 use layout::{
     LIST_DEPTH_STEP, TASK_BOX_LEFT, TASK_BOX_SIZE, block_indent, code_gutter_width,
-    extract_math_formula, footnote_number_for, image_block_display_height, is_fence_line,
-    item_prefix, quote_depth_of_line, spans_for_line,
+    definition_line, extract_math_formula, footnote_number_for, image_block_display_height,
+    is_fence_line, item_prefix, quote_depth_of_line, spans_for_line,
 };
 use menu::{MenuBarState, render_context_menu, render_menu_button};
 use palette::{

@@ -1960,7 +1960,7 @@ impl Element for BlocksElement {
                             let quote_depth = matches!(kind.as_ref(), Some(BlockKind::Quote))
                                 .then(|| quote_depth_of_line(&doc.text_slice(line_start..line_end)))
                                 .unwrap_or(0);
-                            let (font, color, indent) = line_visual(
+                            let (mut font, color, base_indent) = line_visual(
                                 &theme,
                                 kind.as_ref(),
                                 false,
@@ -1968,6 +1968,21 @@ impl Element for BlocksElement {
                                 &mono_font,
                                 quote_depth,
                             );
+                            // 定义列表（渲染层识别）：术语行加粗，定义行去掉 `: ` 并缩进
+                            let mut content = content.clone();
+                            let mut definition_indent = 0.0;
+                            let mut definition_bold = false;
+                            if let Some((indent_extra, bold, text)) =
+                                definition_line(&kind, line_in_block, &content)
+                            {
+                                definition_indent = indent_extra;
+                                definition_bold = bold;
+                                content = text;
+                            }
+                            if definition_bold {
+                                font.weight = gpui::FontWeight(600.);
+                            }
+                            let indent = base_indent + definition_indent;
                             let origin = point(bounds.origin.x + px(indent), y);
                             let width = bounds.size.width - px(indent);
                             let prefix_text = item_prefix(
@@ -1976,7 +1991,7 @@ impl Element for BlocksElement {
                                 footnote_number_for(&kind, &defs),
                             );
                             let prepared = prepare_rendered_line_with_inline_math(
-                                content,
+                                &content,
                                 spans,
                                 line_maths,
                                 line_images,

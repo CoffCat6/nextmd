@@ -89,6 +89,7 @@ pub fn markdown_to_html_with_options(
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_TABLES
         | Options::ENABLE_MATH
+        | Options::ENABLE_DEFINITION_LIST
         | Options::ENABLE_FOOTNOTES;
 
     let mut toc: Vec<(u8, String, String)> = Vec::new();
@@ -494,6 +495,16 @@ mod tests {
         let html = markdown_to_html("<script>", "正文");
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<title><script>"));
+    }
+
+    #[test]
+    fn definition_lists_export_as_dl() {
+        let md = "术语甲\n: 第一条定义\n: 第二条定义\n\n普通段落\n";
+        let html = markdown_to_html("笔记", md);
+        assert!(html.contains("<dl>"), "应生成定义列表：{html}");
+        assert!(html.contains("<dt>"), "术语用 dt：{html}");
+        assert!(html.contains("<dd>"), "定义用 dd：{html}");
+        assert!(html.contains("第二条定义"));
     }
 
     #[test]

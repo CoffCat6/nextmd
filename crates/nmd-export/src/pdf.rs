@@ -733,6 +733,7 @@ pub(crate) fn render_typst(
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_TABLES
         | Options::ENABLE_MATH
+        | Options::ENABLE_DEFINITION_LIST
         | Options::ENABLE_FOOTNOTES;
     // frontmatter 是元信息，不进 PDF 正文（与 HTML/DOCX 一致）
     let (markdown, _frontmatter) = nmd_core::parser::strip_frontmatter(markdown);
@@ -888,6 +889,14 @@ pub(crate) fn render_typst(
                     out.push_str("```\n\n");
                 }
             }
+            Event::Start(Tag::DefinitionList) => out.push_str("#par(leading: 0.4em)[\n"),
+            Event::End(TagEnd::DefinitionList) => out.push_str("]\n\n"),
+            Event::Start(Tag::DefinitionListTitle) => out.push_str("#strong["),
+            Event::End(TagEnd::DefinitionListTitle) => out.push_str("]\n"),
+            Event::Start(Tag::DefinitionListDefinition) => {
+                out.push_str("#block[#pad(left: 1.2em)[")
+            }
+            Event::End(TagEnd::DefinitionListDefinition) => out.push_str("]\n\n"),
             Event::Start(Tag::Table { .. }) => {
                 out.push_str("#table(\n  columns: auto,\n");
             }
@@ -1644,6 +1653,14 @@ mod tests {
             "代码里的标记不应变成目录：{code}"
         );
         assert!(code.contains("TOC"));
+    }
+
+    #[test]
+    fn definition_lists_are_bold_terms_with_indented_definitions() {
+        let src = markdown_to_typst("术语甲\n: 第一条定义\n", None);
+        assert!(src.contains("#strong[术语甲]"), "术语应加粗：{src}");
+        assert!(src.contains("pad(left: 1.2em)"), "定义应缩进：{src}");
+        assert!(src.contains("第一条定义"));
     }
 
     #[test]

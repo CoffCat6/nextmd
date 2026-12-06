@@ -873,6 +873,52 @@ pub(crate) fn unwrap_angle_brackets(raw: &str) -> String {
     url.trim().to_string()
 }
 
+/// 定义列表的形状：块内每一行是「术语」还是「定义」。
+///
+/// 识别 `术语` 后跟若干 `: 定义` 的写法（与 pandoc / pulldown-cmark 的
+/// `ENABLE_DEFINITION_LIST` 一致）。要求第一行是术语、后面至少一条定义，
+/// 且每一行都是这两类之一——普通段落不会被误判。
+pub fn definition_list_shape(text: &str) -> Option<Vec<bool>> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let mut roles = Vec::with_capacity(lines.len());
+    let mut definitions = 0usize;
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        let is_definition = indent < 4
+            && trimmed.starts_with(':')
+            && trimmed[1..].starts_with([' ', '\t'])
+            && !trimmed[1..].trim().is_empty();
+        if is_definition {
+            definitions += 1;
+            roles.push(false);
+        } else if index == 0 && !trimmed.is_empty() {
+            // 术语行：不能带缩进（缩进 4 列是代码）
+            if line.len() - trimmed.len() >= 4 {
+                return None;
+            }
+            roles.push(true);
+        } else if trimmed.is_empty()
+            || line.len() - trimmed.len() >= 4
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('>')
+            || trimmed.starts_with('-')
+            || trimmed.starts_with('*')
+            || trimmed.starts_with('+')
+        {
+            // 夹了空行、代码、标题、引用或列表：不是一段定义列表
+            return None;
+        } else {
+            // 多行术语：允许术语换行续写
+            roles.push(true);
+        }
+    }
+    (definitions > 0 && roles[0]).then_some(roles)
+}
+
 /// 单独一行写 `[TOC]`（大小写不限）或 `[目录]` 即为目录块。
 pub fn is_toc_marker(line: &str) -> bool {
     let trimmed = line.trim();
@@ -1429,6 +1475,27 @@ mod tests {
             vec![BlockKind::list_item(ListMarker::Bullet('-'))]
         );
         assert_eq!(kinds("[目录项]"), vec![BlockKind::Paragraph]);
+    }
+
+    #[test]
+    fn definition_lists_are_recognized_shape_wise() {
+        assert_eq!(
+            definition_list_shape("术语\n: 第一条定义\n: 第二条定义"),
+            Some(vec![true, false, false])
+        );
+        // 多行术语
+        assert_eq!(
+            definition_list_shape("长术语\n续行\n: 定义"),
+            Some(vec![true, true, false])
+        );
+        // 普通段落、只有定义、夹了空行：都不是
+        assert_eq!(definition_list_shape("只是\n两行正文"), None);
+        assert_eq!(definition_list_shape(": 只有定义"), None);
+        assert_eq!(definition_list_shape("术语\n\n: 定义"), None);
+        // 缩进代码里的冒号行不算
+        assert_eq!(definition_list_shape("术语\n    : 代码"), None);
+        // 列表项不参与
+        assert_eq!(definition_list_shape("术语\n- 列表"), None);
     }
 
     #[test]

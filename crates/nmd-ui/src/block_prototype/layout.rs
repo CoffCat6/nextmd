@@ -145,6 +145,27 @@ pub(crate) fn block_indent(
     }
 }
 
+/// 定义列表的段落行：术语行加粗；定义行（`: 说明`）缩进并去掉行首冒号与空格。
+/// 返回 `(缩进像素, 是否加粗, 渲染文本)`；不是定义列表时返回 `None`。
+pub(crate) fn definition_line(
+    kind: &Option<BlockKind>,
+    line_in_block: usize,
+    text: &str,
+) -> Option<(f32, bool, String)> {
+    // 只有普通段落参与（标题、列表、引用等各自有渲染规则）
+    if !matches!(kind, Some(BlockKind::Paragraph)) {
+        return None;
+    }
+    let trimmed = text.trim_start();
+    if trimmed.starts_with(':') && trimmed[1..].starts_with([' ', '\t']) {
+        Some((24.0, false, trimmed[1..].trim_start().to_string()))
+    } else if line_in_block == 0 {
+        Some((0.0, true, text.to_string()))
+    } else {
+        None
+    }
+}
+
 /// 渲染态列表项前缀（首行；其余行不需要）。
 ///
 /// `footnote_number`：脚注定义块的显示编号（按正文首次引用顺序，1 起）。
@@ -369,6 +390,28 @@ mod tests {
     }
 
     // ---- 缩进 ----
+
+    #[test]
+    fn definition_lines_bold_the_term_and_indent_the_definition() {
+        let paragraph = Some(BlockKind::Paragraph);
+        assert_eq!(
+            definition_line(&paragraph, 0, "术语"),
+            Some((0.0, true, "术语".to_string()))
+        );
+        assert_eq!(
+            definition_line(&paragraph, 1, ": 第一条定义"),
+            Some((24.0, false, "第一条定义".to_string()))
+        );
+        assert_eq!(
+            definition_line(&paragraph, 2, "  : 缩进的冒号也算"),
+            Some((24.0, false, "缩进的冒号也算".to_string()))
+        );
+        // 段落续行不是定义
+        assert_eq!(definition_line(&paragraph, 1, "普通续行"), None);
+        // 其他块类型不参与
+        assert_eq!(definition_line(&Some(BlockKind::Quote), 0, "术语"), None);
+        assert_eq!(definition_line(&None, 0, "术语"), None);
+    }
 
     #[test]
     fn block_indent_covers_each_block_type() {

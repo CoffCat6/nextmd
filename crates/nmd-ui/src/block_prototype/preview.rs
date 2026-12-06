@@ -603,7 +603,7 @@ impl Element for PreviewPane {
                                         quote_depth_of_line(&doc.text_slice(line_start..line_end))
                                     })
                                     .unwrap_or(0);
-                                let (font, color, indent) = line_visual(
+                                let (mut font, color, base_indent) = line_visual(
                                     &theme,
                                     Some(&kind),
                                     false,
@@ -611,6 +611,21 @@ impl Element for PreviewPane {
                                     &mono_font,
                                     quote_depth,
                                 );
+                                // 定义列表：术语加粗、定义去掉 `: ` 并缩进
+                                let mut content = content.clone();
+                                let mut definition_indent = 0.0;
+                                let mut definition_bold = false;
+                                if let Some((indent_extra, bold, text)) =
+                                    definition_line(&Some(kind.clone()), line_in_block, &content)
+                                {
+                                    definition_indent = indent_extra;
+                                    definition_bold = bold;
+                                    content = text;
+                                }
+                                if definition_bold {
+                                    font.weight = gpui::FontWeight(600.);
+                                }
+                                let indent = base_indent + definition_indent;
                                 let origin = point(bounds.origin.x + px(indent), y);
                                 let width = bounds.size.width - px(indent);
                                 let prefix_text = item_prefix(
@@ -619,7 +634,7 @@ impl Element for PreviewPane {
                                     footnote_number_for(&Some(kind.clone()), &defs),
                                 );
                                 let prepared = prepare_rendered_line_with_inline_math(
-                                    content,
+                                    &content,
                                     spans,
                                     line_maths,
                                     line_images,

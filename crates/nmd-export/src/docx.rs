@@ -163,6 +163,8 @@ struct DocxExportState<'a> {
     footnote_defs: Vec<(String, String)>,
     /// 当前事件是否在脚注定义块内（正文不再重复渲染定义）。
     footnote_def_depth: usize,
+    /// 定义列表的额外缩进（缇）：术语 240，定义再 +240。
+    definition_indent: i32,
     /// 文档标题清单 `(级别, 文本)`：`[TOC]` 处据此排出一份可点的目录之外还给出
     /// 层级缩进（Word 的域目录要靠用户手动更新，这里直接排好）。
     headings: Vec<(u8, String)>,
@@ -191,13 +193,14 @@ impl<'a> DocxExportState<'a> {
             table: None,
             footnote_defs: Vec::new(),
             footnote_def_depth: 0,
+            definition_indent: 0,
             headings: Vec::new(),
         }
     }
 
     fn effective_indent(&self) -> i32 {
         let depth = self.list_stack.len() + self.quote_depth;
-        (depth as i32) * 360
+        (depth as i32) * 360 + self.definition_indent
     }
 
     fn active_style(&self) -> InlineStyle {
@@ -452,6 +455,7 @@ fn collect_footnote_defs(markdown: &str) -> Vec<(String, String)> {
             | Options::ENABLE_TABLES
             | Options::ENABLE_TASKLISTS
             | Options::ENABLE_MATH
+            | Options::ENABLE_DEFINITION_LIST
             | Options::ENABLE_FOOTNOTES,
     );
     let mut out = Vec::new();
@@ -514,6 +518,7 @@ pub fn markdown_to_docx_with_base(
             | Options::ENABLE_TABLES
             | Options::ENABLE_TASKLISTS
             | Options::ENABLE_MATH
+            | Options::ENABLE_DEFINITION_LIST
             | Options::ENABLE_FOOTNOTES,
     );
 
@@ -594,6 +599,21 @@ pub fn markdown_to_docx_with_base(
                     }
                     Tag::Paragraph => {
                         state.flush_para(false);
+                        state.ensure_para();
+                    }
+                    // 定义列表：术语加粗、定义缩进，各自成段
+                    Tag::DefinitionList => {
+                        state.flush_para(false);
+                    }
+                    Tag::DefinitionListTitle => {
+                        state.flush_para(false);
+                        state.definition_indent += 240;
+                        state.ensure_para();
+                        state.bold = true;
+                    }
+                    Tag::DefinitionListDefinition => {
+                        state.flush_para(false);
+                        state.definition_indent += 240;
                         state.ensure_para();
                     }
                     Tag::BlockQuote(_) => {
@@ -689,6 +709,18 @@ pub fn markdown_to_docx_with_base(
                     state.in_code_block = false;
                     let lang = std::mem::take(&mut state.code_lang);
                     state.push_code_block(&lang);
+                }
+                TagEnd::DefinitionList => {
+                    state.flush_para(false);
+                    state.definition_indent = 0;
+                }
+                TagEnd::DefinitionListTitle => {
+                    state.flush_para(false);
+                    state.bold = false;
+                }
+                TagEnd::DefinitionListDefinition => {
+                    state.flush_para(false);
+                    state.definition_indent = state.definition_indent.saturating_sub(240);
                 }
                 TagEnd::List(_) => {
                     state.flush_para(false);
@@ -924,6 +956,16 @@ mod tests {
             doc_xml.contains("w:val=\"Heading1\""),
             "标题应带 Heading1 样式"
         );
+    }
+
+    #[test]
+    fn definition_lists_become_bold_terms_and_indented_definitions() {
+        let md = "术语甲\n: 第一条定义\n";
+        let xml = read_docx_xml(&markdown_to_docx(md).expect("docx"));
+        assert!(xml.contains("术语甲"));
+        assert!(xml.contains("第一条定义"));
+        assert!(xml.contains("<w:b"), "术语应加粗：{xml}");
+        assert!(xml.contains("w:left=\"240\""), "定义应缩进：{xml}");
     }
 
     #[test]
