@@ -109,6 +109,16 @@ impl BlockPrototype {
         self.workspace_replace_local = (0, 0);
         for file in plan.files {
             if self.path.as_deref() == Some(file.path.as_path()) {
+                // 内容就要被成批改写：先留一份底
+                if file.count > 0
+                    && let Some(path) = self.path.clone()
+                {
+                    cx.emit(EditorEvent::HistoryKeep {
+                        path,
+                        content: self.doc.to_markdown(),
+                        source: SnapshotSource::Replace,
+                    });
+                }
                 // 方案生成后文档可能又有编辑：对当前文本重新替换，次数以实际为准
                 self.commit_mark();
                 let count = nmd_engine::replace_all_with_search(

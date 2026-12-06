@@ -585,6 +585,51 @@ impl Render for BlockPrototype {
     }
 }
 
+/// 侧栏里的小按钮；不可用时变暗且不响应点击。`selector` 供无窗口的界面测试量几何。
+pub(super) fn side_button(
+    theme: &Theme,
+    label: &'static str,
+    selector: &'static str,
+    primary: bool,
+    enabled: bool,
+    on_click: impl Fn(&mut BlockPrototype, &mut Window, &mut Context<BlockPrototype>) + 'static,
+    cx: &mut Context<BlockPrototype>,
+) -> AnyElement {
+    div()
+        .debug_selector(move || selector.to_string())
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .text_xs()
+        .bg(rgb(match (primary, enabled) {
+            (true, true) => theme.blue,
+            (false, true) => theme.body_bg,
+            (_, false) => theme.overlay,
+        }))
+        .text_color(rgb(if primary && enabled {
+            0xffffff
+        } else {
+            theme.muted
+        }))
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(|style| {
+                    if primary {
+                        style
+                    } else {
+                        style.text_color(rgb(theme.fg))
+                    }
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
+                )
+        })
+        .child(label)
+        .into_any_element()
+}
+
 impl BlockPrototype {
     /// 待确认弹窗（未保存关闭 / 删除文件；由 render 从主链拆出）。
     fn render_confirm_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -740,51 +785,6 @@ impl BlockPrototype {
     /// 工作区搜索抽屉的替换栏：替换词输入框与「全部替换」，有待确认的方案时显示
     /// 影响范围与确认按钮，执行后显示结果。
     fn workspace_replace_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        /// 抽屉里的小按钮；不可用时变暗且不响应点击。`selector` 供无窗口的界面测试量几何。
-        fn button(
-            theme: &Theme,
-            label: &'static str,
-            selector: &'static str,
-            primary: bool,
-            enabled: bool,
-            on_click: impl Fn(&mut BlockPrototype, &mut Window, &mut Context<BlockPrototype>) + 'static,
-            cx: &mut Context<BlockPrototype>,
-        ) -> AnyElement {
-            div()
-                .debug_selector(move || selector.to_string())
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .text_xs()
-                .bg(rgb(match (primary, enabled) {
-                    (true, true) => theme.blue,
-                    (false, true) => theme.body_bg,
-                    (_, false) => theme.overlay,
-                }))
-                .text_color(rgb(if primary && enabled {
-                    0xffffff
-                } else {
-                    theme.muted
-                }))
-                .when(enabled, |button| {
-                    button
-                        .cursor_pointer()
-                        .hover(|style| {
-                            if primary {
-                                style
-                            } else {
-                                style.text_color(rgb(theme.fg))
-                            }
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
-                        )
-                })
-                .child(label)
-                .into_any_element()
-        }
-
         let ready = self.workspace_replace_terms(cx).is_some();
         let mut rows = vec![
             div()
@@ -794,7 +794,7 @@ impl BlockPrototype {
                 .items_center()
                 .gap_1()
                 .child(self.workspace_replace_input.clone())
-                .child(button(
+                .child(side_button(
                     theme,
                     "全部替换",
                     "workspace-replace-all",
@@ -826,7 +826,7 @@ impl BlockPrototype {
                             )),
                     )
                     .child(div().flex_1())
-                    .child(button(
+                    .child(side_button(
                         theme,
                         "取消",
                         "workspace-replace-cancel",
@@ -835,7 +835,7 @@ impl BlockPrototype {
                         |this, _, cx| this.cancel_workspace_replace(cx),
                         cx,
                     ))
-                    .child(button(
+                    .child(side_button(
                         theme,
                         "确认",
                         "workspace-replace-confirm",
@@ -911,6 +911,12 @@ impl BlockPrototype {
                         row: (self.sidebar_tab == SidebarTab::Search
                             && self.workspace_replace_open)
                             .then(|| self.workspace_replace_row(theme, cx)),
+                    },
+                    &HistoryPanel {
+                        path: self.path.clone(),
+                        entries: &self.history_entries,
+                        preview: self.history_preview.as_ref(),
+                        mono_font: &self.settings.mono_font,
                     },
                     cx,
                 )

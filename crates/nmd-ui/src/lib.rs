@@ -19,5 +19,6 @@ pub mod theme;
 pub mod workspace_index;
 
 pub use block_prototype::{
-    BlockPrototype, ContextMenuKind, EditorEvent, MenuCategory, SubMenuCategory,
+    BlockPrototype, ContextMenuKind, EditorEvent, HistoryEntry, HistoryVersion, MenuCategory,
+    SnapshotSource, SubMenuCategory,
 };

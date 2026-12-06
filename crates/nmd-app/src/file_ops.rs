@@ -28,8 +28,9 @@ pub(crate) fn autosave_now(root: &Entity<BlockPrototype>, cx: &mut App) {
         (content, path)
     });
     let root = root.clone();
-    // 日志用的路径副本：path 会被下面的异步块移走
+    // 日志与本地历史用的路径副本：path 会被下面的异步块移走
     let path_for_log = path.clone();
+    let path_for_history = path.clone();
     cx.spawn(async move |cx| {
         let outcome = cx
             .background_executor()
@@ -49,6 +50,12 @@ pub(crate) fn autosave_now(root: &Entity<BlockPrototype>, cx: &mut App) {
                         // 只在快照确实属于这个文档时清理——recovery.md 是单槽，
                         // 切标签后可能存着另一个标签的未保存内容，不能误删。
                         storage::clear_recovery_if_doc(p);
+                        // 本地历史留一份底（内容没变、或离上一份太近时不会存）
+                        let _ = crate::history_store::record(
+                            p,
+                            &content,
+                            nmd_ui::SnapshotSource::Autosave,
+                        );
                     }
                     result
                 } else {
@@ -61,6 +68,10 @@ pub(crate) fn autosave_now(root: &Entity<BlockPrototype>, cx: &mut App) {
         if outcome.is_ok() {
             // 通知 watcher 快速通道跳过本次自家写盘事件（D8 防误报）
             watcher::note_self_write();
+            // 侧栏「历史」页可能开着：把最新列表送回去
+            if let Some(path) = path_for_history {
+                crate::history_ops::refresh(&root, &path, cx).await;
+            }
         }
         let _ = root.update(cx, |view, cx| match outcome {
             // set_saved 内部会刷新 disk_mtime 并清 external_modified
@@ -102,6 +113,7 @@ pub(crate) fn finish_save(
     let result = storage::save_atomic(&path, &text);
     match result {
         Ok(()) => {
+            let (history_path, history_text) = (path.clone(), migration.text.clone());
             let _ = storage::push_recent(&path);
             storage::clear_recovery(); // 已落盘，快照不再需要
             watcher::note_self_write();
@@ -110,6 +122,13 @@ pub(crate) fn finish_save(
                 view.set_note(None, cx);
             });
             refresh_recents(root, cx);
+            crate::history_ops::keep_later(
+                root,
+                history_path,
+                history_text,
+                nmd_ui::SnapshotSource::Save,
+                cx,
+            );
         }
         Err(err) => {
             eprintln!("保存失败：{err}");
@@ -142,6 +161,7 @@ pub(crate) fn prompt_save_as(root: &Entity<BlockPrototype>, cx: &mut App) {
                 return;
             }
             watcher::note_self_write();
+            let (history_path, history_text) = (path.clone(), migration.text.clone());
             let _ = storage::push_recent(&path);
             storage::clear_recovery();
             if let Err(err) = root.update(cx, |view, cx| {
@@ -151,6 +171,14 @@ pub(crate) fn prompt_save_as(root: &Entity<BlockPrototype>, cx: &mut App) {
             }) {
                 eprintln!("保存后更新视图失败：{err}");
             }
+            crate::history_ops::keep(
+                &root,
+                &history_path,
+                history_text,
+                nmd_ui::SnapshotSource::Save,
+                cx,
+            )
+            .await;
             let recents = storage::load_recents();
             let _ = root.update(cx, |view, cx| view.set_recents(recents, cx));
         } else {

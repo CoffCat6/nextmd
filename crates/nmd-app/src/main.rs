@@ -10,6 +10,8 @@
 mod crash;
 mod export_ai;
 mod file_ops;
+mod history_ops;
+mod history_store;
 mod ime_sandbox;
 mod perf_probe;
 mod settings;
@@ -80,6 +82,13 @@ fn main() {
 
         // 文件监听信号源（跨平台适配 D8）：notify 不可用时轮询兜底
         watcher::init();
+
+        // 本地历史：清掉超过保留期的快照（只是扫目录，放后台不拖慢启动）
+        cx.background_executor()
+            .spawn(async {
+                history_store::prune();
+            })
+            .detach();
 
         // syntect 语法集后台预热：首个代码块渲染不再一次性加载 100+ 语法
         // （原懒加载在编辑器内首次出现代码块时产生可感知卡顿）
@@ -254,6 +263,13 @@ fn main() {
                     cx.background_executor()
                         .spawn(async move {
                             let _ = storage::write_recovery(path.as_deref(), &content);
+                            if let Some(path) = path.as_deref() {
+                                let _ = history_store::record(
+                                    path,
+                                    &content,
+                                    nmd_ui::SnapshotSource::Save,
+                                );
+                            }
                             if let Some(path) = &path {
                                 let saved = storage::save_atomic(path, &content);
                                 if saved.is_ok() {
@@ -320,6 +336,11 @@ fn main() {
                         cx.background_executor()
                             .spawn(async move {
                                 for (path, content) in items {
+                                    let _ = history_store::record(
+                                        &path,
+                                        &content,
+                                        nmd_ui::SnapshotSource::Save,
+                                    );
                                     if storage::save_atomic(&path, &content).is_ok() {
                                         // 自家写盘抬升代次，避免被误判为"外部修改"
                                         watcher::note_self_write();
@@ -342,6 +363,36 @@ fn main() {
                     .detach();
                 }
                 EditorEvent::OpenDirPath(dir) => open_workspace_dir(&root, dir.clone(), cx),
+                EditorEvent::HistoryList { path } => {
+                    let (root, path) = (root.clone(), path.clone());
+                    cx.spawn(async move |cx| history_ops::refresh(&root, &path, cx).await)
+                        .detach();
+                }
+                EditorEvent::HistoryRead { path, id } => {
+                    let (root, path, id) = (root.clone(), path.clone(), id.clone());
+                    cx.spawn(async move |cx| history_ops::read(&root, &path, &id, cx).await)
+                        .detach();
+                }
+                EditorEvent::HistoryKeep {
+                    path,
+                    content,
+                    source,
+                } => {
+                    history_ops::keep_later(&root, path.clone(), content.clone(), *source, cx);
+                }
+                EditorEvent::HistoryDelete { path, id } => {
+                    let (root, path, id) = (root.clone(), path.clone(), id.clone());
+                    cx.spawn(async move |cx| history_ops::delete(&root, &path, &id, cx).await)
+                        .detach();
+                }
+                EditorEvent::HistoryClear { path } => {
+                    let (root, path) = (root.clone(), path.clone());
+                    cx.spawn(async move |cx| history_ops::clear(&root, &path, cx).await)
+                        .detach();
+                }
+                EditorEvent::HistorySaveAs { content } => {
+                    history_ops::save_copy(&root, content.clone(), cx);
+                }
                 EditorEvent::ReplaceInFiles {
                     query,
                     replacement,
@@ -363,13 +414,21 @@ fn main() {
                                         file_ops::detect_disk_line_ending(&file.path),
                                     );
                                     // 方案生成后文件被别处改过：不用旧内容覆盖，留给用户处理
-                                    let changed_since_plan = std::fs::read_to_string(&file.path)
-                                        .is_ok_and(|disk| {
-                                            nmd_core::normalize_to_lf(&disk).len() != file.before
-                                        });
+                                    let disk = std::fs::read_to_string(&file.path).ok();
+                                    let changed_since_plan = disk.as_deref().is_some_and(|disk| {
+                                        nmd_core::normalize_to_lf(disk).len() != file.before
+                                    });
                                     let outcome = if changed_since_plan {
                                         Err("文件在确认前被修改，已跳过".to_string())
                                     } else {
+                                        // 成批改写之前先给原有内容留底
+                                        if let Some(disk) = &disk {
+                                            let _ = history_store::record(
+                                                &file.path,
+                                                &nmd_core::normalize_to_lf(disk),
+                                                nmd_ui::SnapshotSource::Replace,
+                                            );
+                                        }
                                         storage::save_atomic(&file.path, &text)
                                             .map_err(|err| err.to_string())
                                     };

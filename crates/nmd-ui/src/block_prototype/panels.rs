@@ -1188,6 +1188,7 @@ pub(super) fn sidebar_drawer(
     scroll_handle: &gpui::ScrollHandle,
     scrollbar: &crate::scrollbar::ScrollbarState,
     replace: WorkspaceReplaceControls,
+    history: &HistoryPanel,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
     /// 侧边栏选项卡按钮（选中态高亮）。
@@ -1235,7 +1236,7 @@ pub(super) fn sidebar_drawer(
         .border_r_1()
         .border_color(rgb(theme.overlay))
         .child(
-            // 选项卡切换头：[目录] [搜索] [大纲] [标签]
+            // 选项卡切换头：[目录] [搜索] [大纲] [标签] [历史]
             div()
                 .h(px(32.))
                 .flex()
@@ -1289,7 +1290,19 @@ pub(super) fn sidebar_drawer(
                         cx.notify();
                     },
                     cx,
-                )),
+                ))
+                .child(
+                    div()
+                        .debug_selector(|| "history-tab".to_string())
+                        .flex_1()
+                        .child(tab_button(
+                            theme,
+                            "历史",
+                            tab == SidebarTab::History,
+                            |this, _, cx| this.open_history_tab(cx),
+                            cx,
+                        )),
+                ),
         )
         .child(
             div()
@@ -1340,6 +1353,7 @@ pub(super) fn sidebar_drawer(
                             SidebarTab::Tags => {
                                 tags_tree_view(theme, dir, tags, selected_tag, tag_filter_input, cx)
                             }
+                            SidebarTab::History => history_view(theme, history, cx),
                         }),
                 )
                 .child(crate::scrollbar::Scrollbar::vertical(

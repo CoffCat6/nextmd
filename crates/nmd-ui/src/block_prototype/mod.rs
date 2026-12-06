@@ -201,6 +201,23 @@ pub enum EditorEvent {
     ReloadRequested,
     /// 确认保存并关闭窗口（带路径的脏文档先落盘后关窗）。
     SaveAndCloseWindow(Vec<(PathBuf, String)>),
+    /// 列出某个文档的本地历史；app 层读出后调用
+    /// [`BlockPrototype::set_history_entries`]。
+    HistoryList { path: PathBuf },
+    /// 读出一份历史全文；app 层读出后调用 [`BlockPrototype::show_history_version`]。
+    HistoryRead { path: PathBuf, id: String },
+    /// 给一份内容留底（跨文件替换、载入外部修改、恢复历史版本之前）。
+    HistoryKeep {
+        path: PathBuf,
+        content: String,
+        source: SnapshotSource,
+    },
+    /// 删除一份历史，之后 app 层重新送来列表。
+    HistoryDelete { path: PathBuf, id: String },
+    /// 清空某个文档的本地历史，之后 app 层重新送来列表。
+    HistoryClear { path: PathBuf },
+    /// 把正在预览的历史版本另存为一个文件。
+    HistorySaveAs { content: String },
     /// 直接关闭窗口（已全部保存或用户选择放弃更改）。
     CloseWindow,
 }
@@ -421,6 +438,8 @@ pub enum SidebarTab {
     Outline,
     /// 标签面板：聚合工作区所有 `#tag`，点击列出含该标签的笔记。
     Tags,
+    /// 历史面板：当前文档的本地历史（保存、跨文件替换、载入外部修改前的留底）。
+    History,
 }
 
 impl SidebarTab {
@@ -431,6 +450,7 @@ impl SidebarTab {
             Self::Search => "search",
             Self::Outline => "outline",
             Self::Tags => "tags",
+            Self::History => "history",
         }
     }
 
@@ -439,9 +459,85 @@ impl SidebarTab {
             "search" => Self::Search,
             "outline" => Self::Outline,
             "tags" => Self::Tags,
+            "history" => Self::History,
             _ => Self::Files,
         }
     }
+}
+
+/// 本地历史在什么时机留的底。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotSource {
+    /// 自动保存。
+    Autosave,
+    /// 手动保存（含关闭脏标签前的抢救落盘）。
+    Save,
+    /// 工作区跨文件替换写盘之前。
+    Replace,
+    /// 放弃内存里的内容、载入外部修改之前。
+    Reload,
+    /// 恢复另一个历史版本之前。
+    Restore,
+}
+
+impl SnapshotSource {
+    /// 界面上的名字。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Autosave => "自动保存",
+            Self::Save => "手动保存",
+            Self::Replace => "跨文件替换前",
+            Self::Reload => "载入外部修改前",
+            Self::Restore => "恢复历史版本前",
+        }
+    }
+
+    /// 快照文件名里的简短标记。
+    pub fn file_tag(self) -> &'static str {
+        match self {
+            Self::Autosave => "auto",
+            Self::Save => "save",
+            Self::Replace => "replace",
+            Self::Reload => "reload",
+            Self::Restore => "restore",
+        }
+    }
+
+    /// 从快照文件名里的标记还原。
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "auto" => Some(Self::Autosave),
+            "save" => Some(Self::Save),
+            "replace" => Some(Self::Replace),
+            "reload" => Some(Self::Reload),
+            "restore" => Some(Self::Restore),
+            _ => None,
+        }
+    }
+}
+
+/// 一份本地历史：某个文档在某一时刻的全文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// 存储里唯一的名字，读取、删除时用它。
+    pub id: String,
+    pub saved_at: std::time::SystemTime,
+    pub source: SnapshotSource,
+    /// 全文的字节数。
+    pub bytes: usize,
+    /// 全文开头的几百个字，供侧栏预览。
+    pub preview: String,
+    /// 留底时刻的显示文本（本地时间）。
+    pub when: String,
+    /// 全文内容的摘要（十六进制）：内容没变就不必再存一份。
+    pub digest: String,
+}
+
+/// 侧栏里正在预览的历史版本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryVersion {
+    pub id: String,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -792,6 +888,11 @@ pub struct BlockPrototype {
     save_generation: u64,
     /// 第一处未保存的编辑（或上一次自动保存）的时刻：自动保存最长只推后这么久。
     dirty_since: Option<std::time::Instant>,
+    /// 侧栏「历史」页：当前文档的本地历史（最新在前），以及它们属于哪个文档。
+    history_entries: Vec<HistoryEntry>,
+    history_doc: Option<PathBuf>,
+    /// 侧栏里正在预览的历史版本。
+    history_preview: Option<HistoryVersion>,
     /// 顶栏提示（如"已从崩溃快照恢复"）。
     note: Option<String>,
     /// 状态栏短暂提示自动清除代次。
@@ -1216,6 +1317,9 @@ impl BlockPrototype {
             pending_window_close_after_save: false,
             save_generation: 0,
             dirty_since: None,
+            history_entries: Vec::new(),
+            history_doc: None,
+            history_preview: None,
             note: None,
             note_gen: 0,
             last_editor_scroll_y: Cell::new(0.0),
@@ -1436,6 +1540,9 @@ impl BlockPrototype {
         }
         if self.sidebar_tab == SidebarTab::Outline {
             self.refresh_backlinks(cx);
+        }
+        if self.sidebar_tab == SidebarTab::History {
+            self.refresh_history(cx);
         }
         cx.notify();
     }
@@ -1758,6 +1865,14 @@ impl BlockPrototype {
             return;
         }
         let cursor = self.sel.head;
+        // 内存里的内容就要被放弃：先留一份底，之后还能从「历史」里找回来
+        if self.doc.to_markdown() != nmd_core::normalize_to_lf(content) {
+            cx.emit(EditorEvent::HistoryKeep {
+                path: path.to_path_buf(),
+                content: self.doc.to_markdown(),
+                source: SnapshotSource::Reload,
+            });
+        }
         // 外部改动已落盘：让索引重读该文件
         if let Ok(mut index) = self.workspace_index.lock() {
             index.invalidate(path);
@@ -1950,6 +2065,7 @@ mod ai_bridge;
 mod editor_element;
 #[cfg(test)]
 mod headless_tests;
+mod history_panel;
 mod ime;
 mod interaction;
 mod layout;
@@ -1973,6 +2089,7 @@ use editor_element::{
     fold_hidden_lines, line_visual_count_with_code_wrap, rebuild_heights, row_count_drives_height,
     wrapped_row_count,
 };
+use history_panel::{HistoryPanel, history_view};
 use layout::{
     block_indent, extract_math_formula, footnote_number_for, image_block_display_height,
     is_fence_line, item_prefix, quote_depth_of_line, spans_for_line,

@@ -421,6 +421,253 @@ fn saving_clears_undo_when_the_rewrite_does_not_explain_the_new_text(cx: &mut Te
     });
 }
 
+/// 一份用于测试的历史条目。
+fn history_entry(id: &str, source: SnapshotSource, preview: &str) -> HistoryEntry {
+    HistoryEntry {
+        id: id.to_string(),
+        saved_at: std::time::UNIX_EPOCH,
+        source,
+        bytes: preview.len(),
+        preview: preview.to_string(),
+        when: "2026-12-06 14:30".to_string(),
+        digest: id.to_string(),
+    }
+}
+
+/// 打开侧栏「历史」页，并顶替 app 层处理本地历史请求：对「列出」「读取」请求像
+/// app 层那样把结果送回编辑器，「留底 / 删除 / 清空 / 另存为」请求记进日志。
+/// 返回日志与保持订阅所需的句柄。
+fn pose_history(
+    view: &gpui::Entity<BlockPrototype>,
+    cx: &mut VisualTestContext,
+    path: Option<&Path>,
+    content: &str,
+    entries: Vec<HistoryEntry>,
+) -> (gpui::Entity<Vec<String>>, gpui::Subscription) {
+    cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.set_document(path, content, cx);
+            this.sidebar_open = true;
+        })
+    });
+    cx.run_until_parked();
+    let log = cx.update(|_, cx| cx.new(|_| Vec::<String>::new()));
+    let subscription = cx.update(|_, cx| {
+        let log = log.clone();
+        cx.subscribe(view, move |view, event: &EditorEvent, cx| match event {
+            EditorEvent::HistoryList { path } => {
+                let entries = entries.clone();
+                view.update(cx, |this, cx| this.set_history_entries(path, entries, cx));
+            }
+            EditorEvent::HistoryRead { id, .. } => {
+                let (id, text) = (id.clone(), format!("历史全文 {id}"));
+                view.update(cx, |this, cx| this.show_history_version(&id, text, cx));
+            }
+            EditorEvent::HistoryKeep {
+                content, source, ..
+            } => log.update(cx, |log, _| log.push(format!("keep {source:?} {content}"))),
+            EditorEvent::HistoryDelete { id, .. } => {
+                log.update(cx, |log, _| log.push(format!("delete {id}")))
+            }
+            EditorEvent::HistoryClear { .. } => log.update(cx, |log, _| log.push("clear".into())),
+            EditorEvent::HistorySaveAs { content } => {
+                log.update(cx, |log, _| log.push(format!("save-as {content}")))
+            }
+            _ => {}
+        })
+    });
+    cx.update(|_, cx| view.update(cx, |this, cx| this.open_history_tab(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    (log, subscription)
+}
+
+#[gpui::test]
+fn history_tab_lists_entries_and_restores_a_version(cx: &mut TestAppContext) {
+    let ws = TempWorkspace::new("history");
+    let doc = ws.file("a.md", "");
+    let (view, cx) = cx.add_window_view(|_, cx| BlockPrototype::new(cx));
+    cx.run_until_parked();
+    let entries = vec![
+        history_entry("e2", SnapshotSource::Autosave, "新一些的正文\n第二行"),
+        history_entry("e1", SnapshotSource::Save, "旧一些的正文"),
+    ];
+    let (_log, _subscription) = pose_history(&view, cx, Some(&doc), "当前正文\n", entries);
+
+    let bounds = |cx: &mut VisualTestContext, name: &'static str| {
+        cx.debug_bounds(name)
+            .unwrap_or_else(|| panic!("界面里没有找到元素 `{name}`"))
+    };
+    // 列表：两份历史上下排开，第一行是预览正文的第一行
+    let first = bounds(cx, "history-entry-0");
+    let second = bounds(cx, "history-entry-1");
+    assert!(
+        f32::from(first.origin.y) < f32::from(second.origin.y),
+        "历史应按最新在前排列：{first:?} 应在 {second:?} 上方"
+    );
+    assert!(
+        f32::from(first.bottom_right().x) <= f32::from(second.bottom_right().x) + SLACK
+            && f32::from(first.origin.x) >= f32::from(second.origin.x) - SLACK,
+        "历史条目应左右对齐：{first:?} 与 {second:?}"
+    );
+    assert_eq!(
+        view.read_with(cx, |this, _| this.history_entries.len()),
+        2,
+        "应收到 app 层送回的列表"
+    );
+    // 还没选任何一份：没有预览与操作按钮
+    assert!(cx.debug_bounds("history-preview").is_none());
+    assert!(cx.debug_bounds("history-restore").is_none());
+
+    // 点最新的一份：app 层读出全文后侧栏显示预览与操作按钮
+    cx.simulate_click(first.center(), Default::default());
+    cx.run_until_parked();
+    draw(cx);
+    let preview = bounds(cx, "history-preview");
+    let restore = bounds(cx, "history-restore");
+    let save_as = bounds(cx, "history-save-as");
+    let delete = bounds(cx, "history-delete");
+    // 预览插到列表上方之后，条目的位置要重新量
+    let first = bounds(cx, "history-entry-0");
+    // 三个按钮从左到右排开、互不重叠，并且没有超出侧栏
+    assert!(
+        left_of(restore, save_as),
+        "「恢复此版本」{restore:?} 压到了「另存为」{save_as:?}"
+    );
+    assert!(
+        left_of(save_as, delete),
+        "「另存为」{save_as:?} 压到了「删除」{delete:?}"
+    );
+    assert!(
+        f32::from(delete.bottom_right().x) <= f32::from(first.bottom_right().x) + SLACK,
+        "「删除」{delete:?} 超出了侧栏宽度"
+    );
+    for (name, button) in [
+        ("恢复此版本", restore),
+        ("另存为", save_as),
+        ("删除", delete),
+    ] {
+        assert!(
+            f32::from(button.size.height) >= 16.0 && f32::from(button.size.width) >= 28.0,
+            "「{name}」{button:?} 装不下自己的文字"
+        );
+    }
+    // 预览在列表上方：选中的条目仍可见
+    assert!(
+        f32::from(preview.bottom_right().y) <= f32::from(first.origin.y) + SLACK,
+        "预览 {preview:?} 应在列表（{first:?}）上方"
+    );
+
+    // 点「恢复此版本」：正文整体换成这一版，且是一条可撤销的编辑
+    cx.simulate_click(restore.center(), Default::default());
+    cx.run_until_parked();
+    draw(cx);
+    let (content, dirty, can_undo) = view.read_with(cx, |this, _| {
+        (this.doc.to_markdown(), this.dirty, this.history.can_undo())
+    });
+    assert_eq!(content, "历史全文 e2");
+    assert!(dirty, "恢复历史版本后文档应是未保存状态");
+    assert!(can_undo);
+    cx.update(|window, cx| view.update(cx, |this, cx| this.undo(&Undo, window, cx)));
+    assert_eq!(
+        view.read_with(cx, |this, _| this.doc.to_markdown()),
+        "当前正文\n",
+        "撤销应回到恢复之前的内容"
+    );
+
+    // 点「另存为」「删除」：请求交给 app 层
+    cx.simulate_click(save_as.center(), Default::default());
+    cx.simulate_click(delete.center(), Default::default());
+    cx.run_until_parked();
+    let log = _log.read_with(cx, |log, _| log.clone());
+    assert_eq!(
+        log,
+        vec![
+            "keep Restore 当前正文\n".to_string(),
+            "save-as 历史全文 e2".to_string(),
+            "delete e2".to_string(),
+        ]
+    );
+}
+
+#[gpui::test]
+fn history_tab_asks_before_deleting_and_follows_the_new_list(cx: &mut TestAppContext) {
+    let ws = TempWorkspace::new("history-clear");
+    let doc = ws.file("a.md", "");
+    let (view, cx) = cx.add_window_view(|_, cx| BlockPrototype::new(cx));
+    cx.run_until_parked();
+    let entries = vec![
+        history_entry("e2", SnapshotSource::Replace, "替换前的正文"),
+        history_entry("e1", SnapshotSource::Reload, "载入前的正文"),
+    ];
+    let (log, _subscription) = pose_history(&view, cx, Some(&doc), "当前正文\n", entries);
+    let entry = cx.debug_bounds("history-entry-0").unwrap();
+    cx.simulate_click(entry.center(), Default::default());
+    cx.run_until_parked();
+
+    // app 层删掉这一份之后送回新列表：预览随之收起，列表只剩一份
+    cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.set_history_entries(
+                &doc,
+                vec![history_entry("e1", SnapshotSource::Reload, "载入前的正文")],
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    // 被删的那份正是预览里的：预览收起，列表只剩一份
+    let (entries, preview) = view.read_with(cx, |this, _| {
+        (
+            this.history_entries
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect::<Vec<_>>(),
+            this.history_preview.is_none(),
+        )
+    });
+    assert_eq!(entries, vec!["e1".to_string()]);
+    assert!(preview, "被删除的版本不应继续预览");
+
+    // 「清空」只是发请求，真正删除由 app 层完成
+    let clear = cx.debug_bounds("history-clear").unwrap();
+    cx.simulate_click(clear.center(), Default::default());
+    cx.run_until_parked();
+    assert_eq!(
+        log.read_with(cx, |log, _| log.clone()),
+        vec!["clear".to_string()]
+    );
+    assert_eq!(
+        view.read_with(cx, |this, _| this.history_entries.len()),
+        1,
+        "编辑器自己不动磁盘，列表要等 app 层送回"
+    );
+}
+
+#[gpui::test]
+fn history_tab_explains_when_there_is_nothing_to_show(cx: &mut TestAppContext) {
+    let ws = TempWorkspace::new("history-empty");
+    let doc = ws.file("a.md", "");
+    let (view, cx) = cx.add_window_view(|_, cx| BlockPrototype::new(cx));
+    cx.run_until_parked();
+    // 未命名文档：没有可留底的东西，「清空」不响应
+    let (log, _subscription) = pose_history(&view, cx, None, "草稿\n", Vec::new());
+    assert!(cx.debug_bounds("history-untitled").is_some());
+    assert!(cx.debug_bounds("history-entry-0").is_none());
+    let clear = cx.debug_bounds("history-clear").unwrap();
+    cx.simulate_click(clear.center(), Default::default());
+    cx.run_until_parked();
+    assert!(
+        log.read_with(cx, |log, _| log.is_empty()),
+        "未命名文档不应发出清空请求"
+    );
+
+    // 已保存但还没有历史
+    let (_log, _keep) = pose_history(&view, cx, Some(&doc), "正文\n", Vec::new());
+    assert!(cx.debug_bounds("history-empty").is_some());
+    assert!(cx.debug_bounds("history-tab").is_some());
+}
+
 #[test]
 fn temp_workspace_files_exist_under_the_workspace_dir() {
     let ws = TempWorkspace::new("smoke");
