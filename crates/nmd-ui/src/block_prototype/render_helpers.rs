@@ -741,6 +741,78 @@ pub(super) fn build_quote_card(
     }
 }
 
+/// 列表容器要画的竖线段 `(层级, 顶, 底)`：每一层把深度足够深的相邻项并成一段，
+/// 项与项之间相隔超过 `max_gap`（中间夹了别的内容）就断开。
+pub(super) fn list_container_segments(
+    items: &[(u8, f32, f32)],
+    max_gap: f32,
+) -> Vec<(u8, f32, f32)> {
+    let max_depth = items.iter().map(|(depth, _, _)| *depth).max().unwrap_or(0);
+    if max_depth == 0 || items.len() < 2 {
+        return Vec::new();
+    }
+    let mut segments: Vec<(u8, f32, f32)> = Vec::new();
+    for level in 0..max_depth {
+        // (段顶, 段底, 上一项底)
+        let mut run: Option<(f32, f32, f32)> = None;
+        for &(depth, top, bottom) in items {
+            if depth <= level {
+                if let Some((start, end, _)) = run.take() {
+                    segments.push((level, start, end));
+                }
+                continue;
+            }
+            match run {
+                Some((start, _, prev_bottom)) if top - prev_bottom <= max_gap => {
+                    run = Some((start, bottom, bottom));
+                }
+                Some((start, end, _)) => {
+                    segments.push((level, start, end));
+                    run = Some((top, bottom, bottom));
+                }
+                None => run = Some((top, bottom, bottom)),
+            }
+        }
+        if let Some((start, end, _)) = run {
+            segments.push((level, start, end));
+        }
+    }
+    segments
+}
+
+/// 列表容器：连续列表项按层级画细竖线，把同层项目串起来，嵌套层级一眼可见。
+///
+/// `items` 是 `(层级, 顶边, 底边)`（内容坐标，按文档顺序）。只是背景装饰：
+/// 不占高度、不参与命中测试。项与项之间隔着别的内容时（间距超过 `max_gap`）
+/// 分成多段画，不会用一条长线把两段列表连起来。
+pub(super) fn build_list_container_quads(
+    bounds: Bounds<Pixels>,
+    items: &[(u8, f32, f32)],
+    max_gap: f32,
+    theme: &Theme,
+    underlays: &mut Vec<PaintQuad>,
+) {
+    let segments = list_container_segments(items, max_gap);
+    for (level, start, end) in segments {
+        if end - start < 2.0 {
+            continue;
+        }
+        // 竖线落在父层符号右侧、子层文字左侧的空当里
+        let x = bounds.origin.x
+            + px(super::layout::LIST_ITEM_INDENT
+                + (level as f32 + 0.5) * super::layout::LIST_DEPTH_STEP);
+        let mut line = fill(
+            Bounds::new(
+                point(x, bounds.origin.y + px(start)),
+                size(px(1.5), px(end - start)),
+            ),
+            rgb(theme.overlay),
+        );
+        line.corner_radii = (1.0).into();
+        underlays.push(line);
+    }
+}
+
 /// 构建优雅分隔线（圆角细线 + 居中点缀微标，编辑器与预览栏共用）。
 pub(super) fn build_thematic_break_quads(
     bounds: Bounds<Pixels>,
@@ -2659,6 +2731,58 @@ pub(super) fn block_font_size(kind: &BlockKind, base: Pixels) -> Pixels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- 列表层级竖线 ----
+
+    #[test]
+    fn list_guides_join_nested_runs_per_level() {
+        // 两项在外层，各带一个子项：竖线只连接子项（层级 0 的连线落在子项的内缩上）
+        let items = [
+            (0, 0.0, 20.0),
+            (1, 20.0, 40.0),
+            (0, 40.0, 60.0),
+            (1, 60.0, 80.0),
+        ];
+        assert_eq!(
+            list_container_segments(&items, 12.0),
+            vec![(0, 20.0, 40.0), (0, 60.0, 80.0)],
+            "两个子项之间隔着父项，应分成两段"
+        );
+        // 连续两个子项：连成一段
+        let siblings = [(0, 0.0, 20.0), (1, 20.0, 40.0), (1, 40.0, 60.0)];
+        assert_eq!(
+            list_container_segments(&siblings, 12.0),
+            vec![(0, 20.0, 60.0)]
+        );
+        // 子项下面还有孙项：多出更内一层的连线
+        let nested = [
+            (0, 0.0, 20.0),
+            (1, 20.0, 40.0),
+            (2, 40.0, 60.0),
+            (2, 60.0, 80.0),
+        ];
+        assert_eq!(
+            list_container_segments(&nested, 12.0),
+            vec![(0, 20.0, 80.0), (1, 40.0, 80.0)]
+        );
+        // 全是第一层：没有可画的竖线；只有一项也不画
+        assert!(list_container_segments(&[(0, 0.0, 20.0), (0, 20.0, 40.0)], 12.0).is_empty());
+        assert!(list_container_segments(&[(0, 0.0, 20.0)], 12.0).is_empty());
+        assert!(list_container_segments(&[], 12.0).is_empty());
+    }
+
+    #[test]
+    fn list_guides_break_across_paragraphs() {
+        // 两个子项之间夹了一整段正文（间距远大于 max_gap）：两段分开画
+        let items = [(0, 0.0, 20.0), (1, 20.0, 40.0), (1, 60.0, 80.0)];
+        assert_eq!(
+            list_container_segments(&items, 12.0),
+            vec![(0, 20.0, 40.0), (0, 60.0, 80.0)]
+        );
+        // 间距在容差内：连起来
+        let close = [(0, 0.0, 20.0), (1, 20.0, 40.0), (1, 48.0, 70.0)];
+        assert_eq!(list_container_segments(&close, 10.0), vec![(0, 20.0, 70.0)]);
+    }
 
     // ---- 字号量化（缓存键稳定性） ----
 

@@ -957,6 +957,8 @@ impl Element for BlocksElement {
             let mut toc_boxes: Vec<(Bounds<Pixels>, usize)> = Vec::new();
             // 代码块内的行号（块内从 1 数，不是文档行号）
             let mut code_numbers: Vec<CodeLineNumber> = Vec::new();
+            // 列表项纵向跨度（渲染态）：块级图形处据此画层级竖线
+            let mut list_items: Vec<(u8, f32, f32)> = Vec::new();
             let show_line_numbers = view.settings.show_line_numbers;
             let active_line = doc.line_of(sel.head.min(doc.len_bytes()));
             // 当前块的渲染态行（跨行复用；每帧每块构建一次而非每行一次）
@@ -1877,9 +1879,10 @@ impl Element for BlocksElement {
                                     depth,
                                 }) = kind.as_ref()
                             {
-                                let box_size = 14.0f32;
+                                let box_size = TASK_BOX_SIZE;
                                 let box_y = origin.y + px((row_h - box_size) / 2.);
-                                let box_x = bounds.origin.x + px(8.0 + (*depth as f32) * 20.0);
+                                let box_x = bounds.origin.x
+                                    + px(TASK_BOX_LEFT + (*depth as f32) * LIST_DEPTH_STEP);
                                 let box_bounds = Bounds::new(
                                     point(box_x, box_y),
                                     size(px(box_size), px(box_size)),
@@ -1936,10 +1939,29 @@ impl Element for BlocksElement {
             if let Some(pending) = pending_code {
                 code_updates.push(pending);
             }
+            // 列表层级竖线：所有可视列表项一起算，跨项连线才连贯
+            build_list_container_quads(bounds, &list_items, LINE_GAP * 2.5, &theme, &mut underlays);
 
             // 块级图形（代码块底色、引用条、分割线、活动块强调条）——仅可视块
             let lo_blk = spans.partition_point(|&(_, last)| last < first_line);
             let hi_blk = spans.partition_point(|&(first, _)| first < last_line);
+            // 列表项跨度（内容坐标）：渲染态才画层级竖线
+            if !all_source {
+                for (index, &(first_line_of_block, last_line_of_block)) in spans
+                    .iter()
+                    .enumerate()
+                    .skip(lo_blk)
+                    .take(hi_blk.saturating_sub(lo_blk))
+                {
+                    if let BlockKind::ListItem { depth, .. } = &doc.block(index).kind {
+                        list_items.push((
+                            *depth,
+                            prefix[first_line_of_block],
+                            prefix[last_line_of_block] + heights[last_line_of_block],
+                        ));
+                    }
+                }
+            }
             for (index, &(first_line_of_block, last_line_of_block)) in spans
                 .iter()
                 .enumerate()

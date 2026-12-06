@@ -2106,8 +2106,9 @@ use editor_element::{
 };
 use history_panel::{HistoryPanel, history_view};
 use layout::{
-    block_indent, code_gutter_width, extract_math_formula, footnote_number_for,
-    image_block_display_height, is_fence_line, item_prefix, quote_depth_of_line, spans_for_line,
+    LIST_DEPTH_STEP, TASK_BOX_LEFT, TASK_BOX_SIZE, block_indent, code_gutter_width,
+    extract_math_formula, footnote_number_for, image_block_display_height, is_fence_line,
+    item_prefix, quote_depth_of_line, spans_for_line,
 };
 use menu::{MenuBarState, render_context_menu, render_menu_button};
 use palette::{
@@ -2122,16 +2123,17 @@ use preview::{PreviewPane, resolve_image_url, split_table_cells, table_alignment
 use render_helpers::{
     CodeCopyBadge, FootnoteBackHitBox, FootnoteHitBox, ImageHitBox, MathHitBox, MathPreviewCard,
     PaintedImage, TocRowPaint, apply_mark_underline, block_font_size, build_code_block_card,
-    build_math_block_card, build_math_preview_card, build_quote_card_for_block,
-    build_thematic_break_quads, cached_table_layout, caret_color_for_offset,
-    centered_band_for_glyphs, centered_line_band, ensure_italic_fallback, hidden_line_entry,
-    highlight_code_block, line_visual, math_cache_key, math_font_tenths, paint_clipped_entry,
-    paint_clipped_entry_opt, paint_code_copy_badge, paint_code_copy_badge_with_lang, paint_images,
-    paint_math_preview_card, paint_table_row, paint_task_checkmarks, paint_toc_rows,
-    place_footnote_refs, place_inline_images, place_inline_math_images, prepaint_image_block,
-    prepaint_math_block_line, prepaint_table_row, prepare_rendered_line_with_inline_math,
-    runs_from_spans, shape_ghost_line, shape_toc_rows, spawn_image_requests, spawn_math_requests,
-    store_code_cache_updates, theme_of_window, toc_row_count,
+    build_list_container_quads, build_math_block_card, build_math_preview_card,
+    build_quote_card_for_block, build_thematic_break_quads, cached_table_layout,
+    caret_color_for_offset, centered_band_for_glyphs, centered_line_band, ensure_italic_fallback,
+    hidden_line_entry, highlight_code_block, line_visual, math_cache_key, math_font_tenths,
+    paint_clipped_entry, paint_clipped_entry_opt, paint_code_copy_badge,
+    paint_code_copy_badge_with_lang, paint_images, paint_math_preview_card, paint_table_row,
+    paint_task_checkmarks, paint_toc_rows, place_footnote_refs, place_inline_images,
+    place_inline_math_images, prepaint_image_block, prepaint_math_block_line, prepaint_table_row,
+    prepare_rendered_line_with_inline_math, runs_from_spans, shape_ghost_line, shape_toc_rows,
+    spawn_image_requests, spawn_math_requests, store_code_cache_updates, theme_of_window,
+    toc_row_count,
 };
 
 /// 按滚动比例将一侧面板滚动位置映射为另一侧面板目标偏移（`max_*` 为正滚动范围）。

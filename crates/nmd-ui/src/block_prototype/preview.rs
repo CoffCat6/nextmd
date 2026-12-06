@@ -597,9 +597,10 @@ impl Element for PreviewPane {
                                         depth,
                                     } = &kind
                                 {
-                                    let box_size = 14.0f32;
+                                    let box_size = TASK_BOX_SIZE;
                                     let box_y = origin.y + px((row_h - box_size) / 2.);
-                                    let box_x = bounds.origin.x + px(8.0 + (*depth as f32) * 20.0);
+                                    let box_x = bounds.origin.x
+                                        + px(TASK_BOX_LEFT + (*depth as f32) * LIST_DEPTH_STEP);
                                     let box_bounds = Bounds::new(
                                         point(box_x, box_y),
                                         size(px(box_size), px(box_size)),
@@ -655,6 +656,23 @@ impl Element for PreviewPane {
             let spans = &view.preview_spans;
             let lo_blk = spans.partition_point(|&(_, last)| last < first_line);
             let hi_blk = spans.partition_point(|&(first, _)| first < last_line);
+            // 列表项跨度（内容坐标）：渲染态才画层级竖线
+            let mut list_items: Vec<(u8, f32, f32)> = Vec::new();
+            for (index, &(first_line_of_block, last_line_of_block)) in spans
+                .iter()
+                .enumerate()
+                .skip(lo_blk)
+                .take(hi_blk.saturating_sub(lo_blk))
+            {
+                if let BlockKind::ListItem { depth, .. } = &doc.block(index).kind {
+                    list_items.push((
+                        *depth,
+                        prefix[first_line_of_block],
+                        prefix[last_line_of_block] + heights[last_line_of_block],
+                    ));
+                }
+            }
+            build_list_container_quads(bounds, &list_items, LINE_GAP * 2.5, &theme, &mut underlays);
             for (index, &(first_line_of_block, last_line_of_block)) in spans
                 .iter()
                 .enumerate()

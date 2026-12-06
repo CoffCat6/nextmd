@@ -109,6 +109,17 @@ pub(crate) fn code_gutter_width(line_count: usize) -> f32 {
     8.0 + digits * 7.0
 }
 
+/// 列表每深一层多缩进的像素。
+pub(crate) const LIST_DEPTH_STEP: f32 = 20.0;
+/// 渲染态列表项文字的内缩（不含层级）：给项目符号留出位置。
+pub(crate) const LIST_ITEM_INDENT: f32 = 16.0;
+/// 渲染态任务项文字的内缩（不含层级）：给勾选框留出位置。
+pub(crate) const TASK_ITEM_INDENT: f32 = 36.0;
+/// 任务项勾选框的边长。
+pub(crate) const TASK_BOX_SIZE: f32 = 14.0;
+/// 任务项勾选框左边缘到版心左边的距离（不含层级）。
+pub(crate) const TASK_BOX_LEFT: f32 = 8.0;
+
 /// 行缩进（像素）。`quote_depth` 仅对 Quote 块生效（嵌套层递增缩进）；
 /// `code_gutter` 是代码块行号槽位要多让出的宽度（不显示行号时传 0）。
 pub(crate) fn block_indent(
@@ -126,8 +137,10 @@ pub(crate) fn block_indent(
         Some(BlockKind::ListItem {
             marker: ListMarker::Task { .. },
             depth,
-        }) if !is_source => 36. + (*depth as f32) * 20.,
-        Some(BlockKind::ListItem { depth, .. }) => 16. + (*depth as f32) * 20.,
+        }) if !is_source => TASK_ITEM_INDENT + (*depth as f32) * LIST_DEPTH_STEP,
+        Some(BlockKind::ListItem { depth, .. }) => {
+            LIST_ITEM_INDENT + (*depth as f32) * LIST_DEPTH_STEP
+        }
         _ => 0.,
     }
 }
@@ -384,7 +397,11 @@ mod tests {
             },
             depth: 1,
         };
-        assert_eq!(block_indent(Some(&task), false, 1, 0.0), 56.0);
+        assert_eq!(
+            block_indent(Some(&task), false, 1, 0.0),
+            TASK_ITEM_INDENT + 20.0,
+            "任务项：勾选框让位 + 一层缩进"
+        );
         assert_eq!(
             block_indent(Some(&task), true, 1, 0.0),
             36.0,
