@@ -7,7 +7,7 @@
 //! 划分原则：**只做数值/字符串计算，不碰 Window、Element、Pixels 之外的绘制概念**。
 //! 需要绘制的部分留在 `render_helpers.rs`。
 
-use nmd_core::{BlockKind, DocDefs, InlineSpan, ListMarker};
+use nmd_core::{BlockKind, DocDefs, Document, InlineSpan, ListMarker};
 
 // ---------------------------------------------------------------------------
 // 块类型判定
@@ -33,14 +33,70 @@ pub(crate) fn quote_depth_of_line(line: &str) -> u8 {
     depth.max(1)
 }
 
-/// 块文本的最大引用深度（嵌套竖条与卡片缩进按最深层绘制）。
-pub(crate) fn quote_block_depth(block_text: &str) -> u8 {
-    block_text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(quote_depth_of_line)
-        .max()
-        .unwrap_or(1)
+/// 引用块中一个逻辑行的纵向跨度（内容坐标，相对编辑区顶边）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct QuoteLineSpan {
+    /// 该行的引用深度（至少为 1）。被折叠等不占高度的行传 0，表示跳过。
+    pub depth: u8,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+/// 引用块各级竖条的纵向覆盖段，返回 `(层级, 顶边, 底边)`，层级从 0 起。
+///
+/// 第 0 层竖条覆盖整张卡片。更内层的竖条位于外层文字的缩进留白里，所以只能
+/// 覆盖引用深度足够深的**连续行段**；若让它贯穿整块，就会压住外层各行的首字。
+/// 深度足够深的行不连续时，每一个连续行段各画一段。
+pub(crate) fn quote_bar_segments(
+    lines: &[QuoteLineSpan],
+    card: (f32, f32),
+) -> Vec<(usize, f32, f32)> {
+    let mut out = vec![(0, card.0, card.1)];
+    let max_depth = lines.iter().map(|line| line.depth).max().unwrap_or(0);
+    for level in 1..max_depth as usize {
+        let mut run: Option<(f32, f32)> = None;
+        for line in lines {
+            if line.depth as usize > level {
+                run = Some(match run {
+                    Some((top, _)) => (top, line.bottom),
+                    None => (line.top, line.bottom),
+                });
+            } else if let Some((top, bottom)) = run.take() {
+                out.push((level, top, bottom));
+            }
+        }
+        if let Some((top, bottom)) = run {
+            out.push((level, top, bottom));
+        }
+    }
+    out
+}
+
+/// 收集引用块各行的深度与纵向跨度（内容坐标，供 [`quote_bar_segments`] 使用）。
+/// 不占高度的行（折叠、隐藏）深度记 0，不参与分段。
+pub(crate) fn quote_line_spans(
+    doc: &Document,
+    prefix: &[f32],
+    heights: &[f32],
+    first_line: usize,
+    last_line: usize,
+) -> Vec<QuoteLineSpan> {
+    (first_line..=last_line)
+        .map(|line| {
+            let top = prefix.get(line).copied().unwrap_or(0.0);
+            let height = heights.get(line).copied().unwrap_or(0.0);
+            let depth = if height > 0.0 {
+                quote_depth_of_line(&doc.text_slice(doc.line_start(line)..doc.line_end(line)))
+            } else {
+                0
+            };
+            QuoteLineSpan {
+                depth,
+                top,
+                bottom: top + height,
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -285,12 +341,6 @@ mod tests {
         assert_eq!(quote_depth_of_line("> > 隔空双层"), 2);
         // 普通行至少返回 1：调用方默认这就是引用块的一行
         assert_eq!(quote_depth_of_line("普通段落"), 1);
-    }
-
-    #[test]
-    fn quote_block_depth_uses_deepest_non_empty_line() {
-        assert_eq!(quote_block_depth("> a\n> > b\n>"), 2);
-        assert_eq!(quote_block_depth(""), 1);
     }
 
     // ---- 缩进 ----
@@ -592,6 +642,87 @@ mod tests {
     fn item_prefix_non_list_kinds_are_empty() {
         assert_eq!(item_prefix(&Some(BlockKind::Paragraph), true, None), "");
         assert_eq!(item_prefix(&None, true, None), "");
+    }
+
+    // ---- 引用竖条分段 ----
+
+    #[test]
+    fn quote_bars_cover_whole_card_without_nesting() {
+        let lines = [
+            QuoteLineSpan {
+                depth: 1,
+                top: 0.,
+                bottom: 36.,
+            },
+            QuoteLineSpan {
+                depth: 1,
+                top: 46.,
+                bottom: 82.,
+            },
+        ];
+        assert_eq!(quote_bar_segments(&lines, (-3., 90.)), vec![(0, -3., 90.)]);
+    }
+
+    /// 内层竖条只能覆盖深层行段：贯穿整块会压住外层各行的首字。
+    #[test]
+    fn inner_quote_bars_follow_nested_line_runs() {
+        let lines = [
+            QuoteLineSpan {
+                depth: 1,
+                top: 0.,
+                bottom: 36.,
+            },
+            QuoteLineSpan {
+                depth: 2,
+                top: 46.,
+                bottom: 82.,
+            },
+            QuoteLineSpan {
+                depth: 1,
+                top: 92.,
+                bottom: 128.,
+            },
+            QuoteLineSpan {
+                depth: 2,
+                top: 138.,
+                bottom: 174.,
+            },
+        ];
+        assert_eq!(
+            quote_bar_segments(&lines, (-3., 180.)),
+            vec![(0, -3., 180.), (1, 46., 82.), (1, 138., 174.)]
+        );
+    }
+
+    #[test]
+    fn quote_bars_split_at_hidden_lines_and_nest_three_deep() {
+        let lines = [
+            QuoteLineSpan {
+                depth: 3,
+                top: 0.,
+                bottom: 36.,
+            },
+            QuoteLineSpan {
+                depth: 0,
+                top: 36.,
+                bottom: 36.,
+            },
+            QuoteLineSpan {
+                depth: 3,
+                top: 46.,
+                bottom: 82.,
+            },
+        ];
+        assert_eq!(
+            quote_bar_segments(&lines, (0., 90.)),
+            vec![
+                (0, 0., 90.),
+                (1, 0., 36.),
+                (1, 46., 82.),
+                (2, 0., 36.),
+                (2, 46., 82.)
+            ]
+        );
     }
 
     // ---- 脚注编号 ----

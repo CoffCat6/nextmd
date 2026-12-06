@@ -80,6 +80,11 @@ impl BlockPrototype {
         if let Some(text) = item.text() {
             // 换行归一（跨平台适配 §3.2）：剪贴板可能带 CRLF，内存统一 LF
             let text = nmd_core::normalize_to_lf(&text);
+            // 从网页等处复制的富文本按 Markdown 结构插入；剪贴板里没有 HTML 时用纯文本
+            if let Some(markdown) = self.clipboard_html_as_markdown() {
+                self.paste_markdown_snippet(&markdown, Some(window), cx);
+                return;
+            }
             self.commit_mark();
             let now = self.now();
             if !self.in_grid_table()
@@ -107,6 +112,15 @@ impl BlockPrototype {
                 return;
             }
         }
+    }
+
+    /// 剪贴板里的 HTML 转成 Markdown 后应插入的文字；剪贴板没有 HTML、HTML 里没有
+    /// 可转换的结构，或光标在表格、代码块等按原样显示文字的地方时返回 `None`，
+    /// 由调用方按纯文本粘贴。
+    fn clipboard_html_as_markdown(&self) -> Option<String> {
+        html_paste_text(&self.doc, &self.sel, self.source_mode, || {
+            nmd_platform::read_clipboard_html()
+        })
     }
 
     pub(super) fn paste_clipboard_image(
@@ -960,4 +974,159 @@ where
         }
     }
     best.map(|(index, _)| index)
+}
+
+/// 剪贴板里的 HTML 转成 Markdown 后应插入的文字。`read_html` 负责读取剪贴板，
+/// 只在选区不在按原样显示文字的地方（表格单元格、代码块、数学块、HTML 块、
+/// frontmatter）时调用。
+///
+/// 剪贴板没有 HTML 或 HTML 里没有可转换的结构时返回 `None`，由调用方按纯文本粘贴。
+pub(super) fn html_paste_text(
+    doc: &Document,
+    sel: &Selection,
+    source_mode: bool,
+    read_html: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let kind = doc.block_kind_at(sel.head.min(doc.len_bytes()));
+    let verbatim = matches!(
+        kind,
+        Some(
+            BlockKind::CodeBlock { .. }
+                | BlockKind::MathBlock
+                | BlockKind::HtmlBlock
+                | BlockKind::Frontmatter
+        )
+    );
+    if verbatim || actions::in_grid_table(doc, sel, source_mode) {
+        return None;
+    }
+    let markdown = nmd_core::html_to_markdown(&read_html()?)?;
+    let range = sel.range();
+    let before = doc.text_slice(doc.line_start(doc.line_of(range.start))..range.start);
+    let after = doc.text_slice(range.end..doc.line_end(doc.line_of(range.end)));
+    Some(nmd_core::markdown_for_paste(&markdown, &before, &after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// 记录读取次数的剪贴板替身，提供一份带标题的网页片段。
+    fn clipboard() -> (Rc<Cell<usize>>, impl Fn() -> Option<String>) {
+        let reads = Rc::new(Cell::new(0));
+        let counter = Rc::clone(&reads);
+        let read = move || {
+            counter.set(counter.get() + 1);
+            Some("<h2>标题</h2>".to_string())
+        };
+        (reads, read)
+    }
+
+    #[test]
+    fn html_paste_converts_and_gives_blocks_their_own_lines() {
+        let (reads, read) = clipboard();
+        let doc = Document::from_markdown("");
+        let at = |text: &str, needle: &str| text.find(needle).unwrap();
+        assert_eq!(
+            html_paste_text(&doc, &Selection::collapsed(0), false, read),
+            Some("## 标题".to_string())
+        );
+        assert_eq!(reads.get(), 1);
+
+        // 选区前后的文字各成一段，不与粘贴的块粘连
+        let text = "before after";
+        let doc = Document::from_markdown(text);
+        let (_, read) = clipboard();
+        assert_eq!(
+            html_paste_text(&doc, &Selection::collapsed(at(text, "after")), false, read),
+            Some("\n\n## 标题\n\n".to_string())
+        );
+        let (_, read) = clipboard();
+        assert_eq!(
+            html_paste_text(&doc, &Selection::collapsed(at(text, "before")), false, read),
+            Some("## 标题\n\n".to_string())
+        );
+        // 替换选区时按选区两端判断
+        let (_, read) = clipboard();
+        assert_eq!(
+            html_paste_text(
+                &doc,
+                &Selection {
+                    anchor: 0,
+                    head: 12
+                },
+                false,
+                read
+            ),
+            Some("## 标题".to_string())
+        );
+    }
+
+    #[test]
+    fn html_paste_keeps_inline_formatting_in_place() {
+        let text = "before after";
+        let doc = Document::from_markdown(text);
+        let html = Some("<b>bold</b> text".to_string());
+        assert_eq!(
+            html_paste_text(&doc, &Selection::collapsed(7), false, || html.clone()),
+            Some("**bold** text".to_string())
+        );
+    }
+
+    #[test]
+    fn html_paste_falls_back_to_plain_text_where_text_is_shown_verbatim() {
+        let code = "```\nabc\n```";
+        let math = "$$\nx\n$$";
+        let html = "<div>\nabc\n</div>";
+        let front = "---\ntitle: t\n---\n\nabc";
+        let table = "| a |\n| --- |\n| b |";
+        for (text, needle) in [
+            (code, "abc"),
+            (math, "x"),
+            (html, "abc"),
+            (front, "title"),
+            (table, "b"),
+        ] {
+            let doc = Document::from_markdown(text);
+            let (reads, read) = clipboard();
+            assert_eq!(
+                html_paste_text(
+                    &doc,
+                    &Selection::collapsed(text.find(needle).unwrap()),
+                    false,
+                    read
+                ),
+                None,
+                "{text:?}"
+            );
+            // 这些位置上根本不去读取剪贴板里的 HTML
+            assert_eq!(reads.get(), 0, "{text:?}");
+        }
+        // 源码模式下表格按普通文字编辑，照常转换
+        let doc = Document::from_markdown(table);
+        let (reads, read) = clipboard();
+        assert_eq!(
+            html_paste_text(&doc, &Selection::collapsed(2), true, read).as_deref(),
+            Some("\n\n## 标题\n\n")
+        );
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn html_paste_falls_back_when_clipboard_has_no_usable_html() {
+        let doc = Document::from_markdown("");
+        assert_eq!(
+            html_paste_text(&doc, &Selection::collapsed(0), false, || None),
+            None
+        );
+        // 只有样式、没有结构：纯文本更准确
+        assert_eq!(
+            html_paste_text(&doc, &Selection::collapsed(0), false, || {
+                Some("<span style=\"color:red\">plain</span>".to_string())
+            }),
+            None
+        );
+    }
 }

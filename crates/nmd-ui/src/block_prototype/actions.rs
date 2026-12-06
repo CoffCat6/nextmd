@@ -2,14 +2,18 @@
 
 use super::*;
 
+/// 光标是否在网格表格里；源码模式下表格按普通文字编辑，不算。
+pub(super) fn in_grid_table(doc: &Document, sel: &Selection, source_mode: bool) -> bool {
+    !source_mode
+        && matches!(
+            doc.block_kind_at(sel.head.min(doc.len_bytes())),
+            Some(BlockKind::Table { .. })
+        )
+}
+
 impl BlockPrototype {
     pub(super) fn in_grid_table(&self) -> bool {
-        !self.source_mode
-            && matches!(
-                self.doc
-                    .block_kind_at(self.sel.head.min(self.doc.len_bytes())),
-                Some(BlockKind::Table { .. })
-            )
+        in_grid_table(&self.doc, &self.sel, self.source_mode)
     }
 
     pub(super) fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {

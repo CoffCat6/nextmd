@@ -55,37 +55,88 @@ pub fn estimate_text_width(text: &str, font_size: Pixels) -> Pixels {
     px(w)
 }
 
-/// 计算单元格文本的最小内容宽度（不可拆分词片段）。
+/// 把单元格按行内代码切分为 `(是否为代码, 文本)`。
+///
+/// 代码片段（反引号之间）保留原文，按等宽字体计量；其余部分取渲染后的文字，
+/// 粗体、链接等标记不占宽度。
+fn cell_segments(raw_cell: &str) -> Vec<(bool, String)> {
+    raw_cell
+        .split('`')
+        .enumerate()
+        .map(|(ix, segment)| {
+            let is_code = ix % 2 == 1;
+            let text = if is_code {
+                segment.to_string()
+            } else {
+                clean_cell_text(segment)
+            };
+            (is_code, text)
+        })
+        .collect()
+}
+
+/// 估算行内代码的视觉宽度：等宽字体每个 ASCII 字符约 0.6em，取 0.62 留出余量。
+fn estimate_code_width(text: &str, font_size: Pixels) -> Pixels {
+    let fs = f32::from(font_size);
+    let mut w = 0.0f32;
+    for c in text.chars() {
+        w += if c.is_ascii() { fs * 0.62 } else { fs * 1.02 };
+    }
+    px(w)
+}
+
+/// 单元格渲染后的总宽度。
+fn cell_text_width(raw_cell: &str, font_size: Pixels) -> Pixels {
+    let mut total = 0.0f32;
+    for (is_code, text) in cell_segments(raw_cell) {
+        total += f32::from(if is_code {
+            estimate_code_width(&text, font_size)
+        } else {
+            estimate_text_width(&text, font_size)
+        });
+    }
+    px(total)
+}
+
+/// 计算单元格文本的最小内容宽度（不可拆分片段的最宽者）。
 ///
 /// 中文任何汉字间均可换行（min-content 为单个汉字宽）；
 /// 英文不可在单词中间折行（min-content 为最长连续单词宽）。
-fn estimate_min_content_width(text: &str, font_size: Pixels) -> Pixels {
+/// 行内代码整体算一个片段：标识符、路径、命令被从中间拆到两行会难以阅读。
+/// 单个片段的宽度以 `token_cap` 封顶，避免一个超长片段把整列撑出容器。
+fn estimate_min_content_width(raw_cell: &str, font_size: Pixels, token_cap: f32) -> Pixels {
     let mut max_token_w = px(0.);
-    let mut cur_token = String::new();
-
-    for c in text.chars() {
-        if c == ' ' || c == '\t' || c == '-' || c == '/' || c == '_' {
-            if !cur_token.is_empty() {
-                max_token_w = max_token_w.max(estimate_text_width(&cur_token, font_size));
-                cur_token.clear();
+    {
+        let push_token = |token: &str, max_token_w: &mut Pixels| {
+            if !token.is_empty() {
+                *max_token_w = (*max_token_w).max(estimate_text_width(token, font_size));
             }
-        } else if !c.is_ascii() {
-            if !cur_token.is_empty() {
-                max_token_w = max_token_w.max(estimate_text_width(&cur_token, font_size));
-                cur_token.clear();
+        };
+        for (is_code, text) in cell_segments(raw_cell) {
+            if is_code {
+                max_token_w = max_token_w.max(estimate_code_width(&text, font_size));
+                continue;
             }
-            // 单个中文字符的宽度
-            let mut s = String::new();
-            s.push(c);
-            max_token_w = max_token_w.max(estimate_text_width(&s, font_size));
-        } else {
-            cur_token.push(c);
+            let mut cur_token = String::new();
+            for c in text.chars() {
+                if c == ' ' || c == '\t' || c == '-' || c == '/' || c == '_' {
+                    push_token(&cur_token, &mut max_token_w);
+                    cur_token.clear();
+                } else if !c.is_ascii() {
+                    push_token(&cur_token, &mut max_token_w);
+                    cur_token.clear();
+                    // 单个中文字符的宽度
+                    let mut s = String::new();
+                    s.push(c);
+                    push_token(&s, &mut max_token_w);
+                } else {
+                    cur_token.push(c);
+                }
+            }
+            push_token(&cur_token, &mut max_token_w);
         }
     }
-    if !cur_token.is_empty() {
-        max_token_w = max_token_w.max(estimate_text_width(&cur_token, font_size));
-    }
-    max_token_w
+    px(f32::from(max_token_w).min(token_cap.max(0.0)))
 }
 
 /// 提取单元格展示文本（去除常见行内语法标记对长度的影响）。
@@ -140,9 +191,12 @@ pub fn compute_table_layout(
             if col_idx >= num_cols {
                 break;
             }
-            let display_text = clean_cell_text(raw_cell);
-            let text_max = estimate_text_width(&display_text, base_font_size);
-            let text_min = estimate_min_content_width(&display_text, base_font_size);
+            let text_max = cell_text_width(raw_cell, base_font_size);
+            let text_min = estimate_min_content_width(
+                raw_cell,
+                base_font_size,
+                f32::from(available_width) * 0.6,
+            );
 
             let cell_max = (text_max + cell_padding).max(min_col_floor);
             let cell_min = (text_min + cell_padding).max(min_col_floor);
@@ -242,10 +296,11 @@ pub fn compute_table_layout(
             }
             let col_w = col_widths[col_idx];
             let usable_w = (col_w - cell_padding).max(px(10.));
-            let display_text = clean_cell_text(raw_cell);
-            let text_w = estimate_text_width(&display_text, base_font_size);
-            if text_w > usable_w {
-                let lines_needed = (f32::from(text_w) / f32::from(usable_w)).ceil() as usize;
+            let text_w = cell_text_width(raw_cell, base_font_size);
+            // 留 1px 容差：文字恰好占满列宽时，浮点舍入不应被算成「多出一行」
+            if text_w > usable_w + px(1.0) {
+                let lines_needed =
+                    (f32::from(text_w - px(0.5)) / f32::from(usable_w)).ceil() as usize;
                 // 最大折行限制在 6 行，避免单个异常长文本占据数千像素
                 max_lines = max_lines.max(lines_needed.min(6));
             }
@@ -304,6 +359,43 @@ mod tests {
             assert!(w >= px(56.));
         }
         assert!(layout.table_width >= px(168.));
+    }
+
+    /// 行内代码是一个整体：列宽要容纳整个代码片段，不能把标识符从中间拆成两行。
+    #[test]
+    fn inline_code_in_cell_stays_on_one_line() {
+        let table_text = "| 项目 | 说明 | 备注 |\n| --- | --- | --- |\n| `VERY_LONG_CODE_VALUE` | `another_wide_monospace_value_in_cell` | x |\n| 短 | 普通说明 | x |";
+        let alignments = vec![TableAlignment::None; 3];
+        let layout = compute_table_layout(table_text, &alignments, px(740.), px(18.));
+
+        for (col, code) in [
+            (0, "VERY_LONG_CODE_VALUE"),
+            (1, "another_wide_monospace_value_in_cell"),
+        ] {
+            // 单元格左右各有 8px 内边距，剩余宽度必须放得下整个代码片段
+            let usable = f32::from(layout.col_widths[col]) - 16.0;
+            assert!(
+                usable >= f32::from(estimate_code_width(code, px(18.))),
+                "第 {col} 列可用宽度 {usable} 不足以容纳 `{code}`"
+            );
+        }
+        // 代码行与表头一样只占一行
+        assert_eq!(layout.row_heights[2], layout.row_heights[0]);
+    }
+
+    /// 超长代码片段不能把整列撑出容器：最小宽度按可用宽度的 60% 封顶，
+    /// 超出部分在单元格内折行。
+    #[test]
+    fn oversized_code_in_cell_is_capped() {
+        let code = "x".repeat(120);
+        let table_text = format!("| `{code}` | 说明 |\n| --- | --- |\n| 短 | 普通说明 |");
+        let alignments = vec![TableAlignment::None; 2];
+        let layout = compute_table_layout(&table_text, &alignments, px(400.), px(14.));
+
+        // 列宽没有为了容纳整个片段而超出容器
+        assert!(f32::from(layout.col_widths[0]) < f32::from(estimate_code_width(&code, px(14.))));
+        // 表格总宽不超过容器
+        assert!(layout.table_width <= px(400.0));
     }
 
     #[test]

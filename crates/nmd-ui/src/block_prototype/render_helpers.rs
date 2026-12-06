@@ -4,7 +4,7 @@ use super::*;
 // 纯计算逻辑已下沉到 `layout.rs`，绘制代码仍在本模块。
 use super::layout::{
     CalloutKind, detect_callout_kind, image_display_size, is_fence_line, math_block_display_line,
-    quote_block_depth,
+    quote_bar_segments, quote_line_spans,
 };
 
 /// 将像素字号量化为 0.1px 整数（用于 `MathCacheKey` 与 `TableLayoutKey` 稳定性）。
@@ -536,10 +536,50 @@ fn hsla_alpha(hex: u32, alpha: f32) -> gpui::Hsla {
     .into()
 }
 
+/// 按块内各行的引用深度分段绘制引用卡片（编辑器与预览栏共用）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_quote_card_for_block(
+    bounds: Bounds<Pixels>,
+    y_span: (Pixels, Pixels),
+    doc: &Document,
+    index: usize,
+    prefix: &[f32],
+    heights: &[f32],
+    block_lines: (usize, usize),
+    theme: &Theme,
+    dark: bool,
+    underlays: &mut Vec<PaintQuad>,
+    overlays: &mut Vec<PaintQuad>,
+) {
+    let block_text = doc.block_text(index);
+    let line_spans = quote_line_spans(doc, prefix, heights, block_lines.0, block_lines.1);
+    // 竖条跨度用内容坐标（相对编辑区顶边）
+    let card = (
+        f32::from(y_span.0 - bounds.origin.y),
+        f32::from(y_span.1 - bounds.origin.y),
+    );
+    let bars = quote_bar_segments(&line_spans, card);
+    build_quote_card(
+        bounds,
+        y_span,
+        &bars,
+        &block_text,
+        theme,
+        dark,
+        underlays,
+        overlays,
+    );
+}
+
 /// 绘制引用块或 Callout 卡片（背景填充 + 圆角微边框 + 左侧强调色条，编辑器与预览栏共用）。
+///
+/// `bar_segments`：各级竖条的纵向覆盖段 `(层级, 顶边, 底边)`，内容坐标，
+/// 由 [`quote_bar_segments`] 按行深度分段得到。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_quote_card(
     bounds: Bounds<Pixels>,
     y_span: (Pixels, Pixels),
+    bar_segments: &[(usize, f32, f32)],
     block_text: &str,
     theme: &Theme,
     dark: bool,
@@ -575,12 +615,6 @@ pub(super) fn build_quote_card(
     } else {
         hsla_alpha(theme.overlay, if dark { 0.22 } else { 0.16 })
     };
-    // 嵌套引用：按最深层级逐级右移绘制竖条（同色不同位形成嵌套层次）
-    let max_depth = if callout.is_none() {
-        quote_block_depth(block_text).max(1)
-    } else {
-        1
-    };
     let card_bounds = Bounds::new(
         point(bounds.origin.x + px(4.), top),
         size((bounds.size.width - px(4.)).max(px(20.)), h),
@@ -593,18 +627,22 @@ pub(super) fn build_quote_card(
     }
     underlays.push(card);
 
+    // 各级竖条：第 0 层贯穿整张卡片，内层只覆盖深度足够深的行段，
+    // 并逐级右移 14px 落在外层文字让出的缩进留白里
     let bar_w = if callout.is_some() { px(4.0) } else { px(3.5) };
     let bar_color: gpui::Hsla = if callout.is_some() {
         rgb(accent_hex).into()
     } else {
         rgba(theme.quote_bar).into()
     };
-    // 外层竖条先画，内层逐级右移 14px 形成嵌套层次
-    for level in 0..max_depth {
+    for &(level, seg_top, seg_bottom) in bar_segments {
         let mut bar = fill(
             Bounds::new(
-                point(bounds.origin.x + px(6.) + px(level as f32 * 14.0), top),
-                size(bar_w, h),
+                point(
+                    bounds.origin.x + px(6.) + px(level as f32 * 14.0),
+                    bounds.origin.y + px(seg_top),
+                ),
+                size(bar_w, px((seg_bottom - seg_top).max(0.0))),
             ),
             bar_color,
         );
@@ -702,7 +740,8 @@ pub(super) fn prepaint_image_block(
             None
         }
         Some(None) => {
-            let placeholder = format!("🖼 无法加载图片：{alt}（{url}）");
+            // 占位文字不用表情符号：GPUI 文本系统缺少彩色 emoji 字体回退，会显示成空白
+            let placeholder = format!("[图片无法加载] {alt}（{url}）");
             shape_plain_styled_line(
                 window,
                 placeholder,
@@ -713,7 +752,7 @@ pub(super) fn prepaint_image_block(
             )
         }
         None => {
-            let placeholder = format!("🖼 加载中：{alt}（{url}）");
+            let placeholder = format!("[图片加载中] {alt}（{url}）");
             image_requests.push(img_key);
             shape_plain_styled_line(
                 window,

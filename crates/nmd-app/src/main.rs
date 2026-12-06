@@ -11,6 +11,7 @@ mod crash;
 mod export_ai;
 mod file_ops;
 mod ime_sandbox;
+mod perf_probe;
 mod settings;
 mod single_instance;
 mod storage;
@@ -196,6 +197,10 @@ fn main() {
                     open_workspace_dir(&root, target, cx);
                 } else if target.is_file() {
                     open_paths_async(&root, vec![target], false, cx);
+                    // 开发用：按环境变量自动测量键入 / 滚动的逐帧耗时
+                    if let Some(report) = perf_probe::report_path() {
+                        perf_probe::run(window, report, cx);
+                    }
                 }
             } else if let Some(recovery) = storage::load_recovery() {
                 // 启动恢复检查整体挪后台：整篇磁盘读取（可能为 MB 级文档）不再阻塞
@@ -337,6 +342,52 @@ fn main() {
                     .detach();
                 }
                 EditorEvent::OpenDirPath(dir) => open_workspace_dir(&root, dir.clone(), cx),
+                EditorEvent::ReplaceInFiles {
+                    query,
+                    replacement,
+                    files,
+                } => {
+                    // 工作区跨文件替换：后台逐个原子写回，完成后通知编辑器同步标签与索引
+                    let (query, replacement, files) =
+                        (query.clone(), replacement.clone(), files.clone());
+                    let root = root.clone();
+                    cx.spawn(async move |cx| {
+                        let results = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let mut results = Vec::with_capacity(files.len());
+                                for file in files {
+                                    // 换行还原：按目标文件既有风格写回（跨平台适配 §3.2）
+                                    let text = nmd_core::apply_line_ending(
+                                        &file.text,
+                                        file_ops::detect_disk_line_ending(&file.path),
+                                    );
+                                    // 方案生成后文件被别处改过：不用旧内容覆盖，留给用户处理
+                                    let changed_since_plan = std::fs::read_to_string(&file.path)
+                                        .is_ok_and(|disk| {
+                                            nmd_core::normalize_to_lf(&disk).len() != file.before
+                                        });
+                                    let outcome = if changed_since_plan {
+                                        Err("文件在确认前被修改，已跳过".to_string())
+                                    } else {
+                                        storage::save_atomic(&file.path, &text)
+                                            .map_err(|err| err.to_string())
+                                    };
+                                    if outcome.is_ok() {
+                                        // 自家写盘抬升代次，避免被误判为"外部修改"
+                                        watcher::note_self_write();
+                                    }
+                                    results.push((file, outcome));
+                                }
+                                results
+                            })
+                            .await;
+                        let _ = root.update(cx, |view, cx| {
+                            view.workspace_replace_written(&query, &replacement, results, cx)
+                        });
+                    })
+                    .detach();
+                }
                 EditorEvent::ClearRecents => {
                     storage::clear_recents();
                     refresh_recents(&root, cx);

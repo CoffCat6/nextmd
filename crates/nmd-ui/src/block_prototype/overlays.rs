@@ -603,7 +603,20 @@ impl BlockPrototype {
         cx.notify();
     }
 
+    /// 工作区搜索与跨文件替换共用的匹配选项。
+    pub(super) fn workspace_search_options(&self) -> nmd_engine::SearchOptions {
+        nmd_engine::SearchOptions {
+            case_sensitive: self.workspace_search_case,
+            whole_word: self.workspace_search_whole_word,
+            use_regex: self.workspace_search_regex,
+            preserve_case: false,
+            scope: None,
+        }
+    }
+
     pub(super) fn trigger_workspace_search(&mut self, cx: &mut Context<Self>) {
+        // 查找词或匹配选项变了：之前算好的替换方案不再对应
+        self.workspace_replace_plan = None;
         let query = self.workspace_search_input.read(cx).content();
         let trimmed = query.trim().to_string();
         if trimmed.is_empty() {
@@ -615,13 +628,7 @@ impl BlockPrototype {
         self.workspace_search_gen = self.workspace_search_gen.wrapping_add(1);
         let gen_id = self.workspace_search_gen;
         let files = self.workspace_files.clone();
-        let opts = nmd_engine::SearchOptions {
-            case_sensitive: self.workspace_search_case,
-            whole_word: self.workspace_search_whole_word,
-            use_regex: self.workspace_search_regex,
-            preserve_case: false,
-            scope: None,
-        };
+        let opts = self.workspace_search_options();
         let current_override = self.path.clone().map(|p| (p, self.doc.to_markdown()));
         let index = std::sync::Arc::clone(&self.workspace_index);
         let bg = cx.background_executor().clone();

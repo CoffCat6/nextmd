@@ -1153,6 +1153,13 @@ pub(super) fn table_floating_toolbar(
         .into_any_element()
 }
 
+/// 工作区搜索抽屉的替换栏：是否展开，以及展开时显示的内容（替换词输入框、
+/// 按钮与确认提示，由 `view.rs` 组装后交给抽屉摆放）。
+pub(super) struct WorkspaceReplaceControls {
+    pub open: bool,
+    pub row: Option<gpui::AnyElement>,
+}
+
 /// 侧边栏抽屉：文件夹目录 / 全局搜索 / 文档大纲 · 反向链接 / 标签面板。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sidebar_drawer(
@@ -1180,6 +1187,7 @@ pub(super) fn sidebar_drawer(
     rename_input: &Entity<TextInput>,
     scroll_handle: &gpui::ScrollHandle,
     scrollbar: &crate::scrollbar::ScrollbarState,
+    replace: WorkspaceReplaceControls,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
     /// 侧边栏选项卡按钮（选中态高亮）。
@@ -1318,6 +1326,7 @@ pub(super) fn sidebar_drawer(
                                 workspace_search_regex,
                                 workspace_search_hits,
                                 workspace_search_limited,
+                                replace,
                                 cx,
                             ),
                             SidebarTab::Outline => outline_tree_view(
@@ -1840,6 +1849,7 @@ fn workspace_search_view(
     use_regex: bool,
     hits: &[WorkspaceSearchHit],
     limited: bool,
+    replace: WorkspaceReplaceControls,
     cx: &mut Context<BlockPrototype>,
 ) -> gpui::AnyElement {
     let query_empty = search_input.read(cx).content().trim().is_empty();
@@ -1852,7 +1862,7 @@ fn workspace_search_view(
         label: &'static str,
         active: bool,
         error: bool,
-        on_click: impl Fn(&mut BlockPrototype, &mut Context<BlockPrototype>) + 'static,
+        on_click: impl Fn(&mut BlockPrototype, &mut Window, &mut Context<BlockPrototype>) + 'static,
         cx: &mut Context<BlockPrototype>,
     ) -> gpui::AnyElement {
         let accent = if error { theme.red } else { theme.blue };
@@ -1880,8 +1890,8 @@ fn workspace_search_view(
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    on_click(this, cx);
+                cx.listener(move |this, _, window, cx| {
+                    on_click(this, window, cx);
                     cx.notify();
                 }),
             )
@@ -1912,7 +1922,7 @@ fn workspace_search_view(
                     "Aa",
                     case_sensitive,
                     false,
-                    |this, cx| {
+                    |this, _, cx| {
                         this.workspace_search_case = !this.workspace_search_case;
                         this.trigger_workspace_search(cx);
                     },
@@ -1923,7 +1933,7 @@ fn workspace_search_view(
                     "全词",
                     whole_word,
                     false,
-                    |this, cx| {
+                    |this, _, cx| {
                         this.workspace_search_whole_word = !this.workspace_search_whole_word;
                         this.trigger_workspace_search(cx);
                     },
@@ -1934,10 +1944,18 @@ fn workspace_search_view(
                     ".*",
                     use_regex,
                     regex_invalid,
-                    |this, cx| {
+                    |this, _, cx| {
                         this.workspace_search_regex = !this.workspace_search_regex;
                         this.trigger_workspace_search(cx);
                     },
+                    cx,
+                ))
+                .child(toggle_chip(
+                    theme,
+                    "替换",
+                    replace.open,
+                    false,
+                    |this, window, cx| this.toggle_workspace_replace(window, cx),
                     cx,
                 ))
                 .child(div().flex_1())
@@ -1945,7 +1963,8 @@ fn workspace_search_view(
                     regex_invalid
                         .then(|| div().text_xs().text_color(rgb(theme.red)).child("正则无效")),
                 ),
-        );
+        )
+        .children(replace.row);
 
     let body: Vec<gpui::AnyElement> = if dir.is_none() {
         vec![

@@ -151,6 +151,13 @@ pub enum EditorEvent {
     SearchQuerySubmitted(String),
     /// 拖入目录：打开为工作区文件夹。
     OpenDirPath(std::path::PathBuf),
+    /// 工作区跨文件替换：把这些文件的内容（LF 换行）写回磁盘。写回之后 app 层调用
+    /// [`BlockPrototype::workspace_replace_written`]，带上同样的查找词与替换词。
+    ReplaceInFiles {
+        query: String,
+        replacement: String,
+        files: Vec<ReplaceFilePlan>,
+    },
     /// 清空最近文件历史（同步清理磁盘持久化）。
     ClearRecents,
     /// 打开文件夹（工作区）。
@@ -428,6 +435,23 @@ pub(super) struct WorkspaceSearchHit {
     pub offset: usize,
 }
 
+/// 跨文件替换中一个文件的新内容（LF 换行）与替换次数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceFilePlan {
+    pub path: PathBuf,
+    pub text: String,
+    pub count: usize,
+    /// 生成方案时文件内容（LF 换行）的字节数；写回前据此确认文件没有被别处改过。
+    pub before: usize,
+}
+
+/// 待确认的工作区跨文件替换方案：确认后当前文档走编辑命令，其余文件由 app 层写回。
+pub(super) struct WorkspaceReplacePlan {
+    pub query: String,
+    pub replacement: String,
+    pub files: Vec<ReplaceFilePlan>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BacklinkHit {
     pub path: PathBuf,
@@ -549,11 +573,15 @@ pub struct BlockPrototype {
     /// 每块的首末行号（与块映射对齐；视口内块定位用）。
     block_spans: Vec<(usize, usize)>,
     /// 行高表签名：任一分量变化即重建。
-    heights_sig: (u64, f32, u64, f32, Option<usize>, bool, u64, u64, u32),
+    heights_sig: (u64, f32, u64, f32, Option<usize>, bool, u64, u64, u32, u64),
     /// 逻辑行视觉行数（wrap 后；编辑日志增量维护，Phase 2-G1）。
+    /// 初值来自字符宽度估算；行进入可视区后由 prepaint 用真实折行数校正。
     visual_counts: Vec<u32>,
     /// 预览面板视觉行数（宽度不同独立维护）。
     preview_counts: Vec<u32>,
+    /// 视觉行数校正代次：真实折行数写回 `visual_counts` / `preview_counts` 后 +1，
+    /// 让两张行高表的脏检测失效并重建。
+    counts_gen: u64,
     /// 视觉行数布局签名（内容宽 + 设置代次；变化 → 全量重算）。
     counts_sig: (f32, u64),
     preview_counts_sig: (f32, u64),
@@ -596,7 +624,7 @@ pub struct BlockPrototype {
     preview_prefix: Vec<f32>,
     preview_total: f32,
     preview_spans: Vec<(usize, usize)>,
-    preview_sig: (u64, f32, u64, f32, u64, u64, u32),
+    preview_sig: (u64, f32, u64, f32, u64, u64, u32, u64),
     /// 点击测试缓存（paint 刷新，鼠标命中直读，不触发 cx.notify）。
     hit_test: RefCell<HitTestCache>,
     /// 预览面板行几何缓存（点击跳转源行用；PreviewPane paint/prepaint 刷新）。
@@ -658,6 +686,16 @@ pub struct BlockPrototype {
     workspace_search_hits: Vec<WorkspaceSearchHit>,
     /// 工作区全局搜索后台代次。
     workspace_search_gen: u64,
+    /// 工作区跨文件替换的替换词输入框。
+    workspace_replace_input: Entity<TextInput>,
+    /// 工作区搜索抽屉里是否展开替换栏。
+    workspace_replace_open: bool,
+    /// 点「全部替换」后生成、等用户确认的替换方案。
+    workspace_replace_plan: Option<WorkspaceReplacePlan>,
+    /// 上一次跨文件替换的结果提示。
+    workspace_replace_note: Option<String>,
+    /// 跨文件替换已在当前文档里完成的 `(文件数, 替换次数)`，等其余文件写回后并入结果提示。
+    workspace_replace_local: (usize, usize),
     /// 当前笔记的反向链接缓存。
     backlinks: Vec<BacklinkHit>,
     /// 反向链接后台扫描代次。
@@ -818,6 +856,8 @@ type CodeRunsKey = (usize, usize, u64, bool);
 #[derive(Debug, Default, Clone, Copy)]
 struct Perf {
     show: bool,
+    /// 编辑区已完成排版的帧序号（自动测量用来确认窗口确实在重绘）。
+    frame: u64,
     layout_us: f64,
     prepaint_us: f64,
     paint_us: f64,
@@ -922,6 +962,7 @@ impl BlockPrototype {
         let replace_input = cx.new(|cx| TextInput::new("替换为…", cx));
         let workspace_filter_input = cx.new(|cx| TextInput::new("筛选工作区文件…", cx));
         let workspace_search_input = cx.new(|cx| TextInput::new("搜索工作区正文…", cx));
+        let workspace_replace_input = cx.new(|cx| TextInput::new("替换为…", cx));
         let tags_filter_input = cx.new(|cx| TextInput::new("过滤标签…", cx));
         let quick_open_input = cx.new(|cx| TextInput::new("输入文件名快速切换…", cx));
         let goto_line_input = cx.new(|cx| TextInput::new("行号（如 42）…", cx));
@@ -950,6 +991,24 @@ impl BlockPrototype {
                 this.trigger_workspace_search(cx);
                 cx.notify();
             },
+        )
+        .detach();
+
+        // 替换词改动后，之前算好的方案作废
+        cx.subscribe(
+            &workspace_replace_input,
+            |this, _, _: &TextInputChanged, cx| {
+                this.workspace_replace_plan = None;
+                this.workspace_replace_note = None;
+                cx.notify();
+            },
+        )
+        .detach();
+
+        // 替换词输入框里按回车等同于点「全部替换」
+        cx.subscribe(
+            &workspace_replace_input,
+            |this, _, _: &TextInputSubmitted, cx| this.plan_workspace_replace(cx),
         )
         .detach();
 
@@ -1021,10 +1080,11 @@ impl BlockPrototype {
             line_heights: Vec::new(),
             line_prefix: vec![0.0],
             block_spans: Vec::new(),
-            heights_sig: (u64::MAX, 0.0, 0, 0.0, None, false, u64::MAX, 0, 0), // 首帧强制重建
+            heights_sig: (u64::MAX, 0.0, 0, 0.0, None, false, u64::MAX, 0, 0, 0), // 首帧强制重建
             total_height: 0.0,
             visual_counts: Vec::new(),
             preview_counts: Vec::new(),
+            counts_gen: 0,
             counts_sig: (0.0, 0),
             preview_counts_sig: (0.0, 0),
             settings_gen: 0,
@@ -1050,7 +1110,7 @@ impl BlockPrototype {
             preview_prefix: vec![0.0],
             preview_total: 0.0,
             preview_spans: Vec::new(),
-            preview_sig: (u64::MAX, 0.0, 0, 0.0, u64::MAX, 0, 0),
+            preview_sig: (u64::MAX, 0.0, 0, 0.0, u64::MAX, 0, 0, 0),
             hit_test: RefCell::new(HitTestCache::default()),
             preview_hit_test: RefCell::new(PreviewHitTestCache::default()),
             sidebar_open: true,
@@ -1082,6 +1142,11 @@ impl BlockPrototype {
             tag_index_gen: 0,
             workspace_search_hits: Vec::new(),
             workspace_search_gen: 0,
+            workspace_replace_input,
+            workspace_replace_open: false,
+            workspace_replace_plan: None,
+            workspace_replace_note: None,
+            workspace_replace_local: (0, 0),
             backlinks: Vec::new(),
             backlinks_gen: 0,
             collapsed_outline_headings: HashSet::new(),
@@ -1273,8 +1338,8 @@ impl BlockPrototype {
         self.image_loading.borrow_mut().clear();
         self.image_version += 1;
         self.fold_version += 1;
-        self.heights_sig = (u64::MAX, 0.0, 0, 0.0, None, false, u64::MAX, 0, 0);
-        self.preview_sig = (u64::MAX, 0.0, 0, 0.0, u64::MAX, 0, 0);
+        self.heights_sig = (u64::MAX, 0.0, 0, 0.0, None, false, u64::MAX, 0, 0, 0);
+        self.preview_sig = (u64::MAX, 0.0, 0, 0.0, u64::MAX, 0, 0, 0);
         self.visual_counts.clear();
         self.preview_counts.clear();
         self.counts_sig = (0.0, self.settings_gen);
@@ -1478,6 +1543,7 @@ impl BlockPrototype {
             self.settings_gen,
             self.fold_version,
             math_fg,
+            self.counts_gen,
         );
         if sig == self.heights_sig && self.line_heights.len() == self.doc.line_count() {
             return;
@@ -1523,6 +1589,7 @@ impl BlockPrototype {
             self.settings_gen,
             self.fold_version,
             math_fg,
+            self.counts_gen,
         );
         if sig == self.preview_sig && self.preview_heights.len() == self.doc.line_count() {
             return;
@@ -1642,6 +1709,20 @@ impl BlockPrototype {
         self.set_note(Some("已从磁盘重新加载".into()), cx);
     }
 
+    /// 最近一帧的序号与三段耗时：`(帧序号, request_layout, prepaint, paint)`，
+    /// 耗时单位为微秒。供自动测量（`NMD_PERF_PROBE`）读取，正常使用不受影响。
+    pub fn perf_frame(&self) -> (u64, f64, f64, f64) {
+        let perf = self.perf.get();
+        (perf.frame, perf.layout_us, perf.prepaint_us, perf.paint_us)
+    }
+
+    /// 把编辑区滚动到纵向偏移 `y`（内容坐标，像素）并请求重绘。供自动测量使用。
+    pub fn scroll_editor_to(&mut self, y: f32, cx: &mut Context<Self>) {
+        self.scroll_handle
+            .set_offset(point(px(0.), px(-y.max(0.0))));
+        cx.notify();
+    }
+
     pub fn set_note(&mut self, note: Option<String>, cx: &mut Context<Self>) {
         self.note = note.clone();
         self.note_gen = self.note_gen.wrapping_add(1);
@@ -1705,6 +1786,8 @@ impl BlockPrototype {
         self.workspace_filter_input
             .update(cx, |i, cx| i.set_theme(theme, cx));
         self.workspace_search_input
+            .update(cx, |i, cx| i.set_theme(theme, cx));
+        self.workspace_replace_input
             .update(cx, |i, cx| i.set_theme(theme, cx));
         self.rename_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.quick_open_input
@@ -1783,6 +1866,7 @@ mod render_helpers;
 mod search_ui;
 mod tabs_workspace;
 mod view;
+mod workspace_replace;
 
 pub use editor_element::block_vertical_margins;
 #[cfg(test)]
@@ -1790,7 +1874,8 @@ use editor_element::line_visual_count;
 use editor_element::{
     BlocksElement, PreparedTableCell, RenderedBlock, RenderedRowInfo, TableRowPaint,
     build_rendered_block, decode_image_bytes, end_visible_line, first_visible_line,
-    fold_hidden_lines, line_visual_count_with_code_wrap, rebuild_heights,
+    fold_hidden_lines, line_visual_count_with_code_wrap, rebuild_heights, row_count_drives_height,
+    wrapped_row_count,
 };
 use layout::{
     block_indent, extract_math_formula, footnote_number_for, image_block_display_height,
@@ -1804,19 +1889,19 @@ use palette::{
     render_wiki_menu, slash_snippet,
 };
 pub use panels::scan_markdown_files;
-use panels::{search_bar, sidebar_drawer, tabs_bar};
+use panels::{WorkspaceReplaceControls, search_bar, sidebar_drawer, tabs_bar};
 use preview::{PreviewPane, resolve_image_url, split_table_cells, table_alignments};
 use render_helpers::{
     CodeCopyBadge, FootnoteBackHitBox, FootnoteHitBox, ImageHitBox, MathHitBox, MathPreviewCard,
     PaintedImage, apply_mark_underline, block_font_size, build_code_block_card,
-    build_math_block_card, build_math_preview_card, build_quote_card, build_thematic_break_quads,
-    cached_table_layout, caret_color_for_offset, centered_band_for_glyphs, centered_line_band,
-    ensure_italic_fallback, hidden_line_entry, highlight_code_block, line_visual, math_cache_key,
-    math_font_tenths, paint_clipped_entry, paint_clipped_entry_opt, paint_code_copy_badge,
-    paint_code_copy_badge_with_lang, paint_images, paint_math_preview_card, paint_table_row,
-    paint_task_checkmarks, place_footnote_refs, place_inline_images, place_inline_math_images,
-    prepaint_image_block, prepaint_math_block_line, prepaint_table_row,
-    prepare_rendered_line_with_inline_math, runs_from_spans, shape_ghost_line,
+    build_math_block_card, build_math_preview_card, build_quote_card_for_block,
+    build_thematic_break_quads, cached_table_layout, caret_color_for_offset,
+    centered_band_for_glyphs, centered_line_band, ensure_italic_fallback, hidden_line_entry,
+    highlight_code_block, line_visual, math_cache_key, math_font_tenths, paint_clipped_entry,
+    paint_clipped_entry_opt, paint_code_copy_badge, paint_code_copy_badge_with_lang, paint_images,
+    paint_math_preview_card, paint_table_row, paint_task_checkmarks, place_footnote_refs,
+    place_inline_images, place_inline_math_images, prepaint_image_block, prepaint_math_block_line,
+    prepaint_table_row, prepare_rendered_line_with_inline_math, runs_from_spans, shape_ghost_line,
     spawn_image_requests, spawn_math_requests, store_code_cache_updates, theme_of_window,
 };
 

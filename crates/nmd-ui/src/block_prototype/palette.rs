@@ -98,7 +98,8 @@ pub(super) const SLASH_ITEMS: &[SlashItem] = &[
     },
     SlashItem {
         id: "image",
-        icon: "🖼",
+        // 用几何符号而不是表情：彩色表情字形在当前渲染栈下显示为空白
+        icon: "▣",
         title: "图片",
         subtitle: "![alt](path) 插入图片",
         keywords: "image picture tupian photo",

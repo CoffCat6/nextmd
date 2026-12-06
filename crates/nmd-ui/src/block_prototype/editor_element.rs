@@ -92,7 +92,33 @@ pub fn block_vertical_margins(kind: &BlockKind) -> (f32, f32) {
     }
 }
 
+/// 一行排版结果实际占用的视觉行数（折行边界数 + 1）。
+pub(super) fn wrapped_row_count(wrapped: &WrappedLine) -> u32 {
+    (wrapped.wrap_boundaries().len() + 1) as u32
+}
+
+/// 该行的行高是否由「视觉行数 × 行距」推导——只有这类行才能用真实折行数校正行高表。
+///
+/// `at_block_edge`：该行是所在块的首行或末行。表格（渲染态）的行高来自列宽协商，
+/// 非活动代码块的首尾行是标题栏 / 被隐藏的围栏，这些行的高度另有来源，
+/// 若也按折行数校正会与绘制规则互相矛盾。
+pub(super) fn row_count_drives_height(
+    kind: Option<&BlockKind>,
+    all_source: bool,
+    at_block_edge: bool,
+) -> bool {
+    match kind {
+        None => true,
+        Some(BlockKind::Table { .. }) => all_source,
+        Some(BlockKind::CodeBlock { .. }) => all_source || !at_block_edge,
+        _ => true,
+    }
+}
+
 /// 单个逻辑行的视觉行数（快速几何近似；wrap 宽 = 内容宽 - 缩进）。
+/// 结果只是行高表的**初始值**：行进入可视区后会用真实排版行数校正
+/// （见 `prepaint` 的 `row_fixes`），所以估偏只影响未显示区域的滚动坐标，
+/// 不会造成重叠。
 /// 代码块不换行（恒 1，与 Typora 一致）；空行 1。
 #[cfg(test)]
 pub(super) fn line_visual_count(
@@ -194,6 +220,23 @@ pub(super) fn fold_hidden_lines(
         }
     }
     hidden
+}
+
+/// 渲染态下 Setext 标题的底线行（`===` / `---`）是否只作为标记被隐藏。
+///
+/// 非活动块且块内不止一行时成立：此时底线行不绘制任何内容，行高表也必须让它
+/// 不占高度，否则标题与后文之间会多出一整行空白。
+pub(super) fn hidden_setext_underline(
+    kind: &BlockKind,
+    first_line: usize,
+    last_line: usize,
+    hide_markers: bool,
+    is_active: bool,
+) -> bool {
+    hide_markers
+        && !is_active
+        && last_line > first_line
+        && matches!(kind, BlockKind::Heading { .. })
 }
 
 /// 行高表：行高、前缀和、每块行跨、总高（编辑/字号/图片/宽度变化时重建）。
@@ -339,16 +382,35 @@ pub(super) fn rebuild_heights(
             }
         }
 
+        if hidden_setext_underline(
+            &block.kind,
+            first_line,
+            last_line,
+            hide_code_fences,
+            active_block == Some(index),
+        ) {
+            // 底线行零高，下外边距并入标题文字行
+            heights[first_line] = counts.get(first_line).copied().unwrap_or(1) as f32 * pitch
+                + top_margin
+                + bottom_margin;
+            for line in first_line + 1..=last_line {
+                heights[line] = 0.0;
+            }
+            continue;
+        }
+
         if let BlockKind::Image { alt, url, size } = &block.kind {
             let key = resolve_image_url(url, doc_dir);
-            let h = image_cache.get(&key).and_then(|c| c.as_ref()).map_or(
-                font * lh_scale,
-                |(_, w, h)| {
+            // 已解码：缩放后的显示高 + 图题高。未解码或加载失败：占位文本可能折成
+            // 多行，按视觉行数预留（固定按一行预留会让占位文字压到下一块上）。
+            let h = match image_cache.get(&key).and_then(|c| c.as_ref()) {
+                Some((_, w, h)) => {
                     let (disp_h, caption_h) =
                         image_block_display_height(*w, *h, avail_width, alt, *size);
                     disp_h + caption_h
-                },
-            );
+                }
+                None => counts.get(first_line).copied().unwrap_or(1) as f32 * pitch,
+            };
             if first_line == last_line {
                 heights[first_line] = h + top_margin + bottom_margin;
             } else {
@@ -742,32 +804,9 @@ impl Element for BlocksElement {
         }
 
         // ---- 主借用段：全程只读视图（不再 clone Document/渲染缓存） ----
-        let (
-            entries,
-            underlays,
-            overlays,
-            table_rows,
-            images,
-            task_boxes,
-            table_cells,
-            code_badges,
-            image_boxes,
-            math_boxes,
-            footnote_boxes,
-            footnote_back_boxes,
-            line_numbers,
-            math_preview,
-            ghost_lines,
-            base_line,
-            visible_lines,
-            total_lines,
-            rendered_updates,
-            code_updates,
-            image_requests,
-            math_requests,
-            viewport_h,
-            table_anchor,
-        ) = {
+        // 包成可重复执行的闭包：行高表依据的视觉行数只是估算值，若与本帧真实
+        // 折行数不符，需要写回校正后立即重排一次，本帧才不会按错误几何绘制。
+        let layout_pass = |window: &mut Window, cx: &mut App| {
             let view = self.view.read(cx);
             let doc = &view.doc;
             // 文档级定义索引（参考式链接 / 脚注）：同代次内复用同一份快照
@@ -796,6 +835,7 @@ impl Element for BlocksElement {
             let heights = &view.line_heights;
             let prefix = &view.line_prefix;
             let spans = &view.block_spans;
+            let counts = &view.visual_counts;
             let active_block = doc.block_at(sel.head.min(doc.len_bytes()));
             let selection = sel.range();
             // 活动块的源码辅助跨度（按 block revision + 起止缓存，光标移动零重解析）
@@ -1794,9 +1834,20 @@ impl Element for BlocksElement {
                 let block = doc.block(index);
                 let (top_margin, bottom_margin) = block_vertical_margins(&block.kind);
                 let top = bounds.origin.y + px(prefix[first_line_of_block] + top_margin * 0.3);
+                // 渲染态 Setext 标题的底线行零高：装饰线与强调条以标题文字行为底边
+                let last_shown_line = if hidden_setext_underline(
+                    &block.kind,
+                    first_line_of_block,
+                    last_line_of_block,
+                    !all_source,
+                    Some(index) == active_block,
+                ) {
+                    first_line_of_block
+                } else {
+                    last_line_of_block
+                };
                 let bottom = bounds.origin.y
-                    + px(prefix[last_line_of_block] + heights[last_line_of_block]
-                        - bottom_margin * 0.3);
+                    + px(prefix[last_shown_line] + heights[last_shown_line] - bottom_margin * 0.3);
                 match &block.kind {
                     BlockKind::CodeBlock { info } => {
                         let (card_bounds, hdr_h) = build_code_block_card(
@@ -1830,18 +1881,19 @@ impl Element for BlocksElement {
                             &mut overlays,
                         );
                     }
-                    BlockKind::Quote => {
-                        let block_text = doc.block_text(index);
-                        build_quote_card(
-                            bounds,
-                            (top, bottom),
-                            &block_text,
-                            &theme,
-                            dark,
-                            &mut underlays,
-                            &mut overlays,
-                        );
-                    }
+                    BlockKind::Quote => build_quote_card_for_block(
+                        bounds,
+                        (top, bottom),
+                        doc,
+                        index,
+                        prefix,
+                        heights,
+                        (first_line_of_block, last_line_of_block),
+                        &theme,
+                        dark,
+                        &mut underlays,
+                        &mut overlays,
+                    ),
                     BlockKind::Heading { level } if *level <= 2 => {
                         overlays.push(fill(
                             Bounds::new(
@@ -2256,6 +2308,30 @@ impl Element for BlocksElement {
             };
 
             let visible_lines = entries.iter().filter(|e| e.height > px(0.)).count();
+
+            // ---- 行高校正：行高由「视觉行数 × 行距」推导的行，真实折行数必须与
+            //      行高表依据的行数一致，否则多出的文字会压到下一行或下一个块上 ----
+            let mut row_fixes: Vec<(usize, u32)> = Vec::new();
+            for (i, entry) in entries.iter().enumerate() {
+                let Some(wrapped) = entry.wrapped.as_ref() else {
+                    continue;
+                };
+                let line = first_line + i;
+                let at_block_edge = entry.kind.is_some()
+                    && doc.block_at(doc.line_start(line)).is_some_and(|index| {
+                        let b = doc.block(index);
+                        line == doc.line_of(b.start)
+                            || line == doc.line_of(b.end.saturating_sub(1).max(b.start))
+                    });
+                if !row_count_drives_height(entry.kind.as_ref(), all_source, at_block_edge) {
+                    continue;
+                }
+                let real = wrapped_row_count(wrapped);
+                if counts.get(line) != Some(&real) {
+                    row_fixes.push((line, real));
+                }
+            }
+
             (
                 entries,
                 underlays,
@@ -2281,7 +2357,61 @@ impl Element for BlocksElement {
                 math_requests,
                 viewport_h,
                 table_anchor,
+                row_fixes,
             )
+        };
+
+        // 估算行数与真实折行数不符：写回真实行数并重建行高表，随后重排一次，使本帧
+        // 直接按校正后的几何绘制。重排后可视范围边缘可能新进入需要校正的行，
+        // 这部分留到下一帧处理——每帧最多排版两遍。
+        let mut pass = 0u8;
+        let (
+            entries,
+            underlays,
+            overlays,
+            table_rows,
+            images,
+            task_boxes,
+            table_cells,
+            code_badges,
+            image_boxes,
+            math_boxes,
+            footnote_boxes,
+            footnote_back_boxes,
+            line_numbers,
+            math_preview,
+            ghost_lines,
+            base_line,
+            visible_lines,
+            total_lines,
+            rendered_updates,
+            code_updates,
+            image_requests,
+            math_requests,
+            viewport_h,
+            table_anchor,
+            _,
+        ) = loop {
+            pass += 1;
+            let mut out = layout_pass(window, cx);
+            let fixes = std::mem::take(&mut out.24);
+            if fixes.is_empty() {
+                break out;
+            }
+            let last_pass = pass >= 2;
+            self.view.update(cx, |view, cx| {
+                for (line, rows) in fixes {
+                    if let Some(count) = view.visual_counts.get_mut(line) {
+                        *count = rows;
+                    }
+                }
+                view.counts_gen += 1;
+                view.sync_heights(f32::from(base_size), theme.fg);
+                cx.notify();
+            });
+            if last_pass {
+                break out;
+            }
         };
 
         // ---- 写回段：借用已释放 ----
@@ -2310,6 +2440,7 @@ impl Element for BlocksElement {
             // 代码高亮缓存回填（粗粒度 GC 防无界增长）
             store_code_cache_updates(view, code_updates);
             let mut perf = view.perf.get();
+            perf.frame = perf.frame.wrapping_add(1);
             perf.prepaint_us = prepaint_us;
             perf.prepaint_ema_us = perf.prepaint_ema_us * 0.9 + prepaint_us * 0.1;
             perf.visible_lines = visible_lines;
@@ -2502,5 +2633,113 @@ impl Element for BlocksElement {
             perf.paint_us = paint_us;
             view.perf.set(perf);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: f32 = 18.0;
+
+    fn heights_for(
+        doc: &Document,
+        counts: &[u32],
+        active_block: Option<usize>,
+        hide_markers: bool,
+    ) -> HeightTable {
+        rebuild_heights(
+            doc,
+            counts,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            BASE,
+            800.0,
+            active_block,
+            hide_markers,
+            1.45,
+            &HashSet::new(),
+            0,
+        )
+    }
+
+    fn pitch(kind: &BlockKind) -> f32 {
+        f32::from(block_font_size(kind, px(BASE))) * 1.45 + LINE_GAP
+    }
+
+    #[test]
+    fn row_count_drives_height_excludes_rows_sized_by_other_rules() {
+        // 表格行高来自列宽协商；源码 / 预览模式下表格按普通源码行排版
+        let table = BlockKind::Table {
+            alignments: Vec::new(),
+        };
+        assert!(!row_count_drives_height(Some(&table), false, false));
+        assert!(row_count_drives_height(Some(&table), true, false));
+
+        // 非活动代码块的首尾行是标题栏 / 隐藏围栏，内部行才按折行数计
+        let code = BlockKind::CodeBlock { info: None };
+        assert!(!row_count_drives_height(Some(&code), false, true));
+        assert!(row_count_drives_height(Some(&code), false, false));
+        assert!(row_count_drives_height(Some(&code), true, true));
+
+        // 其余块与块间空行都按折行数计
+        assert!(row_count_drives_height(
+            Some(&BlockKind::Paragraph),
+            false,
+            true
+        ));
+        assert!(row_count_drives_height(None, false, false));
+    }
+
+    #[test]
+    fn setext_underline_is_hidden_only_in_rendered_state() {
+        let heading = BlockKind::Heading { level: 1 };
+        assert!(hidden_setext_underline(&heading, 0, 1, true, false));
+        // 源码 / 预览模式、活动块、单行标题（ATX）都不隐藏
+        assert!(!hidden_setext_underline(&heading, 0, 1, false, false));
+        assert!(!hidden_setext_underline(&heading, 0, 1, true, true));
+        assert!(!hidden_setext_underline(&heading, 0, 0, true, false));
+        assert!(!hidden_setext_underline(
+            &BlockKind::Paragraph,
+            0,
+            1,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn rebuild_heights_drops_hidden_setext_underline_row() {
+        let doc = Document::from_markdown("标题\n=====\n\n正文");
+        assert_eq!(doc.line_count(), 4);
+        let heading = BlockKind::Heading { level: 1 };
+        let counts = vec![1; doc.line_count()];
+        let (top, bottom) = block_vertical_margins(&heading);
+
+        // 渲染态：底线行不绘制，也不占高度；下外边距并入标题文字行
+        let rendered = heights_for(&doc, &counts, None, true);
+        assert_eq!(rendered.heights[1], 0.0);
+        assert!((rendered.heights[0] - (pitch(&heading) + top + bottom)).abs() < 1e-3);
+
+        // 光标进入该块后按源码显示，底线行恢复正常行高
+        let source = heights_for(&doc, &counts, Some(0), true);
+        assert!(source.heights[1] > 0.0);
+    }
+
+    #[test]
+    fn rebuild_heights_reserves_wrapped_rows_for_image_placeholder() {
+        let doc = Document::from_markdown("![图](missing.png)\n\n后文");
+        let image = BlockKind::Image {
+            alt: "图".into(),
+            url: "missing.png".into(),
+            size: None,
+        };
+        let (top, bottom) = block_vertical_margins(&image);
+
+        // 图片未加载 / 加载失败：占位文字折成几行就预留几行
+        let counts = vec![3, 1, 1];
+        let table = heights_for(&doc, &counts, None, true);
+        assert!((table.heights[0] - (3.0 * pitch(&image) + top + bottom)).abs() < 1e-3);
     }
 }

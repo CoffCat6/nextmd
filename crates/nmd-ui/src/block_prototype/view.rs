@@ -730,6 +730,121 @@ impl BlockPrototype {
         })
     }
 
+    /// 工作区搜索抽屉的替换栏：替换词输入框与「全部替换」，有待确认的方案时显示
+    /// 影响范围与确认按钮，执行后显示结果。
+    fn workspace_replace_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        /// 抽屉里的小按钮；不可用时变暗且不响应点击。
+        fn button(
+            theme: &Theme,
+            label: &'static str,
+            primary: bool,
+            enabled: bool,
+            on_click: impl Fn(&mut BlockPrototype, &mut Window, &mut Context<BlockPrototype>) + 'static,
+            cx: &mut Context<BlockPrototype>,
+        ) -> AnyElement {
+            div()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_xs()
+                .bg(rgb(match (primary, enabled) {
+                    (true, true) => theme.blue,
+                    (false, true) => theme.body_bg,
+                    (_, false) => theme.overlay,
+                }))
+                .text_color(rgb(if primary && enabled {
+                    0xffffff
+                } else {
+                    theme.muted
+                }))
+                .when(enabled, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(|style| {
+                            if primary {
+                                style
+                            } else {
+                                style.text_color(rgb(theme.fg))
+                            }
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
+                        )
+                })
+                .child(label)
+                .into_any_element()
+        }
+
+        let ready = self.workspace_replace_terms(cx).is_some();
+        let mut rows = vec![
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(self.workspace_replace_input.clone())
+                .child(button(
+                    theme,
+                    "全部替换",
+                    true,
+                    ready,
+                    |this, _, cx| this.plan_workspace_replace(cx),
+                    cx,
+                ))
+                .into_any_element(),
+        ];
+        if let Some(plan) = &self.workspace_replace_plan {
+            let count: usize = plan.files.iter().map(|file| file.count).sum();
+            rows.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(rgb(theme.fg))
+                    .child(format!(
+                        "将在 {} 个文件中替换 {} 处",
+                        plan.files.len(),
+                        count
+                    ))
+                    .child(div().flex_1())
+                    .child(button(
+                        theme,
+                        "取消",
+                        false,
+                        true,
+                        |this, _, cx| this.cancel_workspace_replace(cx),
+                        cx,
+                    ))
+                    .child(button(
+                        theme,
+                        "确认",
+                        true,
+                        true,
+                        |this, _, cx| this.confirm_workspace_replace(cx),
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        } else if let Some(note) = &self.workspace_replace_note {
+            rows.push(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme.muted))
+                    .child(note.clone())
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(rows)
+            .into_any_element()
+    }
+
     /// 中部工作区（侧边栏抽屉 + 编辑/预览双栏）。
     fn render_workspace(
         &self,
@@ -771,6 +886,12 @@ impl BlockPrototype {
                     &self.rename_input,
                     &self.sidebar_scroll_handle,
                     &self.sidebar_scrollbar,
+                    WorkspaceReplaceControls {
+                        open: self.workspace_replace_open,
+                        row: (self.sidebar_tab == SidebarTab::Search
+                            && self.workspace_replace_open)
+                            .then(|| self.workspace_replace_row(theme, cx)),
+                    },
                     cx,
                 )
             }))

@@ -265,6 +265,48 @@ fn apply_scope(matches: &mut Vec<Range<usize>>, scope: Option<Range<usize>>) {
     matches.retain(|r| r.start >= scope.start && r.end <= scope.end);
 }
 
+/// 纯文本版全部替换：按 [`find_all_in_text`] 的匹配逐个替换，返回新文本与替换次数；
+/// 没有匹配（或正则无效）时返回 `None`。
+///
+/// 替换文本的定稿与文档内的「全部替换」同一套规则（正则捕获组展开、保留大小写）。
+/// 工作区跨文件替换用它处理没有 `Document` 的文件。
+pub fn replace_all_in_text(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    opts: &SearchOptions,
+) -> Option<(String, usize)> {
+    let matches = find_all_in_text(text, query, opts);
+    if matches.is_empty() {
+        return None;
+    }
+    let re = opts
+        .use_regex
+        .then(|| {
+            RegexBuilder::new(query)
+                .case_insensitive(!opts.case_sensitive)
+                .build()
+                .ok()
+        })
+        .flatten();
+    let mut out = String::with_capacity(text.len());
+    let mut copied_up_to = 0;
+    for range in &matches {
+        out.push_str(&text[copied_up_to..range.start]);
+        out.push_str(&finalize_replacement(
+            re.as_ref(),
+            opts.clone(),
+            &text[range.clone()],
+            text,
+            range.start,
+            replacement,
+        ));
+        copied_up_to = range.end;
+    }
+    out.push_str(&text[copied_up_to..]);
+    Some((out, matches.len()))
+}
+
 /// 下一个匹配：起点 ≥ offset 的第一个；到文末环绕开头。
 /// （导航 UI 把选区设为匹配区间，光标 head=匹配尾，天然跳到下一个。）
 pub fn find_next(doc: &Document, offset: usize, query: &str) -> Option<Range<usize>> {
@@ -588,6 +630,79 @@ mod tests {
         assert_eq!(find_prev(&doc, 2, "ab"), Some(0..2));
         assert_eq!(find_prev(&doc, 0, "ab"), Some(6..8)); // 环绕
         assert_eq!(find_next(&doc, 0, "zz"), None);
+    }
+
+    #[test]
+    fn replace_all_in_text_matches_document_replace() {
+        let text = "- 甲\n- 甲乙\n正文 甲甲";
+        let plain = SearchOptions::default();
+        assert_eq!(
+            replace_all_in_text(text, "甲", "丙", &plain),
+            Some(("- 丙\n- 丙乙\n正文 丙丙".to_string(), 4))
+        );
+        assert_eq!(replace_all_in_text(text, "丙", "丁", &plain), None);
+        assert_eq!(replace_all_in_text("", "甲", "丙", &plain), None);
+        // 大小写、全词、正则捕获组与文档内替换同一语义
+        for (query, replacement, opts) in [
+            (
+                "AB",
+                "x",
+                SearchOptions {
+                    case_sensitive: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                "甲",
+                "x",
+                SearchOptions {
+                    whole_word: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "(甲)(乙)",
+                "$2$1",
+                SearchOptions {
+                    use_regex: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "甲+",
+                "<$0>",
+                SearchOptions {
+                    use_regex: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "(",
+                "x",
+                SearchOptions {
+                    use_regex: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut doc = Document::from_markdown(text);
+            let mut sel = Selection::collapsed(0);
+            let mut history = History::new();
+            let count = replace_all_with_search(
+                &mut doc,
+                &mut sel,
+                &mut history,
+                query,
+                replacement,
+                opts.clone(),
+                t(0),
+            );
+            assert_eq!(
+                replace_all_in_text(text, query, replacement, &opts),
+                (count > 0).then(|| (doc.to_markdown(), count)),
+                "{query:?}"
+            );
+        }
     }
 
     #[test]

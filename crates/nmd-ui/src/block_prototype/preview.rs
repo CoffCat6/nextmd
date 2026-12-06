@@ -116,20 +116,9 @@ impl Element for PreviewPane {
             }
         }
 
-        let (
-            entries,
-            underlays,
-            overlays,
-            table_rows,
-            images,
-            checked_task_boxes,
-            code_badges,
-            base_line,
-            rendered_updates,
-            code_updates,
-            image_requests,
-            math_requests,
-        ) = {
+        // 包成可重复执行的闭包：预览行高表依据的视觉行数只是估算值，若与本帧真实
+        // 折行数不符，需要写回校正后立即重排一次（与主编辑区同一机制）。
+        let layout_pass = |window: &mut Window, cx: &mut App| {
             let view = self.view.read(cx);
             let doc = &view.doc;
             // 文档级定义索引（参考式链接 / 脚注），与编辑器面板同一份快照
@@ -149,6 +138,7 @@ impl Element for PreviewPane {
             let code_cache = view.code_runs_cache.borrow();
             let heights = &view.preview_heights;
             let prefix = &view.preview_prefix;
+            let counts = &view.preview_counts;
 
             let mut rendered_updates: Vec<(usize, RenderedEntry)> = Vec::new();
             let mut code_updates: Vec<(CodeRunsKey, Vec<Vec<TextRun>>)> = Vec::new();
@@ -679,18 +669,19 @@ impl Element for PreviewPane {
                             &mut overlays,
                         );
                     }
-                    BlockKind::Quote => {
-                        let block_text = doc.block_text(index);
-                        build_quote_card(
-                            bounds,
-                            (top, bottom),
-                            &block_text,
-                            &theme,
-                            dark,
-                            &mut underlays,
-                            &mut overlays,
-                        );
-                    }
+                    BlockKind::Quote => build_quote_card_for_block(
+                        bounds,
+                        (top, bottom),
+                        doc,
+                        index,
+                        prefix,
+                        heights,
+                        (first_line_of_block, last_line_of_block),
+                        &theme,
+                        dark,
+                        &mut underlays,
+                        &mut overlays,
+                    ),
                     BlockKind::Heading { level } if *level <= 2 => {
                         overlays.push(fill(
                             Bounds::new(
@@ -714,6 +705,29 @@ impl Element for PreviewPane {
                 code_updates.push(pending);
             }
 
+            // ---- 行高校正：行高由「视觉行数 × 行距」推导的行，真实折行数必须与
+            //      行高表依据的行数一致（预览栏没有活动块，全部按渲染态判定） ----
+            let mut row_fixes: Vec<(usize, u32)> = Vec::new();
+            for (i, entry) in entries.iter().enumerate() {
+                let Some(wrapped) = entry.wrapped.as_ref() else {
+                    continue;
+                };
+                let line = first_line + i;
+                let at_block_edge = entry.kind.is_some()
+                    && doc.block_at(doc.line_start(line)).is_some_and(|index| {
+                        let b = doc.block(index);
+                        line == doc.line_of(b.start)
+                            || line == doc.line_of(b.end.saturating_sub(1).max(b.start))
+                    });
+                if !row_count_drives_height(entry.kind.as_ref(), false, at_block_edge) {
+                    continue;
+                }
+                let real = wrapped_row_count(wrapped);
+                if counts.get(line) != Some(&real) {
+                    row_fixes.push((line, real));
+                }
+            }
+
             (
                 entries,
                 underlays,
@@ -727,7 +741,47 @@ impl Element for PreviewPane {
                 code_updates,
                 image_requests,
                 math_requests,
+                row_fixes,
             )
+        };
+
+        // 估算行数与真实折行数不符：写回并重建预览行高表，随后重排一次（每帧最多两遍）
+        let mut pass = 0u8;
+        let (
+            entries,
+            underlays,
+            overlays,
+            table_rows,
+            images,
+            checked_task_boxes,
+            code_badges,
+            base_line,
+            rendered_updates,
+            code_updates,
+            image_requests,
+            math_requests,
+            _,
+        ) = loop {
+            pass += 1;
+            let mut out = layout_pass(window, cx);
+            let fixes = std::mem::take(&mut out.12);
+            if fixes.is_empty() {
+                break out;
+            }
+            let last_pass = pass >= 2;
+            self.view.update(cx, |view, cx| {
+                for (line, rows) in fixes {
+                    if let Some(count) = view.preview_counts.get_mut(line) {
+                        *count = rows;
+                    }
+                }
+                view.counts_gen += 1;
+                view.sync_preview_heights(view.settings.base_font_size, width, theme.fg);
+                cx.notify();
+            });
+            if last_pass {
+                break out;
+            }
         };
 
         // 写回：渲染/高亮缓存 + 预览行几何 + 图片异步解码（RefCell 写入，无 cx.notify）

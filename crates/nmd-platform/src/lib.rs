@@ -248,6 +248,108 @@ pub fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// 剪贴板富文本（粘贴网页内容转 Markdown）
+// ---------------------------------------------------------------------------
+
+/// 读取剪贴板 HTML 的最长等待时间。剪贴板的持有者可能响应很慢，
+/// 粘贴在界面线程上执行，不能无限期等待。
+const CLIPBOARD_HTML_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+/// 剪贴板 HTML 的读取上限，防止异常巨大的内容占满内存。
+const CLIPBOARD_HTML_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// 系统剪贴板里的 HTML（从网页、Word、VS Code 等复制的内容通常在纯文本之外还附带一份）。
+///
+/// GPUI 的剪贴板接口只提供纯文本与图片，富文本要借助系统工具读取：
+/// Wayland 用 `wl-paste`，X11 用 `xclip`，两者都不会随应用分发。
+/// 工具缺失、剪贴板里没有 HTML、读取失败、超时或内容超限时返回 `None`，
+/// 调用方回退到纯文本。macOS / Windows 暂未实现，同样返回 `None`。
+pub fn read_clipboard_html() -> Option<String> {
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if is_wayland_session() {
+            read_clipboard_html_wayland()
+        } else {
+            capture_stdout(std::process::Command::new("xclip").args([
+                "-selection",
+                "clipboard",
+                "-t",
+                "text/html",
+                "-o",
+            ]))
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// 是否运行在 Wayland 会话下（与 GPUI 选择后端的条件一致）。
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn is_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+}
+
+/// Wayland：先列出剪贴板提供的类型（可能带 `;charset=utf-8` 后缀），再按原名读取。
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn read_clipboard_html_wayland() -> Option<String> {
+    let types = capture_stdout(std::process::Command::new("wl-paste").arg("--list-types"))?;
+    let html_type = types
+        .lines()
+        .map(str::trim)
+        .find(|mime| mime.to_ascii_lowercase().starts_with("text/html"))?;
+    capture_stdout(std::process::Command::new("wl-paste").args([
+        "--no-newline",
+        "--type",
+        html_type,
+    ]))
+}
+
+/// 运行命令并把标准输出读成 UTF-8 文本（无效字节替换为 U+FFFD）。
+///
+/// 输出在另一个线程里读取，主线程最多等待 [`CLIPBOARD_HTML_TIMEOUT`]，超时即终止命令；
+/// 输出超过 [`CLIPBOARD_HTML_LIMIT`] 的部分丢弃。命令不存在或非零退出时返回 `None`。
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn capture_stdout(command: &mut std::process::Command) -> Option<String> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // 管道容量有限，必须边运行边读，否则命令会阻塞在写输出上
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut limited = std::io::Read::take(&mut stdout, CLIPBOARD_HTML_LIMIT);
+        std::io::Read::read_to_end(&mut limited, &mut bytes).ok()?;
+        Some(bytes)
+    });
+    let deadline = std::time::Instant::now() + CLIPBOARD_HTML_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Err(_) => break None,
+        }
+    };
+    let output = reader.join().ok().flatten();
+    // 进程被终止时读到的可能只是半截内容
+    if status?.success() {
+        Some(String::from_utf8_lossy(&output?).into_owned())
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
 
@@ -319,6 +421,33 @@ mod tests {
             std::env::remove_var("XDG_DATA_HOME");
             std::env::remove_var("XDG_CACHE_HOME");
         }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn capture_stdout_reads_output_and_fails_cleanly() {
+        let run =
+            |script: &str| capture_stdout(std::process::Command::new("sh").args(["-c", script]));
+        assert_eq!(run("printf 'a\\nb'").as_deref(), Some("a\nb"));
+        // 非零退出、读不到输出（命令不存在）都返回 None
+        assert_eq!(run("exit 3"), None);
+        assert_eq!(
+            capture_stdout(&mut std::process::Command::new("nextmd-missing-command")),
+            None
+        );
+        // 无效的 UTF-8 被替换而不是报错
+        assert_eq!(run("printf '\\377'").as_deref(), Some("\u{fffd}"));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn capture_stdout_gives_up_on_hanging_command() {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            capture_stdout(std::process::Command::new("sleep").arg("30")),
+            None
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
