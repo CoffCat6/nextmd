@@ -860,6 +860,133 @@ fn code_block_line_numbers_shift_the_text_and_wrap_by_default(cx: &mut TestAppCo
     assert_eq!(measure(cx).1, Some(0), "关闭自动换行后长行应不折行");
 }
 
+#[gpui::test]
+fn image_handle_drag_rewrites_the_size_annotation(cx: &mut TestAppContext) {
+    let ws = TempWorkspace::new("resize");
+    // 一张 200x100 的小图
+    let img = ws.0.join("pic.png");
+    image::RgbaImage::from_pixel(200, 100, image::Rgba([10, 120, 200, 255]))
+        .save(&img)
+        .unwrap();
+    // 图片后面跟一段正文：光标落在正文里，图片块才会渲染成图片（否则显示源码）
+    let md = "![图](pic.png)\n\n正文\n";
+    let doc = ws.file("a.md", md);
+    let (view, cx) = cx.add_window_view(|_, cx| BlockPrototype::new(cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.set_document(Some(&doc), md, cx);
+            this.sel = Selection::collapsed(md.len());
+            this.sync_col();
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    // 图片解码是异步的：等它进缓存
+    let handle = (0..50).find_map(|_| {
+        cx.run_until_parked();
+        draw(cx);
+        let boxes = view.read_with(cx, |this, _| this.hit_test.borrow().image_boxes.clone());
+        boxes
+            .first()
+            .map(|hit| (image_handle_bounds(hit.bounds).center(), hit.bounds))
+    });
+    let (center, bounds) = handle.expect("图片应在几帧内解码完成");
+    assert!(
+        (f32::from(bounds.size.width) - 200.0).abs() < 1.0,
+        "原始尺寸 200x100 应原样显示：{bounds:?}"
+    );
+
+    // 按住右下角的缩放柄往右下拖 60px：宽度加 60，高度按比例跟着变
+    cx.simulate_mouse_down(center, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(
+        center + gpui::Point::new(px(60.), px(0.)),
+        MouseButton::Left,
+        Default::default(),
+    );
+    cx.simulate_mouse_up(
+        center + gpui::Point::new(px(60.), px(0.)),
+        MouseButton::Left,
+        Default::default(),
+    );
+    cx.run_until_parked();
+    draw(cx);
+    let text = view.read_with(cx, |this, _| this.doc.to_markdown());
+    assert_eq!(
+        text, "![图](pic.png =260x130)\n\n正文\n",
+        "拖 60px 应写回宽度 260（高按比例）"
+    );
+
+    // 一次拖拽是一条可撤销的编辑
+    cx.update(|window, cx| view.update(cx, |this, cx| this.undo(&Undo, window, cx)));
+    assert_eq!(view.read_with(cx, |this, _| this.doc.to_markdown()), md);
+}
+
+#[gpui::test]
+fn svg_images_decode_into_a_renderable_bitmap(cx: &mut TestAppContext) {
+    let ws = TempWorkspace::new("svg");
+    let svg = ws.0.join("pic.svg");
+    std::fs::write(
+        &svg,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#2288cc"/></svg>"##,
+    )
+    .unwrap();
+    let md = "![图](pic.svg)\n\n正文\n";
+    let doc = ws.file("a.md", md);
+    let (view, cx) = cx.add_window_view(|_, cx| BlockPrototype::new(cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.set_document(Some(&doc), md, cx);
+            this.sel = Selection::collapsed(md.len());
+            this.sync_col();
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    // SVG 也走异步解码：等它进缓存后应能画出带缩放柄的图片块
+    let bounds = (0..50)
+        .find_map(|_| {
+            cx.run_until_parked();
+            draw(cx);
+            view.read_with(cx, |this, _| {
+                this.hit_test
+                    .borrow()
+                    .image_boxes
+                    .first()
+                    .map(|hit| hit.bounds)
+            })
+        })
+        .expect("SVG 图片应能解码并绘制");
+    // 120x60 的矢量图按原始像素尺寸显示（2 倍光栅化后仍按 CSS 像素铺开）
+    assert!(
+        (f32::from(bounds.size.width) - 120.0).abs() < 2.0
+            && (f32::from(bounds.size.height) - 60.0).abs() < 2.0,
+        "SVG 应按声明尺寸显示：{bounds:?}"
+    );
+    // 解码失败的文件仍然显示占位文字，不会 panic
+    let bad = ws.0.join("bad.svg");
+    std::fs::write(&bad, "not svg at all").unwrap();
+    let bad_md = "![坏图](bad.svg)\n\n正文\n";
+    cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.set_document(Some(&doc), bad_md, cx);
+            this.sel = Selection::collapsed(bad_md.len());
+            this.sync_col();
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    for _ in 0..5 {
+        cx.run_until_parked();
+        draw(cx);
+    }
+    assert!(
+        view.read_with(cx, |this, _| this.hit_test.borrow().image_boxes.is_empty()),
+        "解析失败的 SVG 不应产生图片命中区"
+    );
+}
+
 #[test]
 fn temp_workspace_files_exist_under_the_workspace_dir() {
     let ws = TempWorkspace::new("smoke");

@@ -603,6 +603,8 @@ pub(super) struct PaintedImage {
     pub(super) bounds: Bounds<Pixels>,
     pub(super) rounded: bool,
     pub(super) caption: Option<(WrappedLine, Point<Pixels>, f32)>,
+    /// 这确实是文档里的图片块（不是数学公式的裸图）：画四角缩放柄。
+    pub(super) resizable: bool,
 }
 
 impl PaintedImage {
@@ -612,6 +614,7 @@ impl PaintedImage {
             bounds,
             rounded: false,
             caption: None,
+            resizable: false,
         }
     }
 }
@@ -898,6 +901,7 @@ pub(super) fn prepaint_image_block(
                 bounds: img_bounds,
                 rounded: true,
                 caption,
+                resizable: true,
             });
             None
         }
@@ -940,7 +944,40 @@ pub(super) fn paint_images(images: &[PaintedImage], window: &mut Window, cx: &mu
         if let Some((wrapped, origin, row_h)) = &item.caption {
             let _ = wrapped.paint(*origin, px(*row_h), TextAlign::Left, None, window, cx);
         }
+        if item.resizable {
+            paint_image_handles(item.bounds, window);
+        }
     }
+}
+
+/// 图片右下角的缩放柄：半透明圆点 + 斜向双短线，提示「可以拖动改大小」。
+pub(super) fn paint_image_handles(bounds: Bounds<Pixels>, window: &mut Window) {
+    let dot_size = px(10.0);
+    let center = point(
+        bounds.origin.x + bounds.size.width - px(6.0),
+        bounds.origin.y + bounds.size.height - px(6.0),
+    );
+    let handle = Bounds::new(
+        point(center.x - dot_size / 2.0, center.y - dot_size / 2.0),
+        size(dot_size, dot_size),
+    );
+    let mut dot = fill(handle, rgba(0xffffffcc));
+    dot.corner_radii = (5.0).into();
+    dot.border_widths = gpui::Edges::all(px(1.0));
+    dot.border_color = rgba(0x00000033).into();
+    window.paint_quad(dot);
+}
+
+/// 图片右下角缩放柄的命中区（比画出来的圆点大一圈，好点中）。
+pub(super) fn image_handle_bounds(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    let hit = px(18.0);
+    Bounds::new(
+        point(
+            bounds.origin.x + bounds.size.width - hit,
+            bounds.origin.y + bounds.size.height - hit,
+        ),
+        size(hit, hit),
+    )
 }
 
 /// 在已勾选任务列表复选框内绘制白色 `✓` 勾号（编辑器与预览栏共用）。
@@ -1508,6 +1545,8 @@ pub(super) struct ImageHitBox {
     pub(super) url: String,
     pub(super) alt: String,
     pub(super) resolved_key: String,
+    /// 图片块的源偏移范围：拖动缩放柄时据此改写尺寸标注。
+    pub(super) src_range: std::ops::Range<usize>,
 }
 
 /// 行内或块级已渲染公式的鼠标命中区（用于点击直达 LaTeX 源码及悬停提示）。
@@ -2089,6 +2128,7 @@ pub(super) fn place_inline_images(
                 bounds,
                 rounded: true,
                 caption: None,
+                resizable: false,
             });
         }
     }

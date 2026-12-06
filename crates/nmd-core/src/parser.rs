@@ -879,6 +879,31 @@ pub fn is_toc_marker(line: &str) -> bool {
     trimmed.eq_ignore_ascii_case("[toc]") || trimmed == "[目录]"
 }
 
+/// 给图片行改写尺寸标注：在地址后面补上 ` =WxH`（宽高为 `None` 时不写）。
+/// `line` 是一整行 `![alt](url ...)`（可带标题与尖括号），返回改写后的整行。
+pub fn with_image_size(line: &str, size: ImageSize) -> Option<String> {
+    let trimmed_end = line.trim_end();
+    let suffix_ws = &line[trimmed_end.len()..];
+    let (alt, url, _) = standalone_image(trimmed_end.trim_start())?;
+    let indent = &line[..line.len() - line.trim_start().len()];
+    // 标注必须带分隔用的 `x`（只给宽是 `=300x`、只给高是 `=x120`），
+    // 否则解析时认不出这是尺寸
+    let annotation = match (size.width, size.height) {
+        (None, None) => String::new(),
+        (w, h) => format!(
+            "={}x{}",
+            w.map(|v| v.to_string()).unwrap_or_default(),
+            h.map(|v| v.to_string()).unwrap_or_default()
+        ),
+    };
+    let rewritten = if annotation.is_empty() {
+        format!("{indent}![{alt}]({url})")
+    } else {
+        format!("{indent}![{alt}]({url} {annotation})")
+    };
+    Some(format!("{rewritten}{suffix_ws}"))
+}
+
 /// 解析图片 URL 尾部的尺寸标注（Typora 语法）：`pic.png =500x300` / `=500x` / `=x300`。
 /// 返回（清理后的 url, 尺寸）。候选串必须匹配 `数字x数字`（至少一侧有数字且含
 /// 分隔 x），避免把 `pic.png?w=500` 这类查询串误判为尺寸。
@@ -1443,6 +1468,101 @@ mod tests {
         assert_eq!(
             standalone_image("![图](\"只有地址\")").unwrap().1,
             "\"只有地址\""
+        );
+    }
+
+    #[test]
+    fn image_size_can_be_rewritten_from_the_drag_handle() {
+        let line = "![图](assets/pic.png)";
+        assert_eq!(
+            with_image_size(
+                line,
+                ImageSize {
+                    width: Some(300),
+                    height: Some(200)
+                }
+            )
+            .unwrap(),
+            "![图](assets/pic.png =300x200)"
+        );
+        // 只给宽：不写高度
+        assert_eq!(
+            with_image_size(
+                line,
+                ImageSize {
+                    width: Some(300),
+                    height: None
+                }
+            )
+            .unwrap(),
+            "![图](assets/pic.png =300x)"
+        );
+        // 只给高
+        assert_eq!(
+            with_image_size(
+                line,
+                ImageSize {
+                    width: None,
+                    height: Some(120)
+                }
+            )
+            .unwrap(),
+            "![图](assets/pic.png =x120)"
+        );
+        // 已有标注：整段换掉，而不是叠加
+        let annotated = "![图](assets/pic.png =500x300)";
+        assert_eq!(
+            with_image_size(
+                annotated,
+                ImageSize {
+                    width: Some(80),
+                    height: Some(60)
+                }
+            )
+            .unwrap(),
+            "![图](assets/pic.png =80x60)"
+        );
+        // 尺寸清空：回到没有标注的写法
+        assert_eq!(
+            with_image_size(
+                annotated,
+                ImageSize {
+                    width: None,
+                    height: None
+                }
+            )
+            .unwrap(),
+            "![图](assets/pic.png)"
+        );
+        // 标题与缩进保留
+        let titled = "  ![图](assets/pic.png \"说明\")";
+        assert_eq!(
+            with_image_size(
+                titled,
+                ImageSize {
+                    width: Some(200),
+                    height: None
+                }
+            )
+            .unwrap(),
+            "  ![图](assets/pic.png =200x)"
+        );
+        // 尺寸标注在标题之前也能解析
+        let sized = standalone_image("![图](assets/pic.png =300x200 \"说明\")").unwrap();
+        assert_eq!(
+            (sized.1.as_str(), sized.2.map(|s| s.width)),
+            ("assets/pic.png", Some(Some(300)))
+        );
+        // 不是独立图片行：不处理
+        assert!(
+            with_image_size(
+                "看 ![图](a.png) 好看",
+                ImageSize {
+                    width: Some(1),
+                    height: None
+                }
+            )
+            .is_none()
         );
     }
 

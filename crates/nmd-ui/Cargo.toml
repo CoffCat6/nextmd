@@ -15,6 +15,8 @@ nmd-core.workspace = true
 nmd-engine.workspace = true
 nmd-ai.workspace = true
 nmd-platform.workspace = true
+# SVG 图片解码（矢量 → 位图）：与 PDF/DOCX 导出用同一个光栅化器
+resvg = { version = "0.45", default-features = false }
 
 [dev-dependencies]
 # 无窗口的界面测试：不出窗口、不需要显示器

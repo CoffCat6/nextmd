@@ -419,6 +419,40 @@ impl BlockPrototype {
             window.focus(&self.focus.clone());
             return;
         }
+        // 图片右下角缩放柄：进入拖拽缩放，不改变选区
+        let handle = self
+            .hit_test
+            .borrow()
+            .image_boxes
+            .iter()
+            .rev()
+            .find(|hit| image_handle_bounds(hit.bounds).contains(&event.position))
+            .map(|hit| (hit.src_range.clone(), hit.bounds.size));
+        if let Some((src_range, bounds)) = handle {
+            let start_text = self.doc.text_slice(src_range.clone());
+            let natural = match nmd_core::parser::standalone_image(start_text.trim()) {
+                Some((_, url, _)) => {
+                    let key = crate::block_prototype::preview::resolve_image_url(
+                        &url,
+                        self.path.as_ref().and_then(|p| p.parent()),
+                    );
+                    match self.image_cache.get(&key) {
+                        Some(Some((_, w, h))) => (*w, *h),
+                        _ => (0, 0),
+                    }
+                }
+                None => (0, 0),
+            };
+            self.image_resize = Some(ImageResize {
+                src_range,
+                anchor: event.position,
+                start: (f32::from(bounds.width), f32::from(bounds.height)),
+                natural,
+            });
+            window.focus(&self.focus.clone());
+            cx.notify();
+            return;
+        }
         // 目录块的某一行：点击跳到对应标题
         let clicked_toc = self
             .hit_test
@@ -660,6 +694,60 @@ impl BlockPrototype {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 图片缩放拖拽：只把右下角往外/往里拖，宽高按原图比例
+        if let Some(resize) = self.image_resize.clone() {
+            let dx = f32::from(event.position.x - resize.anchor.x);
+            let dy = f32::from(event.position.y - resize.anchor.y);
+            let (start_w, start_h) = resize.start;
+            // 取水平与竖直位移里更明显的一个，拖动方向一致
+            let delta = if dx.abs() >= dy.abs() {
+                dx
+            } else {
+                dy * start_w / start_h.max(1.0)
+            };
+            let width = (start_w + delta).max(24.0);
+            let (natural_w, natural_h) = resize.natural;
+            let size = if natural_w > 0 && natural_h > 0 {
+                ImageSize {
+                    width: Some((width.round() as u32).max(1)),
+                    height: Some(
+                        ((width * natural_h as f32 / natural_w as f32).round() as u32).max(1),
+                    ),
+                }
+            } else {
+                ImageSize {
+                    width: Some((width.round() as u32).max(1)),
+                    height: None,
+                }
+            };
+            let line = self.doc.text_slice(resize.src_range.clone());
+            let Some(rewritten) = nmd_core::parser::with_image_size(&line, size) else {
+                return;
+            };
+            if rewritten == line {
+                return;
+            }
+            let range = resize.src_range.clone();
+            let new_end = range.start + rewritten.len();
+            let now = self.now();
+            commands::replace_range_as(
+                &mut self.doc,
+                &mut self.sel,
+                &mut self.history,
+                range.clone(),
+                &rewritten,
+                nmd_engine::CommandKind::Edit,
+                now,
+            );
+            self.image_resize = Some(ImageResize {
+                src_range: range.start..new_end,
+                ..resize
+            });
+            self.mark_dirty(cx);
+            self.schedule_autosave(cx);
+            cx.notify();
+            return;
+        }
         if self.is_selecting {
             if self.in_grid_table()
                 && let Some((cs, ce)) =
@@ -868,7 +956,11 @@ impl BlockPrototype {
         )
     }
 
-    pub(super) fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    pub(super) fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.image_resize.take().is_some() {
+            self.set_note(Some("图片尺寸已改，可用 Ctrl+Z 撤销".into()), cx);
+            cx.notify();
+        }
         self.is_selecting = false;
         // 标签拖拽结束：清空状态，避免之后单纯移动鼠标继续换位
         self.tab_drag = None;

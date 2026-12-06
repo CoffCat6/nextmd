@@ -331,6 +331,21 @@ fn escape_url(url: &str) -> String {
 }
 
 /// 链接标题：非空时输出带前导空格的 `"标题"`。
+/// `<img>` 的 `width` / `height` 属性 → Markdown 尺寸标注 ` =WxH`（没有则空串）。
+/// 只认纯数字（`600px` 之类的写法留给浏览器默认尺寸）；只有一个且宽高比未知时
+/// 只写那一侧，交给解析时按原图比例补齐。
+fn image_size_annotation(tag: &Tag) -> String {
+    let pixels = |name: &str| tag.attr(name).and_then(|v| v.trim().parse::<u32>().ok());
+    match (pixels("width"), pixels("height")) {
+        (None, None) => String::new(),
+        (w, h) => format!(
+            " ={}x{}",
+            w.map(|v| v.to_string()).unwrap_or_default(),
+            h.map(|v| v.to_string()).unwrap_or_default()
+        ),
+    }
+}
+
 fn format_title(title: &str) -> String {
     let title = title.trim();
     if title.is_empty() {
@@ -710,7 +725,16 @@ impl Converter {
             Some(src) => {
                 let title = tag.attr("title").map_or(String::new(), format_title);
                 let alt = alt.replace('[', "\\[").replace(']', "\\]");
-                let _ = write!(self.sink(), "![{}]({}{})", alt, escape_url(src), title);
+                // 网页里的图片常带 width/height 属性：保留成 `=WxH` 标注，粘贴后尺寸不变
+                let size = image_size_annotation(tag);
+                let _ = write!(
+                    self.sink(),
+                    "![{}]({}{}{})",
+                    alt,
+                    escape_url(src),
+                    size,
+                    title
+                );
                 self.wrote_text();
             }
             None if !alt.is_empty() => {
@@ -1083,6 +1107,24 @@ mod tests {
         );
         // 没有 src 时保留 alt 文字
         assert_eq!(convert(r#"<img alt="说明文字">"#), "说明文字\n");
+        // width/height 属性保留成尺寸标注；`600px` 这种带单位的写法不认
+        assert_eq!(
+            convert(r#"<img src="a.png" width="600" height="300">"#),
+            "![](a.png =600x300)\n"
+        );
+        assert_eq!(
+            convert(r#"<img src="a.png" width="600">"#),
+            "![](a.png =600x)\n"
+        );
+        assert_eq!(
+            convert(r#"<img src="a.png" width="600px" height="50%">"#),
+            "![](a.png)\n"
+        );
+        // 有标题时尺寸在前、标题在后（解析顺序：先剥标题，再读尺寸）
+        assert_eq!(
+            convert(r#"<img src="a.png" title="图注" width="200">"#),
+            "![](a.png =200x \"图注\")\n"
+        );
     }
 
     #[test]

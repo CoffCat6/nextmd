@@ -533,6 +533,19 @@ pub struct HistoryEntry {
     pub digest: String,
 }
 
+/// 图片缩放拖拽的状态。
+#[derive(Debug, Clone)]
+struct ImageResize {
+    /// 图片块在正文里的字节范围。
+    src_range: std::ops::Range<usize>,
+    /// 按下缩放柄时的指针位置。
+    anchor: gpui::Point<Pixels>,
+    /// 按下时图片的显示尺寸。
+    start: (f32, f32),
+    /// 原图像素尺寸（按比例补齐另一侧）。
+    natural: (u32, u32),
+}
+
 /// 侧栏里正在预览的历史版本。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryVersion {
@@ -893,6 +906,8 @@ pub struct BlockPrototype {
     history_doc: Option<PathBuf>,
     /// 侧栏里正在预览的历史版本。
     history_preview: Option<HistoryVersion>,
+    /// 正在拖动缩放柄的图片：源偏移范围、拖拽起点与图片当时的显示尺寸。
+    image_resize: Option<ImageResize>,
     /// 顶栏提示（如"已从崩溃快照恢复"）。
     note: Option<String>,
     /// 状态栏短暂提示自动清除代次。
@@ -1334,6 +1349,7 @@ impl BlockPrototype {
             history_entries: Vec::new(),
             history_doc: None,
             history_preview: None,
+            image_resize: None,
             note: None,
             note_gen: 0,
             last_editor_scroll_y: Cell::new(0.0),
@@ -2126,8 +2142,8 @@ use render_helpers::{
     build_list_container_quads, build_math_block_card, build_math_preview_card,
     build_quote_card_for_block, build_thematic_break_quads, cached_table_layout,
     caret_color_for_offset, centered_band_for_glyphs, centered_line_band, ensure_italic_fallback,
-    hidden_line_entry, highlight_code_block, line_visual, math_cache_key, math_font_tenths,
-    paint_clipped_entry, paint_clipped_entry_opt, paint_code_copy_badge,
+    hidden_line_entry, highlight_code_block, image_handle_bounds, line_visual, math_cache_key,
+    math_font_tenths, paint_clipped_entry, paint_clipped_entry_opt, paint_code_copy_badge,
     paint_code_copy_badge_with_lang, paint_images, paint_math_preview_card, paint_table_row,
     paint_task_checkmarks, paint_toc_rows, place_footnote_refs, place_inline_images,
     place_inline_math_images, prepaint_image_block, prepaint_math_block_line, prepaint_table_row,

@@ -609,18 +609,68 @@ pub(super) fn build_rendered_block(
 /// 解码图片文件为 gpui 渲染图（后台线程执行；RGBA→BGRA 供渲染管线）。
 pub(super) fn decode_image_bytes(key: &str) -> Option<(Arc<gpui::RenderImage>, u32, u32)> {
     let bytes = std::fs::read(key).ok()?;
-    let format = image::ImageFormat::from_path(key).ok()?;
-    let decoded = image::load_from_memory_with_format(&bytes, format).ok()?;
-    let mut buffer = decoded.into_rgba8();
-    let (w, h) = (buffer.width(), buffer.height());
-    for pixel in buffer.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
+    // SVG 是矢量图，`image` crate 解不了：用 resvg 光栅化（与导出同一个光栅化器）
+    let is_svg = key.to_ascii_lowercase().ends_with(".svg");
+    let decoded = if is_svg {
+        decode_svg(&bytes)?
+    } else {
+        let format = image::ImageFormat::from_path(key).ok()?;
+        let mut buffer = image::load_from_memory_with_format(&bytes, format)
+            .ok()?
+            .into_rgba8();
+        let (w, h) = (buffer.width(), buffer.height());
+        // `image` 输出 RGBA，GPUI 要 BGRA
+        for pixel in buffer.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        (buffer, w, h)
+    };
+    let (buffer, w, h) = decoded;
     let frame = image::Frame::new(buffer);
     Some((
         Arc::new(gpui::RenderImage::new(smallvec::smallvec![frame])),
         w,
         h,
+    ))
+}
+
+/// 把 SVG 光栅化成 BGRA 位图。放大到 2 倍（上限 2048px）保证在高分屏上不糊；
+/// 尺寸为 0 或解析失败时返回 `None`，由调用方显示占位提示。
+fn decode_svg(bytes: &[u8]) -> Option<(image::RgbaImage, u32, u32)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let tree = resvg::usvg::Tree::from_str(text, &resvg::usvg::Options::default()).ok()?;
+    let size = tree.size();
+    let (width, height) = (size.width(), size.height());
+    if !(width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let scale = (4096.0 / width.max(height)).clamp(0.5, 2.0);
+    let pw = (width * scale).ceil().max(1.0) as u32;
+    let ph = (height * scale).ceil().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let mut rgba = pixmap.take();
+    // tiny_skia 输出预乘 RGBA：先还原成非预乘，再换成 BGRA
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let a = pixel[3];
+        if a > 0 && a < 255 {
+            let af = 255.0 / a as f32;
+            pixel[0] = (pixel[0] as f32 * af).min(255.0) as u8;
+            pixel[1] = (pixel[1] as f32 * af).min(255.0) as u8;
+            pixel[2] = (pixel[2] as f32 * af).min(255.0) as u8;
+        }
+        pixel.swap(0, 2);
+    }
+    let buffer = image::RgbaImage::from_raw(pw, ph, rgba)?;
+    // 位图按 2 倍光栅化以保持清晰，但显示尺寸要按 SVG 声明的尺寸（CSS 像素）报给布局
+    Some((
+        buffer,
+        width.round().max(1.0) as u32,
+        height.round().max(1.0) as u32,
     ))
 }
 
@@ -1569,11 +1619,18 @@ impl Element for BlocksElement {
                             &mut image_requests,
                         );
                         if images.len() > img_before {
+                            let src_range = block
+                                .map(|index| {
+                                    let b = doc.block(index);
+                                    b.start..b.end
+                                })
+                                .unwrap_or(0..0);
                             image_boxes.push(ImageHitBox {
                                 bounds: images[img_before].bounds,
                                 url: url.clone(),
                                 alt: alt.clone(),
                                 resolved_key: resolve_image_url(url, doc_dir.as_deref()),
+                                src_range,
                             });
                         }
                         entries.push(LineEntry {

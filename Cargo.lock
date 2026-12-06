@@ -4269,6 +4269,7 @@ dependencies = [
  "nmd-core",
  "nmd-engine",
  "nmd-platform",
+ "resvg 0.45.1",
  "smallvec",
  "syntect",
  "unicode-segmentation",
