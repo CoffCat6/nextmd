@@ -1898,6 +1898,8 @@ impl BlockPrototype {
 mod actions;
 mod ai_bridge;
 mod editor_element;
+#[cfg(test)]
+mod headless_tests;
 mod ime;
 mod interaction;
 mod layout;

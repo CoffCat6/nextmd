@@ -740,16 +740,18 @@ impl BlockPrototype {
     /// 工作区搜索抽屉的替换栏：替换词输入框与「全部替换」，有待确认的方案时显示
     /// 影响范围与确认按钮，执行后显示结果。
     fn workspace_replace_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        /// 抽屉里的小按钮；不可用时变暗且不响应点击。
+        /// 抽屉里的小按钮；不可用时变暗且不响应点击。`selector` 供无窗口的界面测试量几何。
         fn button(
             theme: &Theme,
             label: &'static str,
+            selector: &'static str,
             primary: bool,
             enabled: bool,
             on_click: impl Fn(&mut BlockPrototype, &mut Window, &mut Context<BlockPrototype>) + 'static,
             cx: &mut Context<BlockPrototype>,
         ) -> AnyElement {
             div()
+                .debug_selector(move || selector.to_string())
                 .px_2()
                 .py_1()
                 .rounded_sm()
@@ -786,6 +788,7 @@ impl BlockPrototype {
         let ready = self.workspace_replace_terms(cx).is_some();
         let mut rows = vec![
             div()
+                .debug_selector(|| "workspace-replace-row".to_string())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -794,6 +797,7 @@ impl BlockPrototype {
                 .child(button(
                     theme,
                     "全部替换",
+                    "workspace-replace-all",
                     true,
                     ready,
                     |this, _, cx| this.plan_workspace_replace(cx),
@@ -805,21 +809,27 @@ impl BlockPrototype {
             let count: usize = plan.files.iter().map(|file| file.count).sum();
             rows.push(
                 div()
+                    .debug_selector(|| "workspace-replace-plan".to_string())
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_1()
                     .text_xs()
                     .text_color(rgb(theme.fg))
-                    .child(format!(
-                        "将在 {} 个文件中替换 {} 处",
-                        plan.files.len(),
-                        count
-                    ))
+                    .child(
+                        div()
+                            .debug_selector(|| "workspace-replace-plan-text".to_string())
+                            .child(format!(
+                                "将在 {} 个文件中替换 {} 处",
+                                plan.files.len(),
+                                count
+                            )),
+                    )
                     .child(div().flex_1())
                     .child(button(
                         theme,
                         "取消",
+                        "workspace-replace-cancel",
                         false,
                         true,
                         |this, _, cx| this.cancel_workspace_replace(cx),
@@ -828,6 +838,7 @@ impl BlockPrototype {
                     .child(button(
                         theme,
                         "确认",
+                        "workspace-replace-confirm",
                         true,
                         true,
                         |this, _, cx| this.confirm_workspace_replace(cx),
@@ -838,6 +849,7 @@ impl BlockPrototype {
         } else if let Some(note) = &self.workspace_replace_note {
             rows.push(
                 div()
+                    .debug_selector(|| "workspace-replace-note".to_string())
                     .text_xs()
                     .text_color(rgb(theme.muted))
                     .child(note.clone())
@@ -845,6 +857,7 @@ impl BlockPrototype {
             );
         }
         div()
+            .debug_selector(|| "workspace-replace-bar".to_string())
             .flex()
             .flex_col()
             .gap_1()

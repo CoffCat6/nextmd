@@ -15,3 +15,7 @@ nmd-core.workspace = true
 nmd-engine.workspace = true
 nmd-ai.workspace = true
 nmd-platform.workspace = true
+
+[dev-dependencies]
+# 无窗口的界面测试：不出窗口、不需要显示器
+gpui = { workspace = true, features = ["test-support"] }
