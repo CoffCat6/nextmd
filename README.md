@@ -2,7 +2,7 @@
 
 > 本地优先、GPU 加速、中文友好的所见即所得 Markdown 编辑器 —— 基于 Rust + GPUI。
 
-🚀 **项目状态：v0.9.0（Phase 0–5 完成，Phase 6 发布打磨中）**——块级 WYSIWYG + 视口虚拟化 + 软换行 + 公式/Callout 渲染 + 工作区/快速切换 + 反链与标签索引 + 双栏预览 + HTML/PDF/DOCX 导出 + AI 流式 Ghost Text。
+🚀 **项目状态：v0.10.0（Phase 0–5 完成，Phase 6 发布打磨中）**——块级 WYSIWYG + 视口虚拟化 + 软换行 + 公式/Callout 渲染 + 工作区/快速切换 + 反链与标签索引 + 双栏预览 + HTML/PDF/DOCX 导出 + AI 流式 Ghost Text。
 详细的目标、架构与排期见 [docs/项目计划书.md](docs/项目计划书.md) 与 [docs/现状分析与重构路线.md](docs/现状分析与重构路线.md)。
 
 ---
@@ -92,7 +92,7 @@ nextmd/
 └── docs/              # 设计文档与重构路线
 ```
 
-依赖原则：`nmd-core` / `nmd-engine` 是纯逻辑 crate，不依赖 GPUI，可 headless 测试；GPUI 的使用被隔离在 `nmd-ui` / `nmd-app`；全工作区当前包含 348 个单元测试。
+依赖原则：`nmd-core` / `nmd-engine` 是纯逻辑 crate，不依赖 GPUI，可 headless 测试；GPUI 的使用被隔离在 `nmd-ui` / `nmd-app`；全工作区当前包含 385 个测试（含无窗口的界面测试）。
 
 ## 路线图
 
@@ -101,7 +101,7 @@ nextmd/
 | M0 | 技术验证：GPUI 窗口、IME 原型、跨块光标原型 | ✅ 完成 |
 | M1 | MVP：块级 WYSIWYG + 文件读写 + 主题 + 撤销 | ✅ 完成 |
 | M2 | v0.5 可日用：工作区 / 双栏预览 / 高亮 / 表格图片 / HTML & PDF 导出 / 设置面板 | ✅ 完成 |
-| M3 & 重构主线 | 视口虚拟化、软换行、公式渲染、DOCX 全结构导出、AI 流式 Ghost Text、打包打磨 | ✅ 功能完成（v0.9.0）；剩三平台实机冒烟与签名决策 |
+| M3 & 重构主线 | 视口虚拟化、软换行、公式渲染、DOCX 全结构导出、AI 流式 Ghost Text、打包打磨 | ✅ 功能完成（v0.10.0）；剩三平台实机冒烟与签名决策 |
 
 ## 开发环境
 
