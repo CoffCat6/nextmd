@@ -1047,45 +1047,30 @@ mod tests {
         overrides.insert("bold".into(), "ctrl-shift-b".into());
         overrides.insert("italic".into(), String::new());
         let bindings = keymap_with_overrides(&overrides).expect("自定义键位表应能构建");
-        // 用 GPUI 的解析形态比较（显示形态依赖平台，Linux 上会写成 ctrl-…）
+        // 显示形态随平台变（macOS 是 `^⇧b`），比较取每个键位的规范化形式
         let all: Vec<String> = bindings
             .iter()
             .flat_map(|binding| {
                 binding
                     .keystrokes()
                     .iter()
-                    .map(|keystroke| {
-                        let inner = keystroke.inner();
-                        format!(
-                            "{}-{}",
-                            nmd_ui::keymap::normalize_keys(&keystroke.to_string()),
-                            inner.key
-                        )
-                    })
+                    .map(|keystroke| nmd_ui::keymap::keystroke_to_keys(keystroke.inner()))
                     .collect::<Vec<_>>()
             })
             .collect();
-        let _ = all;
-        let all: Vec<String> = bindings
-            .iter()
-            .flat_map(|binding| {
-                binding
-                    .keystrokes()
-                    .iter()
-                    .map(|keystroke| nmd_ui::keymap::normalize_keys(&keystroke.to_string()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert!(all.contains(&"ctrl-shift-b".to_string()), "新键位应生效");
+        assert!(
+            all.iter().any(|keys| keys == "ctrl-shift-b"),
+            "新键位应生效：{all:?}"
+        );
         // 默认的 Ctrl+B（加粗）不应再出现
         assert!(
-            !all.iter().any(|keys| keys.eq_ignore_ascii_case("ctrl-b")),
+            !all.iter().any(|keys| keys == "ctrl-b" || keys == "cmd-b"),
             "旧默认键位应被摘掉：{all:?}"
         );
         // 解绑的「斜体」不再占用 Ctrl+I
         assert!(
-            !all.iter().any(|keys| keys.eq_ignore_ascii_case("ctrl-i")),
-            "解绑后不应再绑 Ctrl+I"
+            !all.iter().any(|keys| keys == "ctrl-i" || keys == "cmd-i"),
+            "解绑后不应再绑 Ctrl+I：{all:?}"
         );
         assert!(bindings.len() > 100, "重建后的键位表应完整");
     }
