@@ -12,6 +12,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod block_prototype;
 pub mod keymap;
+pub mod locale;
 pub mod scrollbar;
 pub mod settings_window;
 pub mod table_layout;

@@ -53,6 +53,9 @@ pub struct Settings {
     /// 用户改过的快捷键：命令 id → 键位串（空串表示解绑）。
     #[serde(default)]
     pub keybindings: std::collections::BTreeMap<String, String>,
+    /// 界面语言：`zh` / `en`（空或未知按中文）。
+    #[serde(default)]
+    pub language: String,
     /// AI API 端点。
     pub ai_endpoint: String,
     /// AI 模型名。
@@ -157,6 +160,7 @@ impl Default for Settings {
             restore_session: true,
             show_line_numbers: false,
             keybindings: Default::default(),
+            language: "zh".to_string(),
             ai_endpoint: "https://api.openai.com/v1".into(),
             ai_model: "gpt-4o-mini".into(),
             ai_api_key: String::new(),
@@ -191,6 +195,7 @@ impl Settings {
             restore_session: self.restore_session,
             show_line_numbers: self.show_line_numbers,
             keybindings: self.keybindings.clone().into_iter().collect(),
+            language: nmd_ui::locale::Language::from_name(&self.language),
             ai_endpoint: self.ai_endpoint.clone(),
             ai_model: self.ai_model.clone(),
             ai_api_key: self.ai_api_key.clone(),
@@ -234,6 +239,7 @@ impl Settings {
             code_wrap: ui.code_wrap,
             restore_session: ui.restore_session,
             show_line_numbers: ui.show_line_numbers,
+            language: ui.language.name().to_string(),
             keybindings: ui
                 .keybindings
                 .iter()

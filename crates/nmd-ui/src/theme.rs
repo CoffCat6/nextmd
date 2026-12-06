@@ -575,6 +575,8 @@ pub struct UiSettings {
     pub show_line_numbers: bool,
     /// 用户改过的快捷键：命令 id → 键位串（空串表示解绑）。未出现的用默认键位。
     pub keybindings: crate::keymap::Overrides,
+    /// 界面语言（中文 / English）。
+    pub language: crate::locale::Language,
     pub ai_endpoint: String,
     pub ai_model: String,
     pub ai_api_key: String,
@@ -619,6 +621,7 @@ impl Default for UiSettings {
             restore_session: true,
             show_line_numbers: false,
             keybindings: Default::default(),
+            language: crate::locale::Language::Chinese,
             ai_endpoint: "https://api.openai.com/v1".into(),
             ai_model: "gpt-4o-mini".into(),
             ai_api_key: String::new(),

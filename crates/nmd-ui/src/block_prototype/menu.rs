@@ -39,7 +39,12 @@ where
                 cx.notify();
             }
         }))
-        .child(div().text_xs().text_color(rgb(theme.fg)).child(label))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme.fg))
+                .child(menu_i18n::menu_en(label)),
+        )
         .children(shortcut.map(|sc| div().text_xs().text_color(rgb(theme.muted)).child(sc)))
         .into_any_element()
 }
@@ -148,7 +153,12 @@ pub(super) fn render_submenu_parent_item(
                         cx.notify();
                     }
                 }))
-                .child(div().text_xs().text_color(rgb(theme.fg)).child(label))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme.fg))
+                        .child(menu_i18n::menu_en(label)),
+                )
                 .child(div().text_xs().text_color(rgb(theme.muted)).child("›")),
         )
         .children(is_open.then(|| {
@@ -640,7 +650,7 @@ fn render_table_submenu(
                                     cx.notify();
                                 }),
                             )
-                            .child(label)
+                            .child(menu_i18n::menu_en(label))
                     }),
                 ),
             )
@@ -1582,7 +1592,7 @@ pub(super) fn render_menu_button(
                         cx.notify();
                     }
                 }))
-                .child(category.label()),
+                .child(menu_i18n::menu_en(category.label())),
         )
         .children(is_open.then(|| {
             deferred(

@@ -745,6 +745,24 @@ impl Render for SettingsWindow {
         let content: gpui::AnyElement = match self.active_tab {
             SettingsTab::Appearance => {
                 let size_value = format!("{:.0} px", self.settings.base_font_size);
+                let language_chips = div().flex().flex_row().gap_1p5().children(
+                    [
+                        crate::locale::Language::Chinese,
+                        crate::locale::Language::English,
+                    ]
+                    .into_iter()
+                    .map(|language| {
+                        chip_button(language.label(), self.settings.language == language, &theme)
+                            .debug_selector(move || format!("language-{}", language.name()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.settings.language = language;
+                                    this.apply_settings(cx);
+                                }),
+                            )
+                    }),
+                );
                 let theme_chips = div()
                     .flex()
                     .flex_row()
@@ -1046,6 +1064,13 @@ impl Render for SettingsWindow {
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .child(setting_section_title("界面语言 / Language", &theme))
+                    .child(setting_row(
+                        "界面语言",
+                        Some("切换后立即生效；菜单与快捷键页跟随"),
+                        language_chips.into_any_element(),
+                        &theme,
+                    ))
                     .child(setting_section_title("主题与文字排版", &theme))
                     .child(setting_row(
                         "模式",
@@ -2014,5 +2039,50 @@ mod keymap_ui_tests {
         });
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].commands, vec!["bold", "italic"]);
+    }
+}
+
+#[cfg(test)]
+mod language_ui_tests {
+    //! 界面语言切换的无窗口测试：点 English 后菜单文案与设置项跟着变。
+
+    use super::*;
+    use crate::locale::{Language, language, set_language};
+    use gpui::{AppContext, TestAppContext, VisualTestContext};
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+    }
+
+    fn open_settings(cx: &mut TestAppContext) -> (Entity<SettingsWindow>, VisualTestContext) {
+        let (window, test_cx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(crate::block_prototype::BlockPrototype::new);
+            SettingsWindow::new(editor, cx)
+        });
+        let mut visual = test_cx.clone();
+        draw(&mut visual);
+        (window, visual)
+    }
+
+    #[gpui::test]
+    fn switching_language_applies_immediately(cx: &mut TestAppContext) {
+        let _guard = crate::locale::test_lock();
+        set_language(Language::Chinese);
+        let (window, mut cx) = open_settings(cx);
+        let chip = cx.debug_bounds("language-en").expect("外观页应有英文选项");
+        cx.simulate_click(chip.center(), Default::default());
+        draw(&mut cx);
+        let settings = window.read_with(&cx, |this, _| this.settings.clone());
+        assert_eq!(settings.language, Language::English);
+        // 全局语言已切换：菜单文案随之改变
+        assert_eq!(language(), Language::English);
+        assert_eq!(crate::block_prototype::menu_i18n_for_test("保存"), "Save");
+        // 还原，避免影响其他用例
+        window.update(&mut cx, |this, cx| {
+            this.settings.language = Language::Chinese;
+            this.apply_settings(cx);
+        });
+        assert_eq!(language(), Language::Chinese);
     }
 }

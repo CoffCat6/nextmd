@@ -2048,6 +2048,7 @@ impl BlockPrototype {
 
     /// 应用设置（设置窗口调用；即时生效并通知持久化）。
     pub fn apply_settings(&mut self, settings: UiSettings, cx: &mut Context<Self>) {
+        crate::locale::set_language(settings.language);
         self.settings = settings;
         self.settings_gen += 1;
         self.sync_input_themes(cx);
@@ -2056,6 +2057,7 @@ impl BlockPrototype {
     }
 
     pub fn set_settings(&mut self, settings: UiSettings, cx: &mut Context<Self>) {
+        crate::locale::set_language(settings.language);
         self.settings = settings;
         self.settings_gen += 1;
         self.sync_input_themes(cx);
@@ -2113,6 +2115,12 @@ impl BlockPrototype {
 mod actions;
 mod ai_bridge;
 mod editor_element;
+/// 供界面测试读取菜单文案的翻译结果。
+#[cfg(test)]
+pub(crate) fn menu_i18n_for_test(zh: &'static str) -> &'static str {
+    menu_i18n::menu_en(zh)
+}
+
 #[cfg(test)]
 mod headless_tests;
 mod history_panel;
@@ -2120,6 +2128,7 @@ mod ime;
 mod interaction;
 mod layout;
 mod menu;
+mod menu_i18n;
 mod overlays;
 mod palette;
 mod panels;
