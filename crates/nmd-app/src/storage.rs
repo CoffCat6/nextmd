@@ -367,14 +367,31 @@ fn load_recents_in(dir: &Path) -> Vec<PathBuf> {
 
 /// 将正文里引用自临时目录（`temp_dir()/nextmd-assets/...`）的图片文件迁移到
 /// 目标文档同级的 `assets/` 目录，并把正文中的引用重写为相对路径 `assets/<filename>`。
-pub fn migrate_temp_assets(doc_path: &Path, content: &str) -> String {
+pub fn migrate_temp_assets(doc_path: &Path, content: &str) -> AssetMigration {
     migrate_temp_assets_with_temp_root(&std::env::temp_dir(), doc_path, content)
 }
 
-fn migrate_temp_assets_with_temp_root(temp_root: &Path, doc_path: &Path, content: &str) -> String {
+/// 保存时迁移临时图片的结果。
+pub struct AssetMigration {
+    /// 迁移后的正文。
+    pub text: String,
+    /// 正文被改写的位置与规则：编辑器据此同步撤销栈与光标
+    /// （`nmd_engine::History::remap`），保存一次不必丢掉整条撤销历史。
+    pub rewrites: nmd_engine::Rewrites,
+}
+
+fn migrate_temp_assets_with_temp_root(
+    temp_root: &Path,
+    doc_path: &Path,
+    content: &str,
+) -> AssetMigration {
+    let untouched = |text: &str| AssetMigration {
+        text: text.to_string(),
+        rewrites: nmd_engine::Rewrites::default(),
+    };
     let temp_assets_dir = temp_root.join("nextmd-assets");
     let Some(doc_dir) = doc_path.parent() else {
-        return content.to_string();
+        return untouched(content);
     };
     // Windows 路径分隔符两种写法都可能出现在正文链接里（Path::display
     // 产生 `\`，而 Markdown 惯用 `/`），两种前缀都要匹配（跨平台 Batch 4）
@@ -384,12 +401,17 @@ fn migrate_temp_assets_with_temp_root(temp_root: &Path, doc_path: &Path, content
         .to_string();
     let prefixes = [format!("{temp_str}/"), format!("{temp_str}\\")];
     if !prefixes.iter().any(|p| content.contains(p.as_str())) {
-        return content.to_string();
+        return untouched(content);
     }
 
     let target_assets_dir = doc_dir.join("assets");
     let mut out = String::with_capacity(content.len());
     let mut cursor = 0usize;
+    // 本次已经迁走的临时文件（文件名 → 目标文件名）：同一张图片在正文里出现多次时，
+    // 文件只会被移走一次，后面几处要指向同一个目标
+    let mut moved: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut splices = Vec::new();
+    let mut pairs: Vec<(String, String)> = Vec::new();
 
     loop {
         // 取最早出现的前缀匹配（两种分隔符混用时按位置取先者）
@@ -421,37 +443,56 @@ fn migrate_temp_assets_with_temp_root(temp_root: &Path, doc_path: &Path, content
             continue;
         }
 
-        let src = temp_assets_dir.join(filename);
-        if !src.is_file() {
-            out.push_str(full_match);
-            cursor = after_prefix + name_end_rel;
-            continue;
-        }
-
-        if fs::create_dir_all(&target_assets_dir).is_err() {
-            out.push_str(full_match);
-            cursor = after_prefix + name_end_rel;
-            continue;
-        }
-
-        let dest_name = pick_unique_asset_name(&target_assets_dir, filename);
-        let dest = target_assets_dir.join(&dest_name);
-        let moved = fs::rename(&src, &dest).is_ok()
-            || (fs::copy(&src, &dest).is_ok() && {
-                let _ = fs::remove_file(&src);
-                true
-            });
-        if moved {
-            out.push_str("assets/");
-            out.push_str(&dest_name);
+        let dest_name = if let Some(dest_name) = moved.get(filename) {
+            dest_name.clone()
         } else {
-            out.push_str(full_match);
+            let src = temp_assets_dir.join(filename);
+            if !src.is_file() {
+                out.push_str(full_match);
+                cursor = after_prefix + name_end_rel;
+                continue;
+            }
+
+            if fs::create_dir_all(&target_assets_dir).is_err() {
+                out.push_str(full_match);
+                cursor = after_prefix + name_end_rel;
+                continue;
+            }
+
+            let dest_name = pick_unique_asset_name(&target_assets_dir, filename);
+            let dest = target_assets_dir.join(&dest_name);
+            let moved_ok = fs::rename(&src, &dest).is_ok()
+                || (fs::copy(&src, &dest).is_ok() && {
+                    let _ = fs::remove_file(&src);
+                    true
+                });
+            if !moved_ok {
+                out.push_str(full_match);
+                cursor = after_prefix + name_end_rel;
+                continue;
+            }
+            moved.insert(filename.to_string(), dest_name.clone());
+            dest_name
+        };
+        let replacement = format!("assets/{dest_name}");
+        out.push_str(&replacement);
+        splices.push((match_start, full_match.len(), replacement.len()));
+        if !pairs.iter().any(|(old, _)| old == full_match) {
+            pairs.push((full_match.to_string(), replacement));
         }
         cursor = after_prefix + name_end_rel;
     }
 
     out.push_str(&content[cursor..]);
-    out
+    AssetMigration {
+        text: out,
+        rewrites: nmd_engine::Rewrites {
+            splices,
+            pairs,
+            // 与上面截取文件名的规则一致：这些字符（或空白、文本结束）标志路径到此为止
+            stops: vec![')', '"', '\'', '<', '>'],
+        },
+    }
 }
 
 fn pick_unique_asset_name(dir: &Path, filename: &str) -> String {
@@ -640,7 +681,7 @@ mod tests {
         let doc_path = doc_dir.join("note.md");
         let input = format!("# 标题\n\n![]({}\\paste-9.png)\n", temp_assets.display());
 
-        let migrated = migrate_temp_assets_with_temp_root(&root, &doc_path, &input);
+        let migrated = migrate_temp_assets_with_temp_root(&root, &doc_path, &input).text;
         assert_eq!(migrated, "# 标题\n\n![](assets/paste-9.png)\n");
         assert!(
             !temp_assets.join("paste-9.png").exists(),
@@ -661,12 +702,58 @@ mod tests {
         let doc_path = doc_dir.join("note.md");
         let input = format!("# 标题\n\n![]({})\n", src_img.display());
 
-        let migrated = migrate_temp_assets_with_temp_root(&root, &doc_path, &input);
+        let migrated = migrate_temp_assets_with_temp_root(&root, &doc_path, &input).text;
         assert_eq!(migrated, "# 标题\n\n![](assets/paste-123.png)\n");
         assert!(!src_img.exists(), "临时图片应当已移走");
         assert_eq!(
             fs::read(doc_dir.join("assets").join("paste-123.png")).unwrap(),
             b"fake-png-bytes"
+        );
+    }
+
+    #[test]
+    fn migration_notes_every_rewrite_for_the_undo_stack() {
+        let root = temp_dir("migrate-rewrites");
+        let temp_assets = root.join("nextmd-assets");
+        fs::create_dir_all(&temp_assets).unwrap();
+        fs::write(temp_assets.join("paste-1.png"), b"png").unwrap();
+        fs::write(temp_assets.join("paste-2.png"), b"png").unwrap();
+
+        let doc_dir = root.join("notes");
+        fs::create_dir_all(&doc_dir).unwrap();
+        let doc_path = doc_dir.join("note.md");
+        // 同一张图出现三次（含反斜杠写法）；`paste-2.pngx` 是另一个文件名，不能被 `paste-2.png` 误中
+        let dir = temp_assets.display().to_string();
+        let fwd = format!("{dir}/paste-1.png");
+        let back = format!("{dir}\\paste-1.png");
+        let input = format!("![]({fwd})\n![]({back}) {fwd} ![]({dir}/paste-2.pngx)");
+        let migration = migrate_temp_assets_with_temp_root(&root, &doc_path, &input);
+
+        assert_eq!(
+            migration.text,
+            format!(
+                "![](assets/paste-1.png)\n![](assets/paste-1.png) assets/paste-1.png \
+                 ![]({dir}/paste-2.pngx)"
+            )
+        );
+        // 改写前的正文按记录下来的规则重写一遍，应当正好得到迁移后的正文
+        // （撤销栈同步依赖这一点）
+        assert_eq!(migration.rewrites.apply_to(&input), migration.text);
+        assert_eq!(migration.rewrites.splices.len(), 3);
+        assert_eq!(migration.rewrites.pairs.len(), 2);
+        // 光标换算：停在第一处临时路径末尾的光标，改写后仍停在路径末尾
+        let caret = "![](".len() + fwd.len();
+        assert_eq!(
+            migration.rewrites.shift(caret),
+            "![](".len() + "assets/paste-1.png".len()
+        );
+        // 文件只移走一份
+        assert!(!temp_assets.join("paste-1.png").exists());
+        assert!(doc_dir.join("assets").join("paste-1.png").is_file());
+        assert_eq!(
+            fs::read_dir(doc_dir.join("assets")).unwrap().count(),
+            1,
+            "同一张图不应该在 assets/ 里存出多份"
         );
     }
 

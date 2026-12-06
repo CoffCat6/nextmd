@@ -544,12 +544,13 @@ impl BlockPrototype {
         let (snippet, rel_cursor) = slash_snippet(id);
         self.commit_mark();
         let now = self.now();
-        commands::replace_range(
+        commands::replace_range_as(
             &mut self.doc,
             &mut self.sel,
             &mut self.history,
             state.trigger_offset..replace_end,
             snippet,
+            nmd_engine::CommandKind::Edit,
             now,
         );
         let new_head = (state.trigger_offset + rel_cursor).min(self.doc.len_bytes());
@@ -976,12 +977,13 @@ impl BlockPrototype {
         let replacement = format!("[[{stem}]]");
         self.commit_mark();
         let now = self.now();
-        commands::replace_range(
+        commands::replace_range_as(
             &mut self.doc,
             &mut self.sel,
             &mut self.history,
             state.trigger_offset..replace_end,
             &replacement,
+            nmd_engine::CommandKind::Edit,
             now,
         );
         self.sel = Selection::collapsed(

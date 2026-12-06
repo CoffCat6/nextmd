@@ -328,7 +328,7 @@ pub fn table_insert_col_right(
             text: cell_insert.to_string(),
         });
     }
-    history.record_batch(edits, CommandKind::Input, now);
+    history.record_batch(edits, CommandKind::Table, now);
     let cls = doc.line_start(cur_line);
     let cle = doc.line_end(cur_line);
     let cur_text = doc.text_slice(cls..cle);
@@ -375,7 +375,7 @@ pub fn table_delete_current_col(
     if edits.is_empty() {
         return false;
     }
-    history.record_batch(edits, CommandKind::Delete, now);
+    history.record_batch(edits, CommandKind::Table, now);
     let block_start = doc.line_start(first_line);
     *sel = Selection::collapsed(sel.head.clamp(block_start, doc.len_bytes()));
     true
@@ -516,7 +516,7 @@ pub fn table_set_alignment(
                 text: marker.to_string(),
             },
         ],
-        CommandKind::Input,
+        CommandKind::Table,
         now,
     );
     let cls = doc.line_start(cur_line);
@@ -609,7 +609,7 @@ pub fn table_insert_col_left(
             text: cell_insert.to_string(),
         });
     }
-    history.record_batch(edits, CommandKind::Input, now);
+    history.record_batch(edits, CommandKind::Table, now);
     let cls = doc.line_start(cur_line);
     let cle = doc.line_end(cur_line);
     let cur_text = doc.text_slice(cls..cle);
@@ -1172,7 +1172,7 @@ fn clear_selection_inside_table_pipes(
         }
     }
     if !edits.is_empty() {
-        history.record_batch(edits, CommandKind::Delete, now);
+        history.record_batch(edits, CommandKind::Table, now);
     }
     *sel = Selection::collapsed(caret_after.min(doc.len_bytes()));
     true

@@ -29,7 +29,7 @@ use nmd_core::{
     BlockKind, Document, ImageSize, InlineSpan, InlineStyle, RenderedInline,
     inline::{parse_inline, parse_inline_with_defs},
 };
-use nmd_engine::{History, Selection, commands, cursor};
+use nmd_engine::{History, Rewrites, Selection, commands, cursor};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -385,6 +385,23 @@ fn syntect_theme_name(dark: bool) -> &'static str {
 }
 
 const LINE_GAP: f32 = 10.;
+
+/// 自动保存的最长等待：从第一处未保存的编辑（或上一次自动保存）算起，
+/// 一直不停手也最多这么久就落盘一次，不会因为一直在输入而无限期推后。
+const AUTOSAVE_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// 最长等待已到时的最短间隔：把同一帧里的几次编辑并成一次保存。
+const AUTOSAVE_MIN_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// 自动保存还要等多久：距最后一次编辑 `debounce`，但从第一处未保存的编辑起
+/// 已经过了 `elapsed` 时，最多再等到 [`AUTOSAVE_MAX_WAIT`]。
+pub(crate) fn autosave_wait(
+    elapsed: std::time::Duration,
+    debounce: std::time::Duration,
+) -> std::time::Duration {
+    debounce
+        .min(AUTOSAVE_MAX_WAIT.saturating_sub(elapsed))
+        .max(AUTOSAVE_MIN_WAIT)
+}
 
 pub fn ime_backend() -> &'static str {
     if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
@@ -773,6 +790,8 @@ pub struct BlockPrototype {
     pending_window_close_after_save: bool,
     /// 自动保存防抖代次：每次编辑 +1，只有最新代次的定时器生效。
     save_generation: u64,
+    /// 第一处未保存的编辑（或上一次自动保存）的时刻：自动保存最长只推后这么久。
+    dirty_since: Option<std::time::Instant>,
     /// 顶栏提示（如"已从崩溃快照恢复"）。
     note: Option<String>,
     /// 状态栏短暂提示自动清除代次。
@@ -1196,6 +1215,7 @@ impl BlockPrototype {
             allow_window_close: false,
             pending_window_close_after_save: false,
             save_generation: 0,
+            dirty_since: None,
             note: None,
             note_gen: 0,
             last_editor_scroll_y: Cell::new(0.0),
@@ -1375,6 +1395,7 @@ impl BlockPrototype {
         self.hit_test.borrow_mut().table_cells.clear();
         self.preview_hit_test.borrow_mut().preview_entries.clear();
         self.dirty = false;
+        self.dirty_since = None;
         self.save_generation += 1; // 取消在途自动保存
         self.sync_col();
         if let Some((target_path, jump_off)) = self.pending_jump_offset.take()
@@ -1651,6 +1672,7 @@ impl BlockPrototype {
         self.external_modified = false;
         self.path = Some(path);
         self.dirty = false;
+        self.dirty_since = None;
         cx.notify();
     }
 
@@ -1671,21 +1693,38 @@ impl BlockPrototype {
         self.search_history_draft = None;
     }
 
-    /// 保存并迁移临时图片资源后更新路径与文档正文（保持光标位置并刷新缓存）。
+    /// 保存并迁移临时图片资源后更新路径与文档正文。
+    ///
+    /// 迁移只把正文里的临时路径改写成 `assets/` 相对路径，撤销栈按同一规则同步
+    /// （[`History::remap`]），光标跟着改写处平移，所以保存不必丢掉撤销历史。
+    /// 改写规则与正文对不上（理论上不该发生）时退回清空撤销栈。
     pub fn apply_saved_migration(
         &mut self,
         path: std::path::PathBuf,
         content: &str,
+        rewrites: &Rewrites,
         cx: &mut Context<Self>,
     ) {
         if self.content() != content {
-            let saved_cursor = self.sel.head;
+            let (head, anchor) = (
+                rewrites.shift(self.sel.head),
+                rewrites.shift(self.sel.anchor),
+            );
+            let mut history = std::mem::take(&mut self.history);
+            if rewrites.apply_to(&self.doc.to_markdown()) != content
+                || !history.remap(&self.doc, rewrites)
+            {
+                history = History::new();
+            }
             self.set_document(Some(&path), content, cx);
-            let clamped = saved_cursor.min(self.doc.len_bytes());
-            self.sel = Selection::collapsed(clamped);
+            self.history = history.clone();
+            let limit = self.doc.len_bytes();
+            let (head, anchor) = (head.min(limit), anchor.min(limit));
+            self.sel = Selection { head, anchor };
             if !self.tabs.is_empty() {
                 let slot = self.active_tab.min(self.tabs.len() - 1);
-                self.tabs[slot].cursor = clamped;
+                self.tabs[slot].cursor = head;
+                self.tabs[slot].history = history;
             }
             self.sync_col();
             cx.notify();
@@ -1698,6 +1737,7 @@ impl BlockPrototype {
         self.disk_mtime = Self::read_disk_mtime(self.path.as_deref());
         self.external_modified = false;
         self.dirty = false;
+        self.dirty_since = None;
         // 刚写盘：索引里的旧内容必须失效（否则搜索仍看到保存前的版本）
         if let Some(path) = self.path.clone()
             && let Ok(mut index) = self.workspace_index.lock()
@@ -1785,6 +1825,8 @@ impl BlockPrototype {
     }
 
     /// 每次编辑后调用：标记脏 + 按设置的防抖延迟触发自动保存（0 = 仅手动保存）。
+    /// 一直有编辑时也不会无限期推后：从第一处未保存的编辑算起最多等
+    /// [`AUTOSAVE_MAX_WAIT`]（见 [`autosave_wait`]）。
     fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
         self.save_generation += 1;
@@ -1792,16 +1834,24 @@ impl BlockPrototype {
         if delay_ms == 0 {
             return;
         }
+        // 用执行器的时钟而不是 `Instant::now()`：测试里它跟着模拟时钟走
+        let now = cx.background_executor().now();
+        let since = *self.dirty_since.get_or_insert(now);
+        let wait = autosave_wait(
+            now.saturating_duration_since(since),
+            std::time::Duration::from_millis(delay_ms),
+        );
         let generation = self.save_generation;
         cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(delay_ms))
-                .await;
+            cx.background_executor().timer(wait).await;
             view.update(cx, |view, cx| {
                 // 期间又有编辑 → 本代次作废，由最新代次的定时器接管
                 if view.save_generation == generation {
                     view.dirty = true;
                     view.save_generation += 1; // 防止重复触发
+                    // 最长等待从这次自动保存重新算起：未命名文档只写恢复快照、仍是「脏」的，
+                    // 不能每敲一下就再写一遍
+                    view.dirty_since = Some(cx.background_executor().now());
                     cx.emit(EditorEvent::AutosaveDue);
                 }
             })

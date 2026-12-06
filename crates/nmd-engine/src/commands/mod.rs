@@ -13,9 +13,9 @@ mod table;
 
 pub use editing::{
     backspace, delete_forward, delete_range, enter, indent, indent_with, insert_smart_text,
-    insert_text, move_down, move_end, move_home, move_left, move_right, move_up, move_word_left,
-    move_word_right, outdent, outdent_with, paste, replace_range, select_all, selection_text,
-    smart_backspace,
+    insert_text, insert_text_as, move_down, move_end, move_home, move_left, move_right, move_up,
+    move_word_left, move_word_right, outdent, outdent_with, paste, replace_range, replace_range_as,
+    select_all, selection_text, smart_backspace,
 };
 pub use formatting::{
     LinePrefixMode, duplicate_lines, insert_code_block, insert_link, insert_math_block,

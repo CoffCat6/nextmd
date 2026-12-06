@@ -199,12 +199,13 @@ impl BlockPrototype {
         if let Some(range) = ghost.replace_range {
             let len = self.doc.len_bytes();
             let clamped = range.start.min(len)..range.end.min(len);
-            commands::replace_range(
+            commands::replace_range_as(
                 &mut self.doc,
                 &mut self.sel,
                 &mut self.history,
                 clamped,
                 &ghost.text,
+                nmd_engine::CommandKind::Edit,
                 now,
             );
         } else {

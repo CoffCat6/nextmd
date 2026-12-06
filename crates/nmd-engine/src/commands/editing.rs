@@ -63,12 +63,25 @@ pub fn select_all(doc: &Document, sel: &mut Selection) {
 // 编辑（打字 / 删除 / 粘贴 / Enter 续行）
 // ---------------------------------------------------------------------------
 
-/// 在光标处插入文本；选区非空时先替换选区（打字覆盖选区）。
+/// 在光标处插入文本；选区非空时先替换选区（打字覆盖选区）。记为一次键入。
 pub fn insert_text(
     doc: &mut Document,
     sel: &mut Selection,
     history: &mut History,
     text: &str,
+    now: std::time::Instant,
+) {
+    insert_text_as(doc, sel, history, text, CommandKind::Input, now);
+}
+
+/// [`insert_text`] 的指定命令类型版本：粘贴、行复制这类成批插入各有自己的事务类型，
+/// 不和前后 800ms 内的键入并成同一个撤销事务。
+pub fn insert_text_as(
+    doc: &mut Document,
+    sel: &mut Selection,
+    history: &mut History,
+    text: &str,
+    kind: CommandKind,
     now: std::time::Instant,
 ) {
     let range = sel.range();
@@ -79,12 +92,12 @@ pub fn insert_text(
                 at: range.start,
                 text: text.to_string(),
             },
-            CommandKind::Input,
+            kind,
             now,
         );
         *sel = Selection::collapsed(end);
     } else {
-        replace_range(doc, sel, history, range, text, now);
+        replace_range_as(doc, sel, history, range, text, kind, now);
     }
 }
 
@@ -301,13 +314,26 @@ pub fn delete_forward(
     delete_range(doc, sel, history, sel.head..end, now);
 }
 
-/// 用文本替换给定区间，整批记录事务（选区替换 / IME 提交共用）。
+/// 用文本替换给定区间，整批记录为一个键入事务（选区替换 / IME 提交共用）。
 pub fn replace_range(
     doc: &mut Document,
     sel: &mut Selection,
     history: &mut History,
     range: std::ops::Range<usize>,
     text: &str,
+    now: std::time::Instant,
+) {
+    replace_range_as(doc, sel, history, range, text, CommandKind::Input, now);
+}
+
+/// [`replace_range`] 的指定命令类型版本。
+pub fn replace_range_as(
+    doc: &mut Document,
+    sel: &mut Selection,
+    history: &mut History,
+    range: std::ops::Range<usize>,
+    text: &str,
+    kind: CommandKind,
     now: std::time::Instant,
 ) {
     let removed = doc.delete(range.clone());
@@ -323,7 +349,7 @@ pub fn replace_range(
                 text: text.to_string(),
             },
         ],
-        CommandKind::Input,
+        kind,
         now,
     );
     *sel = Selection::collapsed(range.start + text.len());
@@ -363,7 +389,7 @@ pub fn paste(
     text: &str,
     now: std::time::Instant,
 ) {
-    insert_text(doc, sel, history, text, now);
+    insert_text_as(doc, sel, history, text, CommandKind::Paste, now);
 }
 
 /// Enter（键盘命令状态机的块类型分支）：

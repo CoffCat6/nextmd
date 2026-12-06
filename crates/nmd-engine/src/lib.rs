@@ -21,7 +21,7 @@ pub mod history;
 pub mod search;
 pub mod selection;
 
-pub use history::{CommandKind, History, RopeEdit};
+pub use history::{CommandKind, History, Rewrites, RopeEdit};
 pub use search::{
     SearchOptions, find_all, find_all_in_text, find_all_with_options, find_all_with_search,
     find_next, find_next_with_options, find_next_with_search, find_prev, find_prev_with_options,

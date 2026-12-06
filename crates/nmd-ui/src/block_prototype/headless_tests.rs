@@ -222,6 +222,205 @@ fn workspace_replace_makes_no_plan_when_nothing_matches(cx: &mut TestAppContext)
     assert!(cx.debug_bounds("workspace-replace-all").is_some());
 }
 
+/// 把光标放到文档末尾、带着撤销记录地写入 `text`（走引擎命令，等同一次键入）。
+fn type_text(this: &mut BlockPrototype, text: &str, cx: &mut Context<BlockPrototype>) {
+    let at = this.doc.len_bytes();
+    let mut sel = Selection::collapsed(at);
+    commands::insert_text(
+        &mut this.doc,
+        &mut sel,
+        &mut this.history,
+        text,
+        std::time::Instant::now(),
+    );
+    this.sel = Selection::collapsed(sel.head);
+    this.mark_dirty(cx);
+    this.schedule_autosave(cx);
+}
+
+/// 让测试时钟前进 `step`，并把到点的定时器跑完。
+fn pass(cx: &mut VisualTestContext, step: std::time::Duration) {
+    cx.background_executor.advance_clock(step);
+    cx.run_until_parked();
+}
+
+#[test]
+fn autosave_wait_is_capped_by_the_time_since_the_first_unsaved_edit() {
+    use std::time::Duration;
+    let debounce = Duration::from_millis(800);
+    // 刚开始编辑：按防抖延迟等
+    assert_eq!(autosave_wait(Duration::ZERO, debounce), debounce);
+    assert_eq!(
+        autosave_wait(Duration::from_millis(4_000), debounce),
+        debounce
+    );
+    // 最长等待只剩 0.3 秒：只等这么久
+    assert_eq!(
+        autosave_wait(Duration::from_millis(4_700), debounce),
+        Duration::from_millis(300)
+    );
+    // 最长等待已到（或已过）：尽快保存，但留一点间隔把同一帧里的编辑并起来
+    assert_eq!(
+        autosave_wait(Duration::from_secs(30), debounce),
+        Duration::from_millis(50)
+    );
+    // 设置的延迟比最长等待还长：也只等最长等待
+    assert_eq!(
+        autosave_wait(Duration::ZERO, Duration::from_secs(60)),
+        AUTOSAVE_MAX_WAIT
+    );
+}
+
+#[gpui::test]
+fn autosave_fires_while_typing_never_stops(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let (view, cx) = cx.add_window_view(|_, cx| BlockPrototype::new(cx));
+    cx.run_until_parked();
+    // 记下编辑器发出的自动保存请求
+    let due = cx.update(|_, cx| cx.new(|_| 0usize));
+    let _subscription = cx.update(|_, cx| {
+        let due = due.clone();
+        cx.subscribe(&view, move |_, event: &EditorEvent, cx| {
+            if let EditorEvent::AutosaveDue = event {
+                due.update(cx, |count, _| *count += 1);
+            }
+        })
+    });
+    let saves = |cx: &mut VisualTestContext| due.read_with(cx, |count, _| *count);
+    let type_key = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |this, cx| type_text(this, "a", cx)))
+    };
+    // 自动保存延迟 1 秒
+    cx.update(|_, cx| view.update(cx, |this, _| this.settings.autosave_delay_ms = 1_000));
+
+    // 每 0.4 秒敲一下键、不停手。只看防抖的话 1 秒内总有新编辑，永远等不到；
+    // 实际从第一次编辑起最多 5 秒：第 13 下敲在 4.8 秒，距第一次编辑只剩 0.2 秒
+    let step = Duration::from_millis(400);
+    for _ in 0..13 {
+        pass(cx, step);
+        type_key(cx);
+    }
+    assert_eq!(saves(cx), 0, "还没到最长等待，不应提前保存");
+    pass(cx, Duration::from_millis(200));
+    assert_eq!(saves(cx), 1, "到了最长等待，即使还在输入也该保存一次");
+
+    // 最长等待从这次保存重新算起：接着再敲 10 下（3.6 秒）不会再触发
+    for _ in 0..10 {
+        pass(cx, step);
+        type_key(cx);
+    }
+    assert_eq!(saves(cx), 1, "不应每敲一下就保存");
+    // 停手满 1 秒：按防抖延迟保存
+    pass(cx, Duration::from_millis(1_100));
+    assert_eq!(saves(cx), 2);
+
+    // 落盘之后重新计：再编辑一次，按正常的防抖延迟来
+    cx.update(|_, cx| view.update(cx, |this, cx| this.set_saved(cx)));
+    type_key(cx);
+    pass(cx, Duration::from_millis(500));
+    assert_eq!(saves(cx), 2);
+    pass(cx, Duration::from_millis(600));
+    assert_eq!(saves(cx), 3);
+}
+
+#[gpui::test]
+fn saving_with_migrated_images_keeps_undo_and_the_caret(cx: &mut TestAppContext) {
+    let ws = TempWorkspace::new("migrate");
+    let doc = ws.file("a.md", "");
+    let (view, cx) = cx.add_window_view(|_, cx| BlockPrototype::new(cx));
+    cx.run_until_parked();
+    let tmp_path = "/tmp/nextmd-assets/a.png";
+    let new_path = "assets/a.png";
+    let migrated = format!("![]({new_path}) 甲");
+
+    // 粘贴一张临时图片（路径指向系统临时目录），光标停在图片后面，再打两个字
+    cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.set_document(Some(&doc), "", cx);
+            let mut sel = Selection::collapsed(0);
+            commands::paste(
+                &mut this.doc,
+                &mut sel,
+                &mut this.history,
+                &format!("![]({tmp_path})"),
+                std::time::Instant::now(),
+            );
+            this.sel = Selection::collapsed(sel.head);
+            this.mark_dirty(cx);
+        })
+    });
+    cx.update(|_, cx| view.update(cx, |this, cx| type_text(this, " 甲", cx)));
+
+    // 保存：图片迁进 assets/，正文里的路径被改写
+    let rewrites = Rewrites {
+        splices: vec![("![](".len(), tmp_path.len(), new_path.len())],
+        pairs: vec![(tmp_path.to_string(), new_path.to_string())],
+        stops: vec![')', '"', '\'', '<', '>'],
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            assert_eq!(
+                rewrites.apply_to(&this.doc.to_markdown()),
+                migrated,
+                "测试里的改写规则应当能重现迁移结果"
+            );
+            this.apply_saved_migration(doc.clone(), &migrated, &rewrites, cx);
+        })
+    });
+    cx.run_until_parked();
+
+    // 已保存、路径已登记；光标原本停在图片后面，路径变短后仍然停在图片后面
+    let (dirty, path, head, can_undo) = view.read_with(cx, |this, _| {
+        (
+            this.dirty,
+            this.path.clone(),
+            this.sel.head,
+            this.history.can_undo(),
+        )
+    });
+    assert!(!dirty);
+    assert_eq!(path.as_deref(), Some(doc.as_path()));
+    assert_eq!(head, migrated.len());
+    assert!(can_undo, "保存只是改写了图片路径，不应丢掉撤销历史");
+
+    // 撤销两步：先撤掉打的字，再撤掉图片；恢复出来的都是迁移后的内容
+    cx.update(|window, cx| view.update(cx, |this, cx| this.undo(&Undo, window, cx)));
+    assert_eq!(
+        view.read_with(cx, |this, _| this.doc.to_markdown()),
+        format!("![]({new_path})")
+    );
+    cx.update(|window, cx| view.update(cx, |this, cx| this.undo(&Undo, window, cx)));
+    assert_eq!(view.read_with(cx, |this, _| this.doc.to_markdown()), "");
+    // 重做两步回到保存后的正文
+    for _ in 0..2 {
+        cx.update(|window, cx| view.update(cx, |this, cx| this.redo(&Redo, window, cx)));
+    }
+    assert_eq!(
+        view.read_with(cx, |this, _| this.doc.to_markdown()),
+        migrated
+    );
+}
+
+#[gpui::test]
+fn saving_clears_undo_when_the_rewrite_does_not_explain_the_new_text(cx: &mut TestAppContext) {
+    let ws = TempWorkspace::new("migrate-fallback");
+    let doc = ws.file("a.md", "甲\n");
+    let (view, cx) = cx.add_window_view(|_, cx| BlockPrototype::new(cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.set_document(Some(&doc), "甲\n", cx);
+            type_text(this, "乙", cx);
+            assert!(this.history.can_undo());
+            // 改写规则解释不了新旧正文的差别：宁可清空撤销栈，也不带着错位的偏移
+            this.apply_saved_migration(doc.clone(), "丙\n", &Rewrites::default(), cx);
+            assert!(!this.history.can_undo());
+            assert_eq!(this.doc.to_markdown(), "丙\n");
+            assert!(!this.dirty);
+        })
+    });
+}
+
 #[test]
 fn temp_workspace_files_exist_under_the_workspace_dir() {
     let ws = TempWorkspace::new("smoke");

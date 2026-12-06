@@ -6,7 +6,7 @@ use nmd_core::{BlockKind, Document, ListMarker};
 use crate::history::{CommandKind, History, RopeEdit};
 use crate::selection::Selection;
 
-use super::editing::{delete_range, insert_text, replace_range};
+use super::editing::{delete_range, insert_text, insert_text_as, replace_range, replace_range_as};
 use super::table::{table_duplicate_row, table_move_row_down, table_move_row_up};
 
 /// 选区包裹/取消包裹（Ctrl+B/I 的行内标记）：
@@ -49,7 +49,7 @@ pub fn wrap_selection(
                     text: inner,
                 },
             ],
-            CommandKind::Input,
+            CommandKind::Format,
             now,
         );
         *sel = Selection {
@@ -72,7 +72,7 @@ pub fn wrap_selection(
                     text: wrapped,
                 },
             ],
-            CommandKind::Input,
+            CommandKind::Format,
             now,
         );
         // 选中包裹后的内容本身（再按一次即取消）
@@ -328,7 +328,7 @@ pub fn toggle_line_prefix(
     }
 
     if !edits.is_empty() {
-        history.record_batch(edits, CommandKind::Input, now);
+        history.record_batch(edits, CommandKind::Format, now);
         let max_len = doc.len_bytes();
         sel.anchor = (old_anchor as isize + anchor_delta).clamp(0, max_len as isize) as usize;
         sel.head = (old_head as isize + head_delta).clamp(0, max_len as isize) as usize;
@@ -362,7 +362,15 @@ pub fn move_lines_up(
     let full_range = prev_ls..cur_le;
     let old_anchor = sel.anchor;
     let old_head = sel.head;
-    replace_range(doc, sel, history, full_range, &swapped, now);
+    replace_range_as(
+        doc,
+        sel,
+        history,
+        full_range,
+        &swapped,
+        CommandKind::Edit,
+        now,
+    );
     sel.anchor = old_anchor.saturating_sub(shift);
     sel.head = old_head.saturating_sub(shift);
     true
@@ -395,7 +403,15 @@ pub fn move_lines_down(
     let full_range = cur_ls..next_le;
     let old_anchor = sel.anchor;
     let old_head = sel.head;
-    replace_range(doc, sel, history, full_range, &swapped, now);
+    replace_range_as(
+        doc,
+        sel,
+        history,
+        full_range,
+        &swapped,
+        CommandKind::Edit,
+        now,
+    );
     sel.anchor = (old_anchor + shift).min(doc.len_bytes());
     sel.head = (old_head + shift).min(doc.len_bytes());
     true
@@ -423,7 +439,14 @@ pub fn duplicate_lines(
     let old_anchor = sel.anchor;
     let old_head = sel.head;
     let mut temp_sel = Selection::collapsed(le);
-    insert_text(doc, &mut temp_sel, history, &insert_str, now);
+    insert_text_as(
+        doc,
+        &mut temp_sel,
+        history,
+        &insert_str,
+        CommandKind::Edit,
+        now,
+    );
     sel.anchor = (old_anchor + shift).min(doc.len_bytes());
     sel.head = (old_head + shift).min(doc.len_bytes());
 }

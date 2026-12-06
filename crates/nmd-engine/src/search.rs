@@ -486,7 +486,7 @@ pub fn replace_current_with_search(
                     text: final_replacement.clone(),
                 },
             ],
-            CommandKind::Input,
+            CommandKind::Replace,
             now,
         );
         *sel = Selection::collapsed(range.start + final_replacement.len());
@@ -594,7 +594,7 @@ pub fn replace_all_with_search(
             text: final_replacement,
         });
     }
-    history.record_batch(edits, CommandKind::Input, now);
+    history.record_batch(edits, CommandKind::Replace, now);
     // 光标落在首个匹配替换后的文本尾（首个匹配位置不受倒序替换影响）
     *sel = Selection::collapsed(first_start + first_len);
     count

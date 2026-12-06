@@ -4205,6 +4205,7 @@ dependencies = [
  "image",
  "nmd-ai",
  "nmd-core",
+ "nmd-engine",
  "nmd-export",
  "nmd-platform",
  "nmd-ui",

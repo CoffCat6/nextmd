@@ -1270,12 +1270,13 @@ impl BlockPrototype {
         }
         let now = self.now();
         let cursor_in_prefix = head < ls + content_start;
-        commands::replace_range(
+        commands::replace_range_as(
             &mut self.doc,
             &mut self.sel,
             &mut self.history,
             ls..ls + content_start,
             &new_prefix,
+            nmd_engine::CommandKind::Format,
             now,
         );
         if cursor_in_prefix {

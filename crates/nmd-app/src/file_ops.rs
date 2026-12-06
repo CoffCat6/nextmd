@@ -96,9 +96,9 @@ pub(crate) fn finish_save(
     path: PathBuf,
     content: String,
 ) {
-    let migrated = storage::migrate_temp_assets(&path, &content);
+    let migration = storage::migrate_temp_assets(&path, &content);
     // 换行还原：按目标文件既有风格写回（跨平台适配 §3.2）
-    let text = nmd_core::apply_line_ending(&migrated, detect_disk_line_ending(&path));
+    let text = nmd_core::apply_line_ending(&migration.text, detect_disk_line_ending(&path));
     let result = storage::save_atomic(&path, &text);
     match result {
         Ok(()) => {
@@ -106,7 +106,7 @@ pub(crate) fn finish_save(
             storage::clear_recovery(); // 已落盘，快照不再需要
             watcher::note_self_write();
             root.update(cx, |view, cx| {
-                view.apply_saved_migration(path, &migrated, cx);
+                view.apply_saved_migration(path, &migration.text, &migration.rewrites, cx);
                 view.set_note(None, cx);
             });
             refresh_recents(root, cx);
@@ -130,9 +130,9 @@ pub(crate) fn prompt_save_as(root: &Entity<BlockPrototype>, cx: &mut App) {
             let Ok(content) = root.update(cx, |view, _| view.content()) else {
                 return;
             };
-            let migrated = storage::migrate_temp_assets(&path, &content);
+            let migration = storage::migrate_temp_assets(&path, &content);
             // 换行还原：覆盖已存在文件时按其既有风格写回（跨平台适配 §3.2）
-            let text = nmd_core::apply_line_ending(&migrated, detect_disk_line_ending(&path));
+            let text = nmd_core::apply_line_ending(&migration.text, detect_disk_line_ending(&path));
             if let Err(err) = storage::save_atomic(&path, &text) {
                 eprintln!("保存失败：{err}");
                 let _ = root.update(cx, |view, cx| {
@@ -145,7 +145,7 @@ pub(crate) fn prompt_save_as(root: &Entity<BlockPrototype>, cx: &mut App) {
             let _ = storage::push_recent(&path);
             storage::clear_recovery();
             if let Err(err) = root.update(cx, |view, cx| {
-                view.apply_saved_migration(path, &migrated, cx);
+                view.apply_saved_migration(path, &migration.text, &migration.rewrites, cx);
                 view.set_note(None, cx);
                 view.on_save_as_finished(true, cx);
             }) {

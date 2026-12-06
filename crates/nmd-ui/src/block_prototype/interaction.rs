@@ -611,12 +611,13 @@ impl BlockPrototype {
         };
         let cursor_before = self.sel;
         let now = self.now();
-        commands::replace_range(
+        commands::replace_range_as(
             &mut self.doc,
             &mut self.sel,
             &mut self.history,
             pos..pos + 1,
             replacement,
+            nmd_engine::CommandKind::Edit,
             now,
         );
         self.sel = cursor_before; // 光标留在原处；仅同步列信息，不强制滚动回旧光标（防勾选远处复选框跳屏）
@@ -782,12 +783,13 @@ impl BlockPrototype {
         if new_line != line_text {
             self.commit_mark();
             let now = self.now();
-            commands::replace_range(
+            commands::replace_range_as(
                 &mut self.doc,
                 &mut self.sel,
                 &mut self.history,
                 ls..le,
                 &new_line,
+                nmd_engine::CommandKind::Edit,
                 now,
             );
             self.mark_dirty(cx);
