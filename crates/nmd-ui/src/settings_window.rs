@@ -1974,6 +1974,8 @@ mod keymap_ui_tests {
 
     #[gpui::test]
     fn shortcuts_tab_lists_every_customizable_command(cx: &mut TestAppContext) {
+        // apply_settings 会写全局界面语言：与语言用例串行
+        let _guard = crate::locale::test_lock();
         let (_window, mut cx) = open_shortcuts_tab(cx);
         for command in crate::keymap::COMMANDS {
             // 选择器是动态拼的：逐条查，避免借用逃逸
@@ -1997,6 +1999,8 @@ mod keymap_ui_tests {
 
     #[gpui::test]
     fn clicking_a_binding_starts_recording(cx: &mut TestAppContext) {
+        // apply_settings 会写全局界面语言：与语言用例串行
+        let _guard = crate::locale::test_lock();
         let (window, mut cx) = open_shortcuts_tab(cx);
         // 点第一行（「保存」）：窗口只有一屏高，下面的行要滚动才看得到
         let badge = bounds(&mut cx, "keymap-save-keys").expect("保存应有键位按钮");
@@ -2014,6 +2018,8 @@ mod keymap_ui_tests {
 
     #[gpui::test]
     fn unbinding_a_command_removes_only_its_keys(cx: &mut TestAppContext) {
+        // apply_settings 会写全局界面语言：与语言用例串行
+        let _guard = crate::locale::test_lock();
         let (window, mut cx) = open_shortcuts_tab(cx);
         cx.update(|_, cx| {
             window.update(cx, |this, cx| {
@@ -2037,6 +2043,8 @@ mod keymap_ui_tests {
 
     #[gpui::test]
     fn conflicts_are_reported_after_a_duplicate_binding(cx: &mut TestAppContext) {
+        // apply_settings 会写全局界面语言：与语言用例串行
+        let _guard = crate::locale::test_lock();
         let (window, mut cx) = open_shortcuts_tab(cx);
         cx.update(|_, cx| {
             window.update(cx, |this, cx| {
