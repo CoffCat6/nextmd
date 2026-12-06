@@ -793,6 +793,73 @@ fn toc_block_shows_its_marker_when_the_caret_is_inside(cx: &mut TestAppContext) 
     assert_eq!(boxes.len(), 2);
 }
 
+#[gpui::test]
+fn code_block_line_numbers_shift_the_text_and_wrap_by_default(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| BlockPrototype::new(cx));
+    cx.run_until_parked();
+    // 一行很长的代码：默认自动换行，不会长出编辑区
+    let long = "x".repeat(400);
+    let text = format!("```rust\nlet a = 1;\n{long}\n```\n\n末尾\n");
+    let measure = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |this, _| {
+            let ht = this.hit_test.borrow();
+            let at = |line: usize| &ht.entries[line - ht.entries_base];
+            // 正文段落（末尾一行）的起点就是版心左边界
+            let base = f32::from(at(5).origin.x);
+            let code = at(1);
+            // 第二行是那行超长代码：折行靠它看
+            let long_line = at(2);
+            (
+                f32::from(code.origin.x) - base,
+                long_line
+                    .wrapped
+                    .as_ref()
+                    .map(|w| w.wrap_boundaries().len()),
+            )
+        })
+    };
+    let set = |cx: &mut VisualTestContext, line_numbers: bool, wrap: bool| {
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.set_document(None, &text, cx);
+                this.settings.show_line_numbers = line_numbers;
+                this.settings.code_wrap = wrap;
+                this.settings_gen += 1;
+                this.sel = Selection::collapsed(text.len());
+            })
+        });
+        cx.run_until_parked();
+        draw(cx);
+    };
+
+    // 不显示行号：代码从 16px 内缩开始；默认自动换行
+    set(cx, false, true);
+    let (plain_x, wraps) = measure(cx);
+    assert!(
+        (plain_x - 16.0).abs() < 0.6,
+        "代码内容起点 {plain_x} 应为 16px 内缩"
+    );
+    assert!(
+        wraps.is_some_and(|n| n >= 1),
+        "默认自动换行：长代码行应折行（wrap_boundaries={wraps:?}）"
+    );
+
+    // 显示行号：代码内容再让出槽位
+    set(cx, true, true);
+    let (gutter_x, _) = measure(cx);
+    let gutter = code_gutter_width(text.lines().count());
+    assert!(
+        (gutter_x - (16.0 + gutter)).abs() < 0.6,
+        "显示行号后代码起点 {gutter_x} 应再让出 {gutter}px 槽位"
+    );
+    let numbers = view.read_with(cx, |this, _| this.painted_code_lines());
+    assert_eq!(numbers, 2, "围栏不编号，两行代码各一个行号");
+
+    // 关闭自动换行：长行不折行
+    set(cx, true, false);
+    assert_eq!(measure(cx).1, Some(0), "关闭自动换行后长行应不折行");
+}
+
 #[test]
 fn temp_workspace_files_exist_under_the_workspace_dir() {
     let ws = TempWorkspace::new("smoke");

@@ -635,7 +635,7 @@ impl Element for PreviewPane {
                 }
 
                 let indent = if matches!(kind, BlockKind::CodeBlock { .. }) {
-                    block_indent(Some(&kind), true, 0)
+                    block_indent(Some(&kind), true, 0, 0.0)
                 } else {
                     0.
                 };

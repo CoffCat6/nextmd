@@ -41,6 +41,8 @@ pub(super) struct PrepaintState {
     /// 目录块画出的各行，以及它们各自的点击命中区（目标标题的字节偏移）。
     toc_rows: Vec<TocRowPaint>,
     toc_boxes: Vec<(Bounds<Pixels>, usize)>,
+    /// 代码块内的行号（设置开启时收集）。
+    code_numbers: Vec<CodeLineNumber>,
 }
 
 /// 表格单个单元格在 prepaint 阶段完成塑形与行内公式排版后的数据。
@@ -160,7 +162,7 @@ pub(super) fn line_visual_count_with_code_wrap(
     } else {
         0
     };
-    let indent = block_indent(Some(&block.kind), false, quote_depth);
+    let indent = block_indent(Some(&block.kind), false, quote_depth, 0.0);
     let wrap_width = (content_width - indent).max(40.0);
     let mut est_w = 0.0f32;
     for ch in text.chars() {
@@ -538,6 +540,14 @@ pub(super) struct LineNumberPaint {
     pub(super) is_active_line: bool,
 }
 
+/// 代码块内的行号：块内第几行，画在代码内容左侧的槽位里。
+#[derive(Clone, Copy)]
+pub(super) struct CodeLineNumber {
+    pub(super) line_no: usize,
+    pub(super) origin: Point<Pixels>,
+    pub(super) font_size: Pixels,
+}
+
 /// 渲染态单行描述：
 /// `(内容, 行内跨度, 行首相对块起点的偏移, 行内公式区间, 行内图片区间, 脚注引用区间)`。
 pub(super) type RenderedBlockLine = (
@@ -612,6 +622,36 @@ pub(super) fn decode_image_bytes(key: &str) -> Option<(Arc<gpui::RenderImage>, u
         w,
         h,
     ))
+}
+
+/// 代码块内的行号：画在代码内容左侧的槽位里，右对齐。
+fn paint_code_line_numbers(
+    numbers: &[CodeLineNumber],
+    theme: &crate::theme::Theme,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for item in numbers {
+        let label = item.line_no.to_string();
+        let size = (f32::from(item.font_size) * 0.78).max(9.0);
+        let run = TextRun {
+            len: label.len(),
+            font: gpui::font("monospace"),
+            color: rgb(theme.muted).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped =
+            window
+                .text_system()
+                .shape_line(SharedString::from(label), px(size), &[run], None);
+        // 槽位右边缘固定：起始 16 + 槽宽 - 右侧留白
+        let gutter_right = item.origin.x + px(code_gutter_width(9999) - 8.0);
+        let x = gutter_right - shaped.width;
+        let y = item.origin.y + px((f32::from(item.font_size) * 1.2 - size * 1.25) / 2.0);
+        let _ = shaped.paint(point(x, y), px(size * 1.25), window, cx);
+    }
 }
 
 /// 行号栏绘制：把行号画在版心左侧的 padding 区。
@@ -915,6 +955,8 @@ impl Element for BlocksElement {
             let mut line_numbers: Vec<LineNumberPaint> = Vec::new();
             let mut toc_rows: Vec<TocRowPaint> = Vec::new();
             let mut toc_boxes: Vec<(Bounds<Pixels>, usize)> = Vec::new();
+            // 代码块内的行号（块内从 1 数，不是文档行号）
+            let mut code_numbers: Vec<CodeLineNumber> = Vec::new();
             let show_line_numbers = view.settings.show_line_numbers;
             let active_line = doc.line_of(sel.head.min(doc.len_bytes()));
             // 当前块的渲染态行（跨行复用；每帧每块构建一次而非每行一次）
@@ -1146,9 +1188,36 @@ impl Element for BlocksElement {
                     let quote_depth = matches!(kind.as_ref(), Some(BlockKind::Quote))
                         .then(|| quote_depth_of_line(&text))
                         .unwrap_or(0);
-                    let indent = block_indent(kind.as_ref(), true, quote_depth);
+                    // 代码块：块内行号槽位（围栏行不编号，与 Typora / VS Code 一致）
+                    let code_number = if is_code {
+                        if let Some(index) = block {
+                            let b = doc.block(index);
+                            let first_l = doc.line_of(b.start);
+                            let last_l = doc.line_of(b.end.saturating_sub(1).max(b.start));
+                            let is_fence =
+                                (line == first_l || line == last_l) && is_fence_line(text.trim());
+                            (!is_fence).then(|| line - first_l)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let gutter = if show_line_numbers && code_number.is_some() {
+                        code_gutter_width(doc.line_count())
+                    } else {
+                        0.0
+                    };
+                    let indent = block_indent(kind.as_ref(), true, quote_depth, gutter);
                     let origin = point(bounds.origin.x + px(indent), y);
                     let width = bounds.size.width - px(indent);
+                    if show_line_numbers && let Some(n) = code_number {
+                        code_numbers.push(CodeLineNumber {
+                            line_no: n,
+                            origin: point(bounds.origin.x + px(16.0), y),
+                            font_size,
+                        });
+                    }
                     let hide_this_fence = if let (true, Some(idx)) = (is_code, block) {
                         let b = doc.block(idx);
                         let fl = doc.line_of(b.start);
@@ -2406,6 +2475,7 @@ impl Element for BlocksElement {
                 row_fixes,
                 toc_rows,
                 toc_boxes,
+                code_numbers,
             )
         };
 
@@ -2441,6 +2511,7 @@ impl Element for BlocksElement {
             _,
             toc_rows,
             toc_boxes,
+            code_numbers,
         ) = loop {
             pass += 1;
             let mut out = layout_pass(window, cx);
@@ -2535,6 +2606,7 @@ impl Element for BlocksElement {
             ghost_lines,
             toc_rows,
             toc_boxes,
+            code_numbers,
         }
     }
 
@@ -2570,6 +2642,10 @@ impl Element for BlocksElement {
             paint_clipped_entry_opt(entry, !code_wrap, window, cx);
         }
         paint_toc_rows(&prepaint.toc_rows, bounds, window, cx);
+        {
+            let theme = theme_of_window(window, &self.view.read(cx).settings);
+            paint_code_line_numbers(&prepaint.code_numbers, &theme, window, cx);
+        }
         if let Some((origin, row_h, lines)) = &prepaint.ghost_lines {
             for (idx, wrapped) in lines.iter().enumerate() {
                 let pt = if idx == 0 {
@@ -2666,6 +2742,7 @@ impl Element for BlocksElement {
         let table_cells = std::mem::take(&mut prepaint.table_cells);
         let image_boxes = std::mem::take(&mut prepaint.image_boxes);
         let toc_boxes = std::mem::take(&mut prepaint.toc_boxes);
+        let code_numbers = std::mem::take(&mut prepaint.code_numbers);
         let math_boxes = std::mem::take(&mut prepaint.math_boxes);
         let footnote_boxes = std::mem::take(&mut prepaint.footnote_boxes);
         let footnote_back_boxes = std::mem::take(&mut prepaint.footnote_back_boxes);
@@ -2681,6 +2758,7 @@ impl Element for BlocksElement {
             ht.code_lang_boxes = code_lang_boxes;
             ht.image_boxes = image_boxes;
             ht.toc_boxes = toc_boxes;
+            ht.code_numbers = code_numbers;
             ht.math_boxes = math_boxes;
             ht.footnote_boxes = footnote_boxes;
             ht.footnote_back_boxes = footnote_back_boxes;

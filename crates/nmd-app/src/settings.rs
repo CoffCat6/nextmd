@@ -42,7 +42,8 @@ pub struct Settings {
     pub focus_mode: bool,
     /// 打字机滚动开关。
     pub typewriter_scroll: bool,
-    /// 代码块自动换行开关。
+    /// 代码块自动换行开关（默认开启：长行折行）。
+    #[serde(default = "default_true")]
     pub code_wrap: bool,
     /// 启动时是否恢复上次会话。
     pub restore_session: bool,
@@ -102,6 +103,9 @@ fn default_ai_context_before() -> u32 {
 fn default_ai_context_after() -> u32 {
     400
 }
+fn default_true() -> bool {
+    true
+}
 fn default_theme_dark() -> String {
     "tokyo-night".into()
 }
@@ -146,7 +150,7 @@ impl Default for Settings {
             tab_spaces: 2,
             focus_mode: false,
             typewriter_scroll: false,
-            code_wrap: false,
+            code_wrap: true,
             restore_session: true,
             show_line_numbers: false,
             ai_endpoint: "https://api.openai.com/v1".into(),

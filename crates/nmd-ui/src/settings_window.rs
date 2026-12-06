@@ -1147,11 +1147,22 @@ impl Render for SettingsWindow {
                     ))
                     .child(toggle_switch_row(
                         "显示行号栏",
-                        "在版心左侧显示行号（不改变正文宽度与点击定位）",
+                        "在版心左侧显示文档行号，代码块里另外显示块内行号",
                         self.settings.show_line_numbers,
                         &theme,
                         |this, _, _, cx| {
                             this.settings.show_line_numbers = !this.settings.show_line_numbers;
+                            this.apply_settings(cx);
+                        },
+                        cx,
+                    ))
+                    .child(toggle_switch_row(
+                        "代码块自动换行",
+                        "关闭后长代码行不折行（放进代码块卡片里裁掉右侧）",
+                        self.settings.code_wrap,
+                        &theme,
+                        |this, _, _, cx| {
+                            this.settings.code_wrap = !this.settings.code_wrap;
                             this.apply_settings(cx);
                         },
                         cx,

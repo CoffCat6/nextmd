@@ -567,7 +567,7 @@ pub struct UiSettings {
     pub focus_mode: bool,
     /// 打字机滚动：编辑与移动光标时保持当前行居中。
     pub typewriter_scroll: bool,
-    /// 代码块是否自动换行（默认 false，保持水平紧凑展示）。
+    /// 代码块是否自动换行（默认 true：长行折行，不出现需要左右拖动的超长行）。
     pub code_wrap: bool,
     /// 启动时自动恢复上次会话（工作区/标签页/窗口几何）。
     pub restore_session: bool,
@@ -613,7 +613,7 @@ impl Default for UiSettings {
             tab_spaces: 2,
             focus_mode: false,
             typewriter_scroll: false,
-            code_wrap: false,
+            code_wrap: true,
             restore_session: true,
             show_line_numbers: false,
             ai_endpoint: "https://api.openai.com/v1".into(),

@@ -1066,6 +1066,16 @@ struct HitTestCache {
     footnote_back_boxes: Vec<FootnoteBackHitBox>,
     /// 目录块各行的命中区（点击跳到对应标题）。
     toc_boxes: Vec<(gpui::Bounds<Pixels>, usize)>,
+    /// 本帧画出的代码块内行号（无窗口测试据此核对行号是否按围栏跳过）。
+    code_numbers: Vec<crate::block_prototype::editor_element::CodeLineNumber>,
+}
+
+#[cfg(test)]
+impl BlockPrototype {
+    /// 本帧画出的代码块内行号个数。
+    pub(super) fn painted_code_lines(&self) -> usize {
+        self.hit_test.borrow().code_numbers.len()
+    }
 }
 
 /// Slash `/` 块命令菜单状态。
@@ -2096,8 +2106,8 @@ use editor_element::{
 };
 use history_panel::{HistoryPanel, history_view};
 use layout::{
-    block_indent, extract_math_formula, footnote_number_for, image_block_display_height,
-    is_fence_line, item_prefix, quote_depth_of_line, spans_for_line,
+    block_indent, code_gutter_width, extract_math_formula, footnote_number_for,
+    image_block_display_height, is_fence_line, item_prefix, quote_depth_of_line, spans_for_line,
 };
 use menu::{MenuBarState, render_context_menu, render_menu_button};
 use palette::{

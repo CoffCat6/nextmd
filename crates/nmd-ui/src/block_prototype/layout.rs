@@ -103,11 +103,23 @@ pub(crate) fn quote_line_spans(
 // 版面度量（纯数值，无绘制依赖）
 // ---------------------------------------------------------------------------
 
-/// 行缩进（像素）。`quote_depth` 仅对 Quote 块生效（嵌套层递增缩进）。
-pub(crate) fn block_indent(kind: Option<&BlockKind>, is_source: bool, quote_depth: u8) -> f32 {
+/// 代码块行号槽位的宽度：左边距加「位数 × 等宽数字宽」。
+pub(crate) fn code_gutter_width(line_count: usize) -> f32 {
+    let digits = line_count.max(1).to_string().len() as f32;
+    8.0 + digits * 7.0
+}
+
+/// 行缩进（像素）。`quote_depth` 仅对 Quote 块生效（嵌套层递增缩进）；
+/// `code_gutter` 是代码块行号槽位要多让出的宽度（不显示行号时传 0）。
+pub(crate) fn block_indent(
+    kind: Option<&BlockKind>,
+    is_source: bool,
+    quote_depth: u8,
+    code_gutter: f32,
+) -> f32 {
     match kind {
         Some(BlockKind::Quote) => 20. + (quote_depth.saturating_sub(1) as f32) * 14.,
-        Some(BlockKind::CodeBlock { .. }) => 16.,
+        Some(BlockKind::CodeBlock { .. }) => 16. + code_gutter,
         Some(BlockKind::MathBlock) => 16.,
         Some(BlockKind::HtmlBlock) | Some(BlockKind::FootnoteDef { .. }) => 12.,
         // 渲染态任务行文字要给勾选框让位
@@ -347,13 +359,24 @@ mod tests {
 
     #[test]
     fn block_indent_covers_each_block_type() {
-        assert_eq!(block_indent(Some(&BlockKind::Quote), false, 1), 20.0);
-        assert_eq!(block_indent(Some(&BlockKind::Quote), false, 2), 34.0);
+        assert_eq!(block_indent(Some(&BlockKind::Quote), false, 1, 0.0), 20.0);
+        assert_eq!(block_indent(Some(&BlockKind::Quote), false, 2, 0.0), 34.0);
         assert_eq!(
-            block_indent(Some(&BlockKind::CodeBlock { info: None }), false, 1),
+            block_indent(Some(&BlockKind::CodeBlock { info: None }), false, 1, 0.0),
             16.0
         );
-        assert_eq!(block_indent(Some(&BlockKind::Paragraph), false, 1), 0.0);
+        assert_eq!(
+            block_indent(Some(&BlockKind::CodeBlock { info: None }), false, 1, 22.0),
+            38.0,
+            "行号槽位应加在代码块缩进上"
+        );
+        assert_eq!(code_gutter_width(9), 15.0, "1 位数：8 + 7");
+        assert_eq!(code_gutter_width(120), 29.0, "3 位数：8 + 21");
+        assert_eq!(code_gutter_width(12_345), 43.0, "5 位数：8 + 35");
+        assert_eq!(
+            block_indent(Some(&BlockKind::Paragraph), false, 1, 0.0),
+            0.0
+        );
         let task = BlockKind::ListItem {
             marker: ListMarker::Task {
                 marker: '-',
@@ -361,9 +384,9 @@ mod tests {
             },
             depth: 1,
         };
-        assert_eq!(block_indent(Some(&task), false, 1), 56.0);
+        assert_eq!(block_indent(Some(&task), false, 1, 0.0), 56.0);
         assert_eq!(
-            block_indent(Some(&task), true, 1),
+            block_indent(Some(&task), true, 1, 0.0),
             36.0,
             "源码态不给勾选框让位"
         );
