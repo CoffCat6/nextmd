@@ -9,6 +9,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::locale::tr;
+
 /// 一条可自定义的快捷键。
 #[derive(Debug, Clone, Copy)]
 pub struct CommandSpec {
@@ -511,6 +513,85 @@ pub const EXTRA_DEFAULTS: &[(&str, &str)] = &[
     ("ai_continue", "secondary-shift-a"),
     ("ai_polish", "secondary-shift-r"),
 ];
+
+impl CommandSpec {
+    /// 设置页显示的名字（跟随界面语言）。
+    pub fn display_label(&self) -> &'static str {
+        match self.id {
+            "save" => tr("保存", "Save"),
+            "save_as" => tr("另存为", "Save As"),
+            "open" => tr("打开文件", "Open File"),
+            "new" => tr("新建文档", "New Document"),
+            "open_folder" => tr("打开工作区文件夹", "Open Workspace Folder"),
+            "close_tab" => tr("关闭标签页", "Close Tab"),
+            "reopen_closed_tab" => tr("恢复刚关闭的标签页", "Reopen Closed Tab"),
+            "open_settings" => tr("打开设置", "Open Settings"),
+            "undo" => tr("撤销", "Undo"),
+            "redo" => tr("重做", "Redo"),
+            "copy" => tr("复制", "Copy"),
+            "cut" => tr("剪切", "Cut"),
+            "paste" => tr("粘贴", "Paste"),
+            "select_all" => tr("全选", "Select All"),
+            "duplicate_line" => tr("复制当前行", "Duplicate Line"),
+            "move_line_up" => tr("上移当前行", "Move Line Up"),
+            "move_line_down" => tr("下移当前行", "Move Line Down"),
+            "goto_line" => tr("跳转到行", "Go to Line"),
+            "find" => tr("查找与替换", "Find & Replace"),
+            "workspace_search" => tr("工作区搜索", "Workspace Search"),
+            "command_palette" => tr("命令面板", "Command Palette"),
+            "bold" => tr("加粗", "Bold"),
+            "italic" => tr("斜体", "Italic"),
+            "strikethrough" => tr("删除线", "Strikethrough"),
+            "highlight" => tr("高亮", "Highlight"),
+            "inline_code" => tr("行内代码", "Inline Code"),
+            "inline_math" => tr("行内公式", "Inline Math"),
+            "insert_link" => tr("插入链接", "Insert Link"),
+            "insert_code_block" => tr("插入代码块", "Insert Code Block"),
+            "insert_math_block" => tr("插入公式块", "Insert Math Block"),
+            "bullet_list" => tr("无序列表", "Bullet List"),
+            "ordered_list" => tr("有序列表", "Ordered List"),
+            "task_list" => tr("任务列表", "Task List"),
+            "quote" => tr("引用块", "Blockquote"),
+            "heading_1" => tr("一级标题", "Heading 1"),
+            "heading_2" => tr("二级标题", "Heading 2"),
+            "heading_3" => tr("三级标题", "Heading 3"),
+            "heading_4" => tr("四级标题", "Heading 4"),
+            "heading_5" => tr("五级标题", "Heading 5"),
+            "heading_6" => tr("六级标题", "Heading 6"),
+            "body_text" => tr("恢复正文", "Body Text"),
+            "indent" => tr("增加缩进", "Increase Indent"),
+            "outdent" => tr("减少缩进", "Decrease Indent"),
+            "toggle_preview" => tr("分栏预览", "Split Preview"),
+            "toggle_source" => tr("纯源码 / 所见即所得", "Source / WYSIWYG"),
+            "toggle_sidebar" => tr("显示 / 隐藏侧边栏", "Toggle Sidebar"),
+            "next_tab" => tr("下一个标签页", "Next Tab"),
+            "prev_tab" => tr("上一个标签页", "Previous Tab"),
+            "quick_open" => tr("快速切换文件", "Quick Switch"),
+            "zoom_in" => tr("放大字号", "Zoom In"),
+            "zoom_out" => tr("缩小字号", "Zoom Out"),
+            "zoom_reset" => tr("重置字号", "Reset Zoom"),
+            "export_html" => tr("导出 HTML", "Export HTML"),
+            "export_pdf" => tr("导出 PDF", "Export PDF"),
+            "export_docx" => tr("导出 DOCX", "Export DOCX"),
+            "ai_continue" => tr("AI 续写", "AI Continue"),
+            "ai_polish" => tr("AI 润色选区", "AI Polish Selection"),
+            "ai_custom" => tr("AI 自定义指令", "AI Custom Instruction"),
+            _ => self.label,
+        }
+    }
+
+    /// 设置页的分组名（跟随界面语言）。
+    pub fn display_category(&self) -> &'static str {
+        match self.category {
+            "文件" => tr("文件", "File"),
+            "编辑" => tr("编辑", "Edit"),
+            "格式" => tr("格式", "Format"),
+            "视图" => tr("视图", "View"),
+            "导出与 AI" => tr("导出与 AI", "Export & AI"),
+            other => other,
+        }
+    }
+}
 
 /// 按 id 查命令。
 pub fn spec(id: &str) -> Option<&'static CommandSpec> {

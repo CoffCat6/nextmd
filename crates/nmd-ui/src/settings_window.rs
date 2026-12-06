@@ -1541,7 +1541,8 @@ impl Render for SettingsWindow {
                     if command.category != last_category {
                         last_category = command.category;
                         rows.push(
-                            setting_section_title(command.category, &theme).into_any_element(),
+                            setting_section_title(command.display_category(), &theme)
+                                .into_any_element(),
                         );
                     }
                     let keys = self.keys_for(command.id);
@@ -1583,9 +1584,14 @@ impl Render for SettingsWindow {
                         keys.clone().unwrap_or_else(|| "未绑定".to_string())
                     };
                     let note = if command.note.is_empty() {
-                        command.label.to_string()
+                        command.display_label().to_string()
                     } else {
-                        format!("{}（{}）", command.label, command.note)
+                        crate::locale::tr2(
+                            "{}（{}）",
+                            "{} ({})",
+                            command.display_label(),
+                            command.note,
+                        )
                     };
                     rows.push(
                         div()
