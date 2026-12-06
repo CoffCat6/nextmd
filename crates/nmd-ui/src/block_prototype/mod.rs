@@ -1064,6 +1064,8 @@ struct HitTestCache {
     math_boxes: Vec<MathHitBox>,
     footnote_boxes: Vec<FootnoteHitBox>,
     footnote_back_boxes: Vec<FootnoteBackHitBox>,
+    /// 目录块各行的命中区（点击跳到对应标题）。
+    toc_boxes: Vec<(gpui::Bounds<Pixels>, usize)>,
 }
 
 /// Slash `/` 块命令菜单状态。
@@ -1089,6 +1091,8 @@ struct PreviewHitTestCache {
     preview_entries_base: usize,
     preview_entries: Vec<(Point<Pixels>, Pixels)>,
     preview_code_copy_boxes: Vec<(gpui::Bounds<Pixels>, usize)>,
+    /// 目录块各行的命中区（点击跳到对应标题）。
+    toc_boxes: Vec<(gpui::Bounds<Pixels>, usize)>,
 }
 
 impl BlockPrototype {
@@ -1497,6 +1501,7 @@ impl BlockPrototype {
         self.hit_test.borrow_mut().entries.clear();
         self.hit_test.borrow_mut().task_boxes.clear();
         self.hit_test.borrow_mut().table_cells.clear();
+        self.hit_test.borrow_mut().toc_boxes.clear();
         self.preview_hit_test.borrow_mut().preview_entries.clear();
         self.dirty = false;
         self.dirty_since = None;
@@ -2106,16 +2111,17 @@ use panels::{WorkspaceReplaceControls, search_bar, sidebar_drawer, tabs_bar};
 use preview::{PreviewPane, resolve_image_url, split_table_cells, table_alignments};
 use render_helpers::{
     CodeCopyBadge, FootnoteBackHitBox, FootnoteHitBox, ImageHitBox, MathHitBox, MathPreviewCard,
-    PaintedImage, apply_mark_underline, block_font_size, build_code_block_card,
+    PaintedImage, TocRowPaint, apply_mark_underline, block_font_size, build_code_block_card,
     build_math_block_card, build_math_preview_card, build_quote_card_for_block,
     build_thematic_break_quads, cached_table_layout, caret_color_for_offset,
     centered_band_for_glyphs, centered_line_band, ensure_italic_fallback, hidden_line_entry,
     highlight_code_block, line_visual, math_cache_key, math_font_tenths, paint_clipped_entry,
     paint_clipped_entry_opt, paint_code_copy_badge, paint_code_copy_badge_with_lang, paint_images,
-    paint_math_preview_card, paint_table_row, paint_task_checkmarks, place_footnote_refs,
-    place_inline_images, place_inline_math_images, prepaint_image_block, prepaint_math_block_line,
-    prepaint_table_row, prepare_rendered_line_with_inline_math, runs_from_spans, shape_ghost_line,
-    spawn_image_requests, spawn_math_requests, store_code_cache_updates, theme_of_window,
+    paint_math_preview_card, paint_table_row, paint_task_checkmarks, paint_toc_rows,
+    place_footnote_refs, place_inline_images, place_inline_math_images, prepaint_image_block,
+    prepaint_math_block_line, prepaint_table_row, prepare_rendered_line_with_inline_math,
+    runs_from_spans, shape_ghost_line, shape_toc_rows, spawn_image_requests, spawn_math_requests,
+    store_code_cache_updates, theme_of_window, toc_row_count,
 };
 
 /// 按滚动比例将一侧面板滚动位置映射为另一侧面板目标偏移（`max_*` 为正滚动范围）。

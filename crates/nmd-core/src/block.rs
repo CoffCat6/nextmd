@@ -20,6 +20,8 @@ pub enum BlockKind {
     MathBlock,
     /// 分割线。
     ThematicBreak,
+    /// 目录块（单独一行的 `[TOC]` / `[目录]`）：渲染态按文档标题生成目录，点击条目跳转。
+    Toc,
     /// GFM 表格（源文本含全部行；单元格在渲染时按列切分）。
     Table { alignments: Vec<TableAlignment> },
     /// 独立图片行 `![alt](url)`（渲染态加载并绘制本地图片；size 为可选尺寸标注）。

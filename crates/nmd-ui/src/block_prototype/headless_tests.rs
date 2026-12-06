@@ -668,6 +668,131 @@ fn history_tab_explains_when_there_is_nothing_to_show(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("history-tab").is_some());
 }
 
+/// 载入文档并把光标放到末尾（目录块不在光标所在块里才会渲染成目录）。
+fn load_with_caret_at_end(
+    view: &gpui::Entity<BlockPrototype>,
+    cx: &mut VisualTestContext,
+    text: &str,
+) {
+    cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.set_document(None, text, cx);
+            this.sel = Selection::collapsed(text.len());
+            this.sidebar_open = false;
+            this.sync_col();
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+}
+
+#[gpui::test]
+fn toc_block_lists_headings_and_jumps_on_click(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| BlockPrototype::new(cx));
+    cx.run_until_parked();
+    let text = "[TOC]\n\n# 第一节\n\n正文\n\n## 小节\n\n# 第二节\n";
+    load_with_caret_at_end(&view, cx, text);
+
+    // 目录块占「标题数」行：三个标题就是三行，每行一个点击命中区
+    let (toc_height, pitch, boxes, outlines) = view.read_with(cx, |this, _| {
+        let pitch = this.settings.base_font_size * this.settings.line_height.max(1.0) + LINE_GAP;
+        (
+            this.line_heights[0],
+            pitch,
+            this.hit_test.borrow().toc_boxes.clone(),
+            this.outline.clone(),
+        )
+    });
+    assert_eq!(outlines.len(), 3);
+    assert_eq!(boxes.len(), 3, "每个标题一行、一个命中区");
+    let (top, bottom) = (6.0, 10.0);
+    assert!(
+        (toc_height - (3.0 * pitch + top + bottom)).abs() < 0.6,
+        "目录行高 {toc_height} 应为三行 {pitch} 加上下边距"
+    );
+    for (row, (bounds, target)) in boxes.iter().enumerate() {
+        assert_eq!(
+            *target,
+            text.find(["# 第一节", "## 小节", "# 第二节"][row]).unwrap(),
+            "第 {row} 行应指向对应的标题"
+        );
+        assert!(
+            (f32::from(bounds.size.height) - pitch).abs() < 0.6,
+            "第 {row} 行命中区高度 {:?} 应为一行 {pitch}",
+            bounds.size.height
+        );
+        if row > 0 {
+            assert!(
+                f32::from(bounds.origin.y) >= f32::from(boxes[row - 1].0.bottom_right().y) - SLACK,
+                "目录各行应自上而下排列"
+            );
+        }
+    }
+
+    // 点第二行：光标跳到「## 小节」
+    cx.simulate_click(boxes[1].0.center(), Default::default());
+    cx.run_until_parked();
+    let line = view.read_with(cx, |this, _| this.doc.line_of(this.sel.head));
+    assert_eq!(
+        line,
+        this_line_of(text, "## 小节"),
+        "点击目录行应跳到对应标题"
+    );
+
+    // 没有标题的文档：目录块只有一行提示，没有命中区
+    load_with_caret_at_end(&view, cx, "[TOC]\n\n正文\n");
+    let (toc_height, boxes) = view.read_with(cx, |this, _| {
+        (
+            this.line_heights[0],
+            this.hit_test.borrow().toc_boxes.clone(),
+        )
+    });
+    assert!(boxes.is_empty());
+    assert!(
+        (toc_height - (pitch + top + bottom)).abs() < 0.6,
+        "没有标题时目录只占一行：{toc_height}"
+    );
+}
+
+/// `needle` 所在行的行号（从 0 数）。
+fn this_line_of(text: &str, needle: &str) -> usize {
+    text[..text.find(needle).unwrap()].matches('\n').count()
+}
+
+#[gpui::test]
+fn toc_block_shows_its_marker_when_the_caret_is_inside(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| BlockPrototype::new(cx));
+    cx.run_until_parked();
+    let text = "[TOC]\n\n# 第一节\n\n# 第二节\n";
+    // 光标停在目录块里：显示源码 `[TOC]`，只占一行
+    cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.set_document(None, text, cx);
+            this.sidebar_open = false;
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    let (toc_height, pitch, boxes) = view.read_with(cx, |this, _| {
+        (
+            this.line_heights[0],
+            this.settings.base_font_size * this.settings.line_height.max(1.0) + LINE_GAP,
+            this.hit_test.borrow().toc_boxes.clone(),
+        )
+    });
+    assert!(boxes.is_empty(), "源码态的目录块没有跳转命中区");
+    assert!(
+        (toc_height - (pitch + 16.0)).abs() < 0.6,
+        "光标在目录块里时只占一行：{toc_height}（行距 {pitch}）"
+    );
+    // 按方向键下移出目录块：重新渲染成目录
+    cx.update(|window, cx| view.update(cx, |this, cx| this.down(&Down, window, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    let boxes = view.read_with(cx, |this, _| this.hit_test.borrow().toc_boxes.clone());
+    assert_eq!(boxes.len(), 2);
+}
+
 #[test]
 fn temp_workspace_files_exist_under_the_workspace_dir() {
     let ws = TempWorkspace::new("smoke");

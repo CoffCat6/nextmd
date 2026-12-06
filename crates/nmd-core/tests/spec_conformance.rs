@@ -34,6 +34,7 @@ fn nmd_labels(src: &str) -> Vec<&'static str> {
             BlockKind::HtmlBlock => "Html",
             BlockKind::FootnoteDef { .. } => "Foot",
             BlockKind::ThematicBreak => "Rule",
+            BlockKind::Toc => "Toc",
             BlockKind::MathBlock => "Math",
             BlockKind::LinkDef => "LinkDef",
             BlockKind::Frontmatter => "Frontmatter",

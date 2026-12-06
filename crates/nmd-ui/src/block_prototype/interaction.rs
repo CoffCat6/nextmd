@@ -21,6 +21,18 @@ impl BlockPrototype {
             window.focus(&self.focus.clone());
             return;
         }
+        // 目录块的某一行：点击跳到对应标题
+        if let Some(&(_, offset)) = pht
+            .toc_boxes
+            .iter()
+            .rev()
+            .find(|(bounds, _)| bounds.contains(&event.position))
+        {
+            drop(pht);
+            self.jump_to_offset(offset, cx);
+            window.focus(&self.focus.clone());
+            return;
+        }
         let Some(index) = find_line_index_by_y(
             pht.preview_entries
                 .iter()
@@ -404,6 +416,20 @@ impl BlockPrototype {
             .map(|&(_, block_index)| block_index);
         if let Some(block_index) = clicked_code_copy {
             self.copy_code_block(block_index, cx);
+            window.focus(&self.focus.clone());
+            return;
+        }
+        // 目录块的某一行：点击跳到对应标题
+        let clicked_toc = self
+            .hit_test
+            .borrow()
+            .toc_boxes
+            .iter()
+            .rev()
+            .find(|(bounds, _)| bounds.contains(&event.position))
+            .map(|&(_, offset)| offset);
+        if let Some(offset) = clicked_toc {
+            self.jump_to_offset(offset, cx);
             window.focus(&self.focus.clone());
             return;
         }

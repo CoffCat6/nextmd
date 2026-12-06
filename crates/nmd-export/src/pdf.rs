@@ -739,6 +739,9 @@ pub(crate) fn render_typst(
     // 预扫：标题文本 → typst label（页内锚点跳转目标）与脚注定义文本
     let heading_labels = collect_heading_slugs(markdown, options);
     let footnote_defs = collect_footnote_defs(markdown);
+    // 单独一行的 `[TOC]` / `[目录]` 换成 sentinel，解析到它时插入 typst 原生目录
+    let markdown = crate::replace_toc_markers(markdown);
+    let mut heading_index = 0usize;
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut pending_item = false;
     let mut in_image = false;
@@ -749,7 +752,7 @@ pub(crate) fn render_typst(
     // 脚注定义块深度（正文跳过，内容由 #footnote 承载）
     let mut footnote_def_depth = 0usize;
 
-    for event in Parser::new_ext(markdown, options) {
+    for event in Parser::new_ext(&markdown, options) {
         // 脚注定义块整体跳过 + 脚注引用 → typst 原生脚注
         match event {
             Event::Start(Tag::FootnoteDefinition(_)) => {
@@ -789,10 +792,15 @@ pub(crate) fn render_typst(
                 out.push(' ');
             }
             Event::End(TagEnd::Heading(_)) => {
-                // 追加 typst label（页内锚点目标）：`= 标题 <slug>`
-                if let Some(raw) = in_heading_raw.take() {
-                    let slug = crate::export::slugify_heading(raw.trim());
-                    out.push_str(&format!(" <{slug}>\n"));
+                // 追加 typst label（页内锚点目标）：`= 标题 <slug>`。
+                // 与预扫同一顺序：第 n 个标题对应第 n 个 label（重复标题已区分开）
+                if in_heading_raw.take().is_some() {
+                    match heading_labels.get(heading_index) {
+                        Some(slug) if !slug.is_empty() => out.push_str(&format!(" <{slug}>\n")),
+                        // 防御：空 label 在 typst 里不合法
+                        _ => out.push('\n'),
+                    }
+                    heading_index += 1;
                 } else {
                     out.push('\n');
                 }
@@ -903,6 +911,10 @@ pub(crate) fn render_typst(
             }
             Event::SoftBreak => out.push('\n'),
             Event::HardBreak => out.push_str(" \\ \\\n"),
+            Event::Html(t) | Event::InlineHtml(t) if t.trim() == crate::TOC_SENTINEL => {
+                // 目录块：typst 原生大纲（标题、层级与页码都由排版引擎给出）
+                out.push_str("#outline(title: \"目录\", depth: 3)\n\n");
+            }
             Event::Html(_) | Event::InlineHtml(_) => {}
             _ => {}
         }
@@ -910,16 +922,19 @@ pub(crate) fn render_typst(
     (out, missing_images)
 }
 
-/// 预扫标题文本：返回 typst label 集合（页内锚点跳转目标）。
-fn collect_heading_slugs(markdown: &str, options: Options) -> std::collections::HashSet<String> {
-    let mut slugs = std::collections::HashSet::new();
+/// 预扫标题文本：按出现顺序返回 typst label（页内锚点跳转目标）。重复的标题依次
+/// 追加 `-2`、`-3` 序号，与 HTML 导出的锚点 id 用同一套规则；同名 label 在 typst 里
+/// 无法区分，重复标题之间的跳转会指错。
+fn collect_heading_slugs(markdown: &str, options: Options) -> Vec<String> {
+    let mut slugs = Vec::new();
+    let mut used = std::collections::HashMap::new();
     let mut in_heading: Option<String> = None;
     for event in Parser::new_ext(markdown, options) {
         match event {
             Event::Start(Tag::Heading { .. }) => in_heading = Some(String::new()),
             Event::End(TagEnd::Heading(_)) => {
                 if let Some(raw) = in_heading.take() {
-                    slugs.insert(crate::export::slugify_heading(raw.trim()));
+                    slugs.push(nmd_core::slug::assign_unique_slug(raw.trim(), &mut used));
                 }
             }
             Event::Text(t) | Event::Code(t) => {
@@ -1549,6 +1564,40 @@ mod tests {
             !src[second..].contains("#sym.check"),
             "第二项应为未勾选：{src}"
         );
+    }
+
+    #[test]
+    fn toc_marker_becomes_a_typst_outline() {
+        let src = markdown_to_typst("# 甲\n\n[TOC]\n\n## 乙\n", None);
+        assert!(src.contains("#outline(title: \"目录\", depth: 3)"), "{src}");
+        assert!(!src.contains("[TOC]"), "不应留下标记原文：{src}");
+        assert!(
+            !src.contains(crate::TOC_SENTINEL),
+            "不应留下 sentinel：{src}"
+        );
+        // 句中的 `[TOC]` 只是普通文字（typst 里方括号要转义）
+        let inline = markdown_to_typst("见 [TOC] 一节", None);
+        assert!(!inline.contains("#outline("));
+        assert!(inline.contains("TOC"), "标记应作为文字保留：{inline}");
+        // 围栏代码里的 `[TOC]` 是代码
+        let code = markdown_to_typst("```\n[TOC]\n```\n", None);
+        assert!(
+            !code.contains("#outline("),
+            "代码里的标记不应变成目录：{code}"
+        );
+        assert!(code.contains("TOC"));
+    }
+
+    #[test]
+    fn duplicate_headings_get_distinct_labels() {
+        let src = markdown_to_typst("# 小结\n\n[回](#小结)\n\n# 小结\n\n# 🔥\n", None);
+        // 重复标题的 label 不重名；链接指向第一个
+        assert!(src.contains("= 小结 <小结>"), "第一个小结：{src}");
+        assert!(src.contains("= 小结 <小结-2>"), "第二个小结应带序号：{src}");
+        assert!(src.contains("#link(<小结>)"), "链接：{src}");
+        // 没有可用字符的标题：与 HTML 一样落到 `section`
+        assert!(src.contains("= 🔥 <section>"), "无可用字符的标题：{src}");
+        assert!(!src.contains("<>"), "不应出现空 label：{src}");
     }
 
     #[test]

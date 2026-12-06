@@ -511,6 +511,92 @@ pub(super) fn build_math_block_card(
     ));
 }
 
+/// 目录块的一行：塑形后的标题文字与它在块里的位置。
+pub(super) struct TocRowPaint {
+    pub(super) origin: Point<Pixels>,
+    pub(super) row_h: f32,
+    pub(super) shaped: Option<WrappedLine>,
+}
+
+/// 目录块在行高表里占的行数：文档里的标题数（没有标题时是一行提示）。
+/// 必须与 [`shape_toc_rows`] 画出的行数一致，否则目录的最后一行会压到下一个块上。
+pub(super) fn toc_row_count(doc: &Document) -> usize {
+    doc.blocks()
+        .iter()
+        .filter(|block| matches!(block.kind, BlockKind::Heading { .. }))
+        .count()
+        .max(1)
+}
+
+/// 把目录块逐行塑形（编辑区与预览栏共用），并给出每一行的点击命中区
+/// `(命中区, 目标标题的字节偏移)`。`outline` 是文档大纲 `(级别, 文本, 偏移)`。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn shape_toc_rows(
+    outline: &[(u8, String, usize)],
+    origin: Point<Pixels>,
+    width: Pixels,
+    font: &gpui::Font,
+    font_size: Pixels,
+    row_h: f32,
+    fg: u32,
+    muted: u32,
+    window: &Window,
+) -> (Vec<TocRowPaint>, Vec<(Bounds<Pixels>, usize)>) {
+    let mut rows: Vec<TocRowPaint> = Vec::with_capacity(outline.len().max(1));
+    let mut boxes = Vec::with_capacity(outline.len());
+    let mut push = |label: String, color: u32, target: Option<usize>| {
+        let origin = point(origin.x, origin.y + px(row_h * rows.len() as f32));
+        let run = TextRun {
+            len: label.len(),
+            font: font.clone(),
+            color: rgb(color).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        // 不折行：过长的标题在块的右边界截断
+        let shaped = window
+            .text_system()
+            .shape_text(SharedString::from(label), font_size, &[run], None, None)
+            .ok()
+            .and_then(|mut lines| lines.pop());
+        if let Some(target) = target {
+            boxes.push((Bounds::new(origin, size(width, px(row_h))), target));
+        }
+        rows.push(TocRowPaint {
+            origin,
+            row_h,
+            shaped,
+        });
+    };
+    if outline.is_empty() {
+        push("目录：文档中还没有标题".to_string(), muted, None);
+    } else {
+        for (level, text, offset) in outline {
+            // 级别越深缩进越多
+            let label = format!("{}{text}", " ".repeat(3 * level.saturating_sub(1) as usize));
+            push(label, fg, Some(*offset));
+        }
+    }
+    (rows, boxes)
+}
+
+/// 画出目录块的各行；限定在块自己的范围内，过长的标题在右边界截断。
+pub(super) fn paint_toc_rows(
+    rows: &[TocRowPaint],
+    clip: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+        for row in rows {
+            if let Some(shaped) = &row.shaped {
+                let _ = shaped.paint(row.origin, px(row.row_h), TextAlign::Left, None, window, cx);
+            }
+        }
+    });
+}
+
 /// 统一待绘制图像及可选居左说明图题（普通图片圆角带框 + Alt 图题；数学公式裸图像无图题）。
 pub(super) struct PaintedImage {
     pub(super) image: Arc<gpui::RenderImage>,

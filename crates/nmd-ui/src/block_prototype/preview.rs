@@ -45,6 +45,8 @@ pub(super) struct PreviewPrepaintState {
     images: Vec<PaintedImage>,
     checked_task_boxes: Vec<Bounds<Pixels>>,
     code_badges: Vec<CodeCopyBadge>,
+    /// 目录块画出的各行（点击命中区在 prepaint 里直接写进 `preview_hit_test`）。
+    toc_rows: Vec<TocRowPaint>,
 }
 
 impl IntoElement for PreviewPane {
@@ -170,6 +172,8 @@ impl Element for PreviewPane {
             let mut images: Vec<PaintedImage> = Vec::new();
             let mut checked_task_boxes: Vec<Bounds<Pixels>> = Vec::new();
             let mut code_badges: Vec<CodeCopyBadge> = Vec::new();
+            let mut toc_rows: Vec<TocRowPaint> = Vec::new();
+            let mut toc_boxes: Vec<(Bounds<Pixels>, usize)> = Vec::new();
             let mut rendered_block: Option<RenderedBlock> = None;
             // 表格双阶段协商列宽缓存（整块一次，行进复用）
             let mut current_table_layout: Option<(usize, Arc<Vec<Pixels>>)> = None;
@@ -226,6 +230,33 @@ impl Element for PreviewPane {
                 let kind = block_info.kind.clone();
 
                 match &kind {
+                    // 目录块：按文档大纲逐行画出标题，点击某一行跳过去
+                    BlockKind::Toc => {
+                        let (rows, boxes) = shape_toc_rows(
+                            &view.outline,
+                            point(bounds.origin.x, y),
+                            bounds.size.width,
+                            &base_font,
+                            font_size,
+                            row_h,
+                            theme.fg,
+                            theme.muted,
+                            window,
+                        );
+                        toc_rows.extend(rows);
+                        toc_boxes.extend(boxes);
+                        entries.push(LineEntry {
+                            wrapped: None,
+                            origin: point(bounds.origin.x, y),
+                            width: bounds.size.width,
+                            font_size,
+                            row_h,
+                            height: px(line_h),
+                            kind: Some(kind.clone()),
+                            rendered_row: None,
+                        });
+                        continue;
+                    }
                     // 预览面板展示的是「导出后的正文」：frontmatter 与导出一样整段跳过
                     BlockKind::Frontmatter => {
                         entries.push(hidden_line_entry(
@@ -742,6 +773,8 @@ impl Element for PreviewPane {
                 image_requests,
                 math_requests,
                 row_fixes,
+                toc_rows,
+                toc_boxes,
             )
         };
 
@@ -761,6 +794,8 @@ impl Element for PreviewPane {
             image_requests,
             math_requests,
             _,
+            toc_rows,
+            toc_boxes,
         ) = loop {
             pass += 1;
             let mut out = layout_pass(window, cx);
@@ -812,6 +847,7 @@ impl Element for PreviewPane {
                 .map(|entry| (entry.origin, entry.height))
                 .collect();
             pht.preview_entries_base = base_line;
+            pht.toc_boxes = toc_boxes;
         }
         spawn_image_requests(&self.view, image_requests, cx);
         spawn_math_requests(&self.view, math_requests, cx);
@@ -824,6 +860,7 @@ impl Element for PreviewPane {
             images,
             checked_task_boxes,
             code_badges,
+            toc_rows,
         }
     }
 
@@ -831,7 +868,7 @@ impl Element for PreviewPane {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
@@ -857,6 +894,7 @@ impl Element for PreviewPane {
         for entry in &prepaint.entries {
             paint_clipped_entry(entry, window, cx);
         }
+        paint_toc_rows(&prepaint.toc_rows, bounds, window, cx);
         paint_images(&prepaint.images, window, cx);
         paint_task_checkmarks(&prepaint.checked_task_boxes, &body_font, window, cx);
         let mut preview_copy_boxes: Vec<(Bounds<Pixels>, usize)> = Vec::new();

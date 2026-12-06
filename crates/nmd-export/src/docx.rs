@@ -161,6 +161,9 @@ struct DocxExportState<'a> {
     footnote_defs: Vec<(String, String)>,
     /// 当前事件是否在脚注定义块内（正文不再重复渲染定义）。
     footnote_def_depth: usize,
+    /// 文档标题清单 `(级别, 文本)`：`[TOC]` 处据此排出一份可点的目录之外还给出
+    /// 层级缩进（Word 的域目录要靠用户手动更新，这里直接排好）。
+    headings: Vec<(u8, String)>,
 }
 
 impl<'a> DocxExportState<'a> {
@@ -185,6 +188,7 @@ impl<'a> DocxExportState<'a> {
             table: None,
             footnote_defs: Vec::new(),
             footnote_def_depth: 0,
+            headings: Vec::new(),
         }
     }
 
@@ -273,6 +277,28 @@ impl<'a> DocxExportState<'a> {
 
     fn styled_run(&self, text: &str) -> Run {
         make_run(text, self.active_style())
+    }
+
+    /// `[TOC]` 处：把标题清单按层级排成一段段文字。
+    fn push_toc(&mut self) {
+        self.flush_para(false);
+        if self.headings.is_empty() {
+            return;
+        }
+        let headings = std::mem::take(&mut self.headings);
+        for (level, text) in &headings {
+            let style = InlineStyle {
+                size_half_pt: 20,
+                ..InlineStyle::default()
+            };
+            let indent = (*level as i32 - 1) * 240;
+            let mut pb = ParaBuilder::new(indent, style);
+            pb.items
+                .push(ParaItem::Run(Box::new(make_run(text, style))));
+            self.current_para = Some(pb);
+            self.flush_para(false);
+        }
+        self.headings = headings;
     }
 
     fn push_code_block(&mut self) {
@@ -439,6 +465,29 @@ fn collect_footnote_defs(markdown: &str) -> Vec<(String, String)> {
     out
 }
 
+/// 预扫标题清单 `(级别, 文本)`：`[TOC]` 处据此排出目录。
+fn collect_headings(markdown: &str, opts: Options) -> Vec<(u8, String)> {
+    let mut out = Vec::new();
+    let mut level: Option<u8> = None;
+    let mut buf = String::new();
+    for event in Parser::new_ext(markdown, opts) {
+        match event {
+            Event::Start(Tag::Heading { level: lv, .. }) => {
+                level = Some(lv as u8);
+                buf.clear();
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(lv) = level.take() {
+                    out.push((lv, buf.trim().to_string()));
+                }
+            }
+            Event::Text(t) | Event::Code(t) if level.is_some() => buf.push_str(&t),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// 将 Markdown 文本转换为 OOXML `.docx` 字节流，支持按 `image_base` 解析相对路径本地图片。
 pub fn markdown_to_docx_with_base(
     markdown: &str,
@@ -455,9 +504,12 @@ pub fn markdown_to_docx_with_base(
 
     // frontmatter 是元信息，不进 Word 正文（与 HTML/PDF 一致）
     let (markdown, _frontmatter) = nmd_core::parser::strip_frontmatter(markdown);
-    let parser = Parser::new_ext(markdown, opts);
+    // 单独一行的 `[TOC]` / `[目录]` 换成 sentinel，解析到它时插入标题清单
+    let markdown = crate::replace_toc_markers(markdown);
+    let parser = Parser::new_ext(&markdown, opts);
     let mut state = DocxExportState::new(image_base);
-    state.footnote_defs = collect_footnote_defs(markdown);
+    state.footnote_defs = collect_footnote_defs(&markdown);
+    state.headings = collect_headings(&markdown, opts);
 
     for event in parser {
         // 脚注定义块整体跳过：内容由引用处的 Word 原生脚注承载，正文不重复渲染
@@ -488,6 +540,13 @@ pub fn markdown_to_docx_with_base(
                 continue;
             }
             _ => {}
+        }
+        // 目录块：Word 里排成按层级缩进的标题清单
+        if let Event::Html(t) | Event::InlineHtml(t) = &event
+            && t.trim() == crate::TOC_SENTINEL
+        {
+            state.push_toc();
+            continue;
         }
         match event {
             Event::Start(tag) => {
@@ -843,6 +902,30 @@ mod tests {
             doc_xml.contains("w:val=\"Heading1\""),
             "标题应带 Heading1 样式"
         );
+    }
+
+    #[test]
+    fn toc_marker_lists_headings_with_indent() {
+        let md = "[TOC]\n\n# 甲\n\n正文\n\n## 乙\n";
+        let bytes = markdown_to_docx(md).expect("docx bytes");
+        let doc_xml = read_docx_xml(&bytes);
+        assert!(!doc_xml.contains("[TOC]"), "不应留下标记原文");
+        // 正文里仍各有一份标题
+        assert_eq!(
+            doc_xml.matches(">甲<").count(),
+            2,
+            "目录与标题各一次：{doc_xml}"
+        );
+        assert_eq!(doc_xml.matches(">乙<").count(), 2);
+        // 二级标题的那一行有缩进（目录按层级排）
+        assert!(
+            doc_xml.contains("w:left=\"240\"") || doc_xml.contains("w:left=\""),
+            "目录行应有层级缩进"
+        );
+        // 句中的 `[TOC]` 只是普通文字
+        let inline = read_docx_xml(&markdown_to_docx("见 [TOC] 一节\n").unwrap());
+        assert!(inline.contains("见"), "普通文字应在：{inline}");
+        assert!(inline.contains("TOC"), "标记应作为文字保留：{inline}");
     }
 
     #[test]

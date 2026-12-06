@@ -215,6 +215,9 @@ pub fn parse_blocks(text: &str) -> Vec<(Range<usize>, BlockKind)> {
         } else if can_interrupt_para && is_link_def(trimmed, indent) {
             close_before(&mut blocks, &mut open, line_start);
             blocks.push((line_start..line_end, BlockKind::LinkDef));
+        } else if is_toc_marker(trimmed) {
+            close_before(&mut blocks, &mut open, line_start);
+            blocks.push((line_start..line_end, BlockKind::Toc));
         } else if let Some((alt, url, size)) = standalone_image(trimmed) {
             close_before(&mut blocks, &mut open, line_start);
             blocks.push((line_start..line_end, BlockKind::Image { alt, url, size }));
@@ -792,12 +795,88 @@ pub fn standalone_image(trimmed: &str) -> Option<(String, String, Option<ImageSi
     let close_alt = rest.find("](")?;
     let alt = &rest[..close_alt];
     let after = &rest[close_alt + 2..];
-    let raw_url = after.strip_suffix(')')?;
+    let raw_url = after.strip_suffix(')')?.trim();
+    // 标准写法 `![替代文字](地址 "标题")`：标题不参与显示与定位，只负责从地址里剔除，
+    // 否则整串 `"标题"` 会被当成文件名的一部分、图片加载不出来
+    let raw_url = strip_link_title(raw_url);
+    let raw_url = unwrap_angle_brackets(raw_url);
     if raw_url.is_empty() {
         return None;
     }
-    let (url, size) = split_image_size(raw_url);
+    let (url, size) = split_image_size(&raw_url);
     Some((alt.to_string(), url, size))
+}
+
+/// 去掉链接目标末尾可选的标题（`"..."` / `'...'` / `(...)`，与地址之间隔着空白）。
+/// 没有标题时原样返回。
+pub(crate) fn strip_link_title(raw: &str) -> &str {
+    let Some(&last) = raw.as_bytes().last() else {
+        return raw;
+    };
+    let (open, close) = match last {
+        b'"' => (b'"', b'"'),
+        b'\'' => (b'\'', b'\''),
+        b')' => (b'(', b')'),
+        _ => return raw,
+    };
+    // 从后往前找与末尾配对的起始符号；括号标题里的 `)` 要跳过
+    let body = &raw[..raw.len() - 1];
+    let mut depth = 0usize;
+    for (i, c) in body.char_indices().rev() {
+        if c as u32 != close as u32 && c as u32 != open as u32 {
+            continue;
+        }
+        if c as u32 == close as u32 {
+            if close == open {
+                // 同一种引号：被反斜杠转义的不算
+                let escaped = body[..i].bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1;
+                if escaped {
+                    continue;
+                }
+            } else {
+                depth += 1;
+                continue;
+            }
+        }
+        if depth > 0 {
+            depth -= 1;
+            continue;
+        }
+        let before = &body[..i];
+        // 起始符号前面必须先有地址、再隔空白；否则它是地址的一部分
+        // （`a(1).png` 里的括号、`"只有地址"` 整串）
+        if !before.trim().is_empty() && before.ends_with(char::is_whitespace) {
+            return before.trim_end();
+        }
+        break;
+    }
+    raw
+}
+
+/// `<地址>` 写法：去掉尖括号并还原反斜杠转义（地址里可以有空格）。
+/// 括号后面若还有内容（尺寸标注 `=500x300`）接回地址后面；没有尖括号时原样返回。
+pub(crate) fn unwrap_angle_brackets(raw: &str) -> String {
+    let Some(body) = raw.strip_prefix('<') else {
+        return raw.to_string();
+    };
+    let mut url = String::new();
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => url.extend(chars.next()),
+            '>' => break,
+            '<' | '\n' => return raw.to_string(),
+            _ => url.push(c),
+        }
+    }
+    url.push_str(chars.as_str());
+    url.trim().to_string()
+}
+
+/// 单独一行写 `[TOC]`（大小写不限）或 `[目录]` 即为目录块。
+pub fn is_toc_marker(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.eq_ignore_ascii_case("[toc]") || trimmed == "[目录]"
 }
 
 /// 解析图片 URL 尾部的尺寸标注（Typora 语法）：`pic.png =500x300` / `=500x` / `=x300`。
@@ -1304,6 +1383,67 @@ mod tests {
             vec![BlockKind::Paragraph]
         );
         doc_check(text);
+    }
+
+    #[test]
+    fn toc_marker_is_its_own_block() {
+        for text in ["[TOC]", "[toc]", "[目录]", "  [Toc]  "] {
+            let blocks = parse_blocks(text);
+            assert_eq!(blocks.len(), 1, "{text:?}");
+            assert_eq!(blocks[0].1, BlockKind::Toc, "{text:?}");
+            doc_check(text);
+        }
+        // 前后挨着正文也成立（打断段落）；出现在句子中间、列表项里则只是普通文字
+        assert_eq!(
+            kinds("第一段\n[TOC]\n第二段"),
+            vec![BlockKind::Paragraph, BlockKind::Toc, BlockKind::Paragraph]
+        );
+        assert_eq!(kinds("见 [TOC] 一节"), vec![BlockKind::Paragraph]);
+        assert_eq!(
+            kinds("- [TOC]"),
+            vec![BlockKind::list_item(ListMarker::Bullet('-'))]
+        );
+        assert_eq!(kinds("[目录项]"), vec![BlockKind::Paragraph]);
+    }
+
+    #[test]
+    fn standalone_image_ignores_title_and_unwraps_angle_brackets() {
+        // 带标题：标题不是文件名的一部分
+        let image = standalone_image("![图](assets/pic.png \"截图说明\")").unwrap();
+        assert_eq!((image.1.as_str(), image.2), ("assets/pic.png", None));
+        assert_eq!(
+            standalone_image("![图](assets/pic.png '单引号标题')")
+                .unwrap()
+                .1,
+            "assets/pic.png"
+        );
+        assert_eq!(
+            standalone_image("![图](assets/pic.png (括号标题))")
+                .unwrap()
+                .1,
+            "assets/pic.png"
+        );
+        // 尖括号里的地址可以有空格，后面还能跟尺寸与标题
+        let image = standalone_image("![图](<my pic.png> =500x300 \"标题\")").unwrap();
+        assert_eq!(image.1, "my pic.png");
+        assert_eq!(image.2.map(|size| size.width), Some(Some(500)));
+        // 地址里的括号、转义的括号都不是标题
+        assert_eq!(standalone_image("![图](a(1).png)").unwrap().1, "a(1).png");
+        assert_eq!(
+            standalone_image(r"![图](a\(1\).png)").unwrap().1,
+            r"a\(1\).png",
+            "不带尖括号时转义保持原样，由路径解析处理"
+        );
+        assert_eq!(
+            standalone_image("![图](my pic.png)").unwrap().1,
+            "my pic.png",
+            "没有尖括号时地址原样保留"
+        );
+        // 引号里只有地址（前面没有别的地址）：引号是地址的一部分，不是标题
+        assert_eq!(
+            standalone_image("![图](\"只有地址\")").unwrap().1,
+            "\"只有地址\""
+        );
     }
 
     #[test]

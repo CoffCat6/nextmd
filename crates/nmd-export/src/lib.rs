@@ -70,6 +70,51 @@ pub(crate) fn parse_callout_marker(text: &str) -> Option<(CalloutSpec, &str)> {
     Some((spec, after))
 }
 
+/// 正文里 `[TOC]` / `[目录]` 段落在导出流程内部的占位（各导出器在解析到它时
+/// 换成自己的目录：HTML 的 `<nav>`、typst 的 `#outline`、Word 的标题清单）。
+pub(crate) const TOC_SENTINEL: &str = "<!--nextmd-toc-->";
+
+/// 把源文本里单独一行的 `[TOC]` / `[目录]` 换成 [`TOC_SENTINEL`]，供各导出器
+/// 在解析到该处时生成自己的目录。缩进 4 列及以上的行（缩进代码）与围栏代码里的
+/// 同名单行不算标记，与编辑器的块划分保持一致。
+pub(crate) fn replace_toc_markers(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut fence: Option<(char, usize)> = None;
+    for (index, line) in markdown.lines().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        // 围栏的开合：``` 或 ~~~，长度不短于开启它的那一串
+        let fence_char = trimmed.chars().next().filter(|c| *c == '`' || *c == '~');
+        if let Some((open, len)) = fence {
+            out.push_str(line);
+            if let Some(c) = fence_char
+                && c == open
+                && trimmed.chars().take_while(|ch| *ch == open).count() >= len
+                && trimmed[c.len_utf8()..].trim().is_empty()
+            {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(c) = fence_char
+            && trimmed.chars().take_while(|ch| *ch == c).count() >= 3
+        {
+            fence = Some((c, trimmed.chars().take_while(|ch| *ch == c).count()));
+            out.push_str(line);
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if indent < 4 && nmd_core::parser::is_toc_marker(line) {
+            out.push_str(TOC_SENTINEL);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// 逐 Text 事件增量识别块引用首部的 GFM Callout 标记（兼容 `[` 与 `!NOTE]` 拆分事件）。
 #[derive(Debug, Default)]
 pub(crate) struct CalloutDetector {

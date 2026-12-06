@@ -53,6 +53,22 @@ pub fn markdown_to_html(title: &str, markdown: &str) -> String {
     markdown_to_html_with_base(title, markdown, None)
 }
 
+/// 由标题清单生成目录导航（`toc` 为 `(级别, 锚点 id, 标题文本)`）。
+fn toc_nav_html(toc: &[(u8, String, String)]) -> String {
+    let mut nav = String::from("<nav class=\"toc\"><div class=\"toc-title\">目录</div><ul>\n");
+    for (level, id, label) in toc {
+        let indent = level.saturating_sub(1);
+        nav.push_str(&format!(
+            "<li style=\"margin-left: {}em\"><a href=\"#{}\">{}</a></li>\n",
+            indent,
+            html_escape(id),
+            html_escape(label)
+        ));
+    }
+    nav.push_str("</ul></nav>\n");
+    nav
+}
+
 /// Markdown → 自包含完整 HTML 文档（支持代码高亮、TOC 目录、数学样式与本地图片 Base64 内嵌）。
 pub fn markdown_to_html_with_base(
     title: &str,
@@ -90,8 +106,10 @@ pub fn markdown_to_html_with_options(
 
     // frontmatter 是元信息，不进正文（与编辑器折叠、PDF/DOCX 一致）
     let (markdown, _frontmatter) = nmd_core::parser::strip_frontmatter(markdown);
+    // 单独一行的 `[TOC]` / `[目录]` 先在源文本里换成占位：目录要等标题全部收集完才生成
+    let markdown = crate::replace_toc_markers(markdown);
 
-    for event in Parser::new_ext(markdown, options) {
+    for event in Parser::new_ext(&markdown, options) {
         if let Some((lang, buf)) = in_code.as_mut() {
             match event {
                 Event::Text(t) | Event::Code(t) => buf.push_str(&t),
@@ -213,6 +231,7 @@ pub fn markdown_to_html_with_options(
                 callout.skip_softbreak = false;
                 mapped_events.push(Event::Text(t));
             }
+
             Event::Code(t) if in_heading.is_some() => {
                 if let Some((_, _, buf)) = in_heading.as_mut() {
                     buf.push_str(&t);
@@ -260,19 +279,15 @@ pub fn markdown_to_html_with_options(
     let mut body = String::new();
     pulldown_cmark::html::push_html(&mut body, mapped_events.into_iter());
 
+    // 正文里的 `[TOC]` 段落换成目录（有标题才生成；没有标题时整段去掉）
+    let inline_toc = if toc.is_empty() {
+        String::new()
+    } else {
+        toc_nav_html(&toc)
+    };
+    let body = body.replace(crate::TOC_SENTINEL, &inline_toc);
     let toc_html = if export_opts.include_toc && toc.len() >= 2 {
-        let mut nav = String::from("<nav class=\"toc\"><div class=\"toc-title\">目录</div><ul>\n");
-        for (level, id, label) in &toc {
-            let indent = level.saturating_sub(1);
-            nav.push_str(&format!(
-                "<li style=\"margin-left: {}em\"><a href=\"#{}\">{}</a></li>\n",
-                indent,
-                html_escape(id),
-                html_escape(label)
-            ));
-        }
-        nav.push_str("</ul></nav>\n");
-        nav
+        toc_nav_html(&toc)
     } else {
         String::new()
     };
@@ -465,6 +480,48 @@ mod tests {
         let html = markdown_to_html("<script>", "正文");
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<title><script>"));
+    }
+
+    #[test]
+    fn toc_marker_becomes_an_inline_toc() {
+        let no_head_toc = || HtmlExportOptions {
+            include_toc: false,
+            ..HtmlExportOptions::default()
+        };
+        let md = "# 甲\n\n[TOC]\n\n## 乙\n\n正文\n";
+        let html = markdown_to_html_with_options("笔记", md, None, no_head_toc());
+        // 关掉页首目录后，正文里只剩 `[TOC]` 生成的那一份
+        assert_eq!(html.matches("class=\"toc\"").count(), 1);
+        assert!(html.contains("href=\"#甲\""), "页内目录应指向标题：{html}");
+        assert!(html.contains("href=\"#乙\""));
+        assert!(!html.contains("[TOC]"), "不应留下标记原文");
+        assert!(!html.contains("nextmd-toc"), "占位应被替换掉");
+
+        // 不带 `[TOC]` 的文档：页内目录为空
+        let plain = markdown_to_html_with_options("笔记", "# 甲\n\n## 乙\n", None, no_head_toc());
+        assert!(!plain.contains("class=\"toc\""));
+
+        // 句中的 `[TOC]` 只是普通文字
+        let inline =
+            markdown_to_html_with_options("笔记", "见 [TOC] 一节。\n", None, no_head_toc());
+        assert!(!inline.contains("class=\"toc\""));
+        assert!(inline.contains("[TOC]"));
+
+        // 围栏代码里的 `[TOC]` 是代码，不是目录
+        let code =
+            markdown_to_html_with_options("笔记", "```\n[TOC]\n```\n\n# 甲\n", None, no_head_toc());
+        assert!(!code.contains("class=\"toc\""));
+        assert!(code.contains("[TOC]"));
+
+        // 页首目录与页内目录各自独立：两条目、两份目录
+        let both = markdown_to_html_with_options(
+            "笔记",
+            "[TOC]\n\n# 甲\n\n## 乙\n",
+            None,
+            HtmlExportOptions::default(),
+        );
+        assert_eq!(both.matches("class=\"toc\"").count(), 2);
+        assert_eq!(both.matches("href=\"#甲\"").count(), 2);
     }
 
     #[test]

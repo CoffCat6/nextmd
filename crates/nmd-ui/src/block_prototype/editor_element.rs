@@ -38,6 +38,9 @@ pub(super) struct PrepaintState {
     math_preview: Option<MathPreviewCard>,
     /// AI 流式 Ghost Text 行几何（起始点 + 行高 + 分行塑形结果）。
     ghost_lines: Option<(Point<Pixels>, f32, Vec<WrappedLine>)>,
+    /// 目录块画出的各行，以及它们各自的点击命中区（目标标题的字节偏移）。
+    toc_rows: Vec<TocRowPaint>,
+    toc_boxes: Vec<(Bounds<Pixels>, usize)>,
 }
 
 /// 表格单个单元格在 prepaint 阶段完成塑形与行内公式排版后的数据。
@@ -85,6 +88,7 @@ pub fn block_vertical_margins(kind: &BlockKind) -> (f32, f32) {
         BlockKind::MathBlock => (10.0, 12.0),
         BlockKind::Quote => (8.0, 10.0),
         BlockKind::ThematicBreak => (18.0, 18.0),
+        BlockKind::Toc => (6.0, 10.0),
         BlockKind::Table { .. } => (10.0, 12.0),
         BlockKind::Paragraph => (2.0, 8.0),
         BlockKind::ListItem { .. } => (2.0, 2.0),
@@ -281,6 +285,12 @@ pub(super) fn rebuild_heights(
         let font = f32::from(block_font_size(&block.kind, px(base_size)));
         let pitch = font * lh_scale + LINE_GAP;
         let (top_margin, bottom_margin) = block_vertical_margins(&block.kind);
+
+        // 目录块（渲染态、非活动）：一行占「标题数」行，与 prepaint 画出的行数一致
+        if matches!(block.kind, BlockKind::Toc) && hide_code_fences && active_block != Some(index) {
+            heights[first_line] = toc_row_count(doc) as f32 * pitch + top_margin + bottom_margin;
+            continue;
+        }
 
         if let BlockKind::Table { alignments } = &block.kind
             && hide_code_fences
@@ -903,6 +913,8 @@ impl Element for BlocksElement {
             let mut footnote_boxes: Vec<FootnoteHitBox> = Vec::new();
             let mut footnote_back_boxes: Vec<FootnoteBackHitBox> = Vec::new();
             let mut line_numbers: Vec<LineNumberPaint> = Vec::new();
+            let mut toc_rows: Vec<TocRowPaint> = Vec::new();
+            let mut toc_boxes: Vec<(Bounds<Pixels>, usize)> = Vec::new();
             let show_line_numbers = view.settings.show_line_numbers;
             let active_line = doc.line_of(sel.head.min(doc.len_bytes()));
             // 当前块的渲染态行（跨行复用；每帧每块构建一次而非每行一次）
@@ -1026,6 +1038,35 @@ impl Element for BlocksElement {
                     underlays.push(bar);
                     entries.push(LineEntry {
                         wrapped,
+                        origin: point(bounds.origin.x, y),
+                        width: bounds.size.width,
+                        font_size,
+                        row_h,
+                        height: px(line_h),
+                        kind: kind.clone(),
+                        rendered_row: None,
+                    });
+                    continue;
+                }
+
+                // 目录块（渲染态、非活动）：按文档大纲逐行画出标题，点击某一行跳过去。
+                // 行高表给这一行留了「标题数」行的高度，条目本身不带文字（不能把光标放进目录）。
+                if matches!(kind, Some(BlockKind::Toc)) && !is_source {
+                    let (rows, boxes) = shape_toc_rows(
+                        &view.outline,
+                        point(bounds.origin.x, y),
+                        bounds.size.width,
+                        &base_font,
+                        font_size,
+                        row_h,
+                        theme.fg,
+                        theme.muted,
+                        window,
+                    );
+                    toc_rows.extend(rows);
+                    toc_boxes.extend(boxes);
+                    entries.push(LineEntry {
+                        wrapped: None,
                         origin: point(bounds.origin.x, y),
                         width: bounds.size.width,
                         font_size,
@@ -2363,6 +2404,8 @@ impl Element for BlocksElement {
                 viewport_h,
                 table_anchor,
                 row_fixes,
+                toc_rows,
+                toc_boxes,
             )
         };
 
@@ -2396,6 +2439,8 @@ impl Element for BlocksElement {
             viewport_h,
             table_anchor,
             _,
+            toc_rows,
+            toc_boxes,
         ) = loop {
             pass += 1;
             let mut out = layout_pass(window, cx);
@@ -2488,6 +2533,8 @@ impl Element for BlocksElement {
             line_numbers,
             math_preview,
             ghost_lines,
+            toc_rows,
+            toc_boxes,
         }
     }
 
@@ -2522,6 +2569,7 @@ impl Element for BlocksElement {
         for entry in &prepaint.entries {
             paint_clipped_entry_opt(entry, !code_wrap, window, cx);
         }
+        paint_toc_rows(&prepaint.toc_rows, bounds, window, cx);
         if let Some((origin, row_h, lines)) = &prepaint.ghost_lines {
             for (idx, wrapped) in lines.iter().enumerate() {
                 let pt = if idx == 0 {
@@ -2617,6 +2665,7 @@ impl Element for BlocksElement {
         let task_boxes = std::mem::take(&mut prepaint.task_boxes);
         let table_cells = std::mem::take(&mut prepaint.table_cells);
         let image_boxes = std::mem::take(&mut prepaint.image_boxes);
+        let toc_boxes = std::mem::take(&mut prepaint.toc_boxes);
         let math_boxes = std::mem::take(&mut prepaint.math_boxes);
         let footnote_boxes = std::mem::take(&mut prepaint.footnote_boxes);
         let footnote_back_boxes = std::mem::take(&mut prepaint.footnote_back_boxes);
@@ -2631,6 +2680,7 @@ impl Element for BlocksElement {
             ht.code_copy_boxes = code_copy_boxes;
             ht.code_lang_boxes = code_lang_boxes;
             ht.image_boxes = image_boxes;
+            ht.toc_boxes = toc_boxes;
             ht.math_boxes = math_boxes;
             ht.footnote_boxes = footnote_boxes;
             ht.footnote_back_boxes = footnote_back_boxes;
