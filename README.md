@@ -95,7 +95,7 @@ nextmd/
 └── docs/              # 设计文档与重构路线
 ```
 
-依赖原则：`nmd-core` / `nmd-engine` 是纯逻辑 crate，不依赖 GPUI，可 headless 测试；GPUI 的使用被隔离在 `nmd-ui` / `nmd-app`；全工作区当前包含 412 个测试（含无窗口的界面测试）。
+依赖原则：`nmd-core` / `nmd-engine` 是纯逻辑 crate，不依赖 GPUI，可 headless 测试；GPUI 的使用被隔离在 `nmd-ui` / `nmd-app`；全工作区当前包含 422 个测试（含无窗口的界面测试）。
 
 ## 路线图
 
