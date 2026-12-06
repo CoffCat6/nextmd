@@ -50,6 +50,9 @@ pub struct Settings {
     /// 是否显示行号栏（默认关闭）。
     #[serde(default)]
     pub show_line_numbers: bool,
+    /// 用户改过的快捷键：命令 id → 键位串（空串表示解绑）。
+    #[serde(default)]
+    pub keybindings: std::collections::BTreeMap<String, String>,
     /// AI API 端点。
     pub ai_endpoint: String,
     /// AI 模型名。
@@ -153,6 +156,7 @@ impl Default for Settings {
             code_wrap: true,
             restore_session: true,
             show_line_numbers: false,
+            keybindings: Default::default(),
             ai_endpoint: "https://api.openai.com/v1".into(),
             ai_model: "gpt-4o-mini".into(),
             ai_api_key: String::new(),
@@ -186,6 +190,7 @@ impl Settings {
             code_wrap: self.code_wrap,
             restore_session: self.restore_session,
             show_line_numbers: self.show_line_numbers,
+            keybindings: self.keybindings.clone().into_iter().collect(),
             ai_endpoint: self.ai_endpoint.clone(),
             ai_model: self.ai_model.clone(),
             ai_api_key: self.ai_api_key.clone(),
@@ -229,6 +234,11 @@ impl Settings {
             code_wrap: ui.code_wrap,
             restore_session: ui.restore_session,
             show_line_numbers: ui.show_line_numbers,
+            keybindings: ui
+                .keybindings
+                .iter()
+                .map(|(id, keys)| (id.clone(), keys.clone()))
+                .collect(),
             ai_endpoint: ui.ai_endpoint.clone(),
             ai_model: ui.ai_model.clone(),
             ai_api_key: ui.ai_api_key.clone(),

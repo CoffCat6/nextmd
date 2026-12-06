@@ -76,7 +76,14 @@ fn main() {
     // 崩溃记录必须最早安装：启动期的 panic 也要能落盘
     crash::install();
     Application::new().run(|cx: &mut App| {
-        cx.bind_keys(editor_keymap());
+        // 键位表按用户自定义重建；某一条写坏了就退回默认，不让应用起不来
+        match keymap_with_overrides(&settings::load_settings().keybindings) {
+            Ok(bindings) => cx.bind_keys(bindings),
+            Err(err) => {
+                eprintln!("自定义快捷键无效，改用默认键位：{err}");
+                cx.bind_keys(editor_keymap());
+            }
+        }
 
         let ime_mode = std::env::var_os("NMD_VIEW").is_some_and(|v| v == "ime");
 
@@ -503,6 +510,19 @@ fn main() {
                     if let Err(err) = settings::save_settings(&settings) {
                         eprintln!("保存设置失败：{err}");
                     }
+                    // 快捷键覆盖值可能变了：重建整张键位表（清空后重绑）
+                    match keymap_with_overrides(&settings.keybindings) {
+                        Ok(bindings) => {
+                            cx.clear_key_bindings();
+                            cx.bind_keys(bindings);
+                        }
+                        Err(err) => {
+                            eprintln!("自定义快捷键无效，保留原键位：{err}");
+                            root.update(cx, |view, cx| {
+                                view.set_note(Some(format!("快捷键无效：{err}")), cx)
+                            });
+                        }
+                    }
                 }
             })
             .detach();
@@ -553,6 +573,183 @@ fn main() {
 /// 修饰符用 gpui 0.2.2 `Keystroke::parse` 实际支持的 `secondary`
 /// （macOS → ⌘，其余平台 → Ctrl；**没有** `platform` 前缀——写错会在启动
 /// 构建键位表时 panic，本函数同时供单测验证全部键位串可解析）。
+/// 按命令 id 构造 GPUI Action（键位表与自定义快捷键共用同一份映射）。
+fn command_action(id: &str) -> Option<Box<dyn gpui::Action>> {
+    Some(match id {
+        "save" => Box::new(BlockSave),
+        "save_as" => Box::new(BlockSaveAs),
+        "open" => Box::new(BlockOpen),
+        "new" => Box::new(BlockNew),
+        "open_folder" => Box::new(BlockOpenFolder),
+        "close_tab" => Box::new(BlockCloseTab),
+        "reopen_closed_tab" => Box::new(BlockReopenClosedTab),
+        "open_settings" => Box::new(BlockOpenSettings),
+        "undo" => Box::new(BlockUndo),
+        "redo" => Box::new(BlockRedo),
+        "copy" => Box::new(BlockCopy),
+        "cut" => Box::new(BlockCut),
+        "paste" => Box::new(BlockPaste),
+        "select_all" => Box::new(BlockSelectAll),
+        "duplicate_line" => Box::new(BlockDuplicateLine),
+        "move_line_up" => Box::new(BlockMoveLineUp),
+        "move_line_down" => Box::new(BlockMoveLineDown),
+        "goto_line" => Box::new(BlockGotoLine),
+        "find" => Box::new(BlockSearchOpen),
+        "workspace_search" => Box::new(BlockWorkspaceSearchOpen),
+        "command_palette" => Box::new(BlockCommandPalette),
+        "bold" => Box::new(BlockToggleBold),
+        "italic" => Box::new(BlockToggleItalic),
+        "strikethrough" => Box::new(BlockToggleStrikethrough),
+        "highlight" => Box::new(BlockToggleHighlight),
+        "inline_code" => Box::new(BlockToggleInlineCode),
+        "inline_math" => Box::new(BlockToggleInlineMath),
+        "insert_link" => Box::new(BlockInsertLink),
+        "insert_code_block" => Box::new(BlockInsertCodeBlock),
+        "insert_math_block" => Box::new(BlockInsertMathBlock),
+        "bullet_list" => Box::new(BlockToggleBulletList),
+        "ordered_list" => Box::new(BlockToggleOrderedList),
+        "task_list" => Box::new(BlockToggleTaskList),
+        "quote" => Box::new(BlockToggleQuote),
+        "heading_1" => Box::new(BlockHeading1),
+        "heading_2" => Box::new(BlockHeading2),
+        "heading_3" => Box::new(BlockHeading3),
+        "heading_4" => Box::new(BlockHeading4),
+        "heading_5" => Box::new(BlockHeading5),
+        "heading_6" => Box::new(BlockHeading6),
+        "body_text" => Box::new(BlockBodyText),
+        "indent" => Box::new(BlockIndent),
+        "outdent" => Box::new(BlockOutdent),
+        "toggle_preview" => Box::new(BlockTogglePreview),
+        "toggle_source" => Box::new(BlockToggleSourceMode),
+        "toggle_sidebar" => Box::new(BlockToggleSidebar),
+        "next_tab" => Box::new(BlockNextTab),
+        "prev_tab" => Box::new(BlockPrevTab),
+        "quick_open" => Box::new(BlockQuickOpen),
+        "zoom_in" => Box::new(BlockZoomIn),
+        "zoom_out" => Box::new(BlockZoomOut),
+        "zoom_reset" => Box::new(BlockZoomReset),
+        "export_html" => Box::new(BlockExportHtml),
+        "export_pdf" => Box::new(BlockExportPdf),
+        "export_docx" => Box::new(BlockExportDocx),
+        "ai_continue" => Box::new(BlockAiContinue),
+        "ai_polish" => Box::new(BlockAiPolish),
+        "ai_custom" => Box::new(BlockAiCustomOpen),
+        _ => return None,
+    })
+}
+
+/// 用设置里的覆盖值重建键位表：先摘掉默认键位里的可自定义命令，再按当前生效值加回。
+fn keymap_with_overrides(overrides: &nmd_ui::keymap::Overrides) -> Result<Vec<KeyBinding>, String> {
+    // 可自定义命令的 Action 类型名：键位表按类型名识别要摘掉哪些默认键位
+    // Action 的 `name()` 带命名空间（`block_editor::ToggleBold`），按末段比较
+    let custom: std::collections::HashSet<&'static str> = nmd_ui::keymap::COMMANDS
+        .iter()
+        .filter_map(|command| action_type_for(command.id))
+        .collect();
+    let is_custom = |binding: &KeyBinding| {
+        let name = binding.action().name();
+        let short = name.rsplit("::").next().unwrap_or(name);
+        custom.contains(short)
+    };
+    let mut out: Vec<KeyBinding> = editor_keymap()
+        .into_iter()
+        .filter(|binding| !is_custom(binding))
+        .collect();
+    for command in nmd_ui::keymap::COMMANDS {
+        let Some(action) = command_action(command.id) else {
+            return Err(format!("命令 {} 缺少 Action", command.id));
+        };
+        for keys in nmd_ui::keymap::bindings_for(command.id, overrides) {
+            nmd_ui::keymap::validate_keys(&keys)?;
+            let predicate = match command.context {
+                Some(context) => Some(
+                    gpui::KeyBindingContextPredicate::parse(context)
+                        .map_err(|err| format!("{context}: {err}"))?
+                        .into(),
+                ),
+                None => None,
+            };
+            out.push(
+                KeyBinding::load(
+                    &keys,
+                    action.boxed_clone(),
+                    predicate,
+                    false,
+                    None,
+                    &gpui::DummyKeyboardMapper,
+                )
+                .map_err(|err| format!("{}: {err}", command.id))?,
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// `editor_keymap` 里各命令的默认键位对应的 Action 类型名 → 命令 id。
+fn action_type_for(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "save" => "Save",
+        "save_as" => "SaveAs",
+        "open" => "Open",
+        "new" => "New",
+        "open_folder" => "OpenFolder",
+        "close_tab" => "CloseTab",
+        "reopen_closed_tab" => "ReopenClosedTab",
+        "open_settings" => "OpenSettings",
+        "undo" => "Undo",
+        "redo" => "Redo",
+        "copy" => "Copy",
+        "cut" => "Cut",
+        "paste" => "Paste",
+        "select_all" => "SelectAll",
+        "duplicate_line" => "DuplicateLine",
+        "move_line_up" => "MoveLineUp",
+        "move_line_down" => "MoveLineDown",
+        "goto_line" => "GotoLine",
+        "find" => "SearchOpen",
+        "workspace_search" => "WorkspaceSearchOpen",
+        "command_palette" => "CommandPalette",
+        "bold" => "ToggleBold",
+        "italic" => "ToggleItalic",
+        "strikethrough" => "ToggleStrikethrough",
+        "highlight" => "ToggleHighlight",
+        "inline_code" => "ToggleInlineCode",
+        "inline_math" => "ToggleInlineMath",
+        "insert_link" => "InsertLink",
+        "insert_code_block" => "InsertCodeBlock",
+        "insert_math_block" => "InsertMathBlock",
+        "bullet_list" => "ToggleBulletList",
+        "ordered_list" => "ToggleOrderedList",
+        "task_list" => "ToggleTaskList",
+        "quote" => "ToggleQuote",
+        "heading_1" => "Heading1",
+        "heading_2" => "Heading2",
+        "heading_3" => "Heading3",
+        "heading_4" => "Heading4",
+        "heading_5" => "Heading5",
+        "heading_6" => "Heading6",
+        "body_text" => "BodyText",
+        "indent" => "Indent",
+        "outdent" => "Outdent",
+        "toggle_preview" => "TogglePreview",
+        "toggle_source" => "ToggleSourceMode",
+        "toggle_sidebar" => "ToggleSidebar",
+        "next_tab" => "NextTab",
+        "prev_tab" => "PrevTab",
+        "quick_open" => "QuickOpen",
+        "zoom_in" => "ZoomIn",
+        "zoom_out" => "ZoomOut",
+        "zoom_reset" => "ZoomReset",
+        "export_html" => "ExportHtml",
+        "export_pdf" => "ExportPdf",
+        "export_docx" => "ExportDocx",
+        "ai_continue" => "AiContinue",
+        "ai_polish" => "AiPolish",
+        "ai_custom" => "AiCustomOpen",
+        _ => return None,
+    })
+}
+
 fn editor_keymap() -> Vec<KeyBinding> {
     vec![
         // IME 沙盒（key context: TextInput）
@@ -823,5 +1020,85 @@ mod tests {
             "键位表应完整加载，实际 {} 条",
             bindings.len()
         );
+    }
+
+    /// 每条可自定义命令都要有对应的 Action，否则设置页能录却按不出来。
+    #[test]
+    fn every_customizable_command_has_an_action() {
+        for command in nmd_ui::keymap::COMMANDS {
+            assert!(
+                command_action(command.id).is_some(),
+                "命令 {} 缺少 Action 映射",
+                command.id
+            );
+            assert!(
+                action_type_for(command.id).is_some(),
+                "命令 {} 缺少 Action 类型名",
+                command.id
+            );
+        }
+    }
+
+    /// 自定义后的键位表也全部能被 gpui 解析，且默认键位里的旧绑定已摘掉。
+    #[test]
+    fn overridden_keymap_rebuilds_and_parses() {
+        let mut overrides = nmd_ui::keymap::Overrides::new();
+        // 换一条、解一条
+        overrides.insert("bold".into(), "ctrl-shift-b".into());
+        overrides.insert("italic".into(), String::new());
+        let bindings = keymap_with_overrides(&overrides).expect("自定义键位表应能构建");
+        // 用 GPUI 的解析形态比较（显示形态依赖平台，Linux 上会写成 ctrl-…）
+        let all: Vec<String> = bindings
+            .iter()
+            .flat_map(|binding| {
+                binding
+                    .keystrokes()
+                    .iter()
+                    .map(|keystroke| {
+                        let inner = keystroke.inner();
+                        format!(
+                            "{}-{}",
+                            nmd_ui::keymap::normalize_keys(&keystroke.to_string()),
+                            inner.key
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let _ = all;
+        let all: Vec<String> = bindings
+            .iter()
+            .flat_map(|binding| {
+                binding
+                    .keystrokes()
+                    .iter()
+                    .map(|keystroke| nmd_ui::keymap::normalize_keys(&keystroke.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(all.contains(&"ctrl-shift-b".to_string()), "新键位应生效");
+        // 默认的 Ctrl+B（加粗）不应再出现
+        assert!(
+            !all.iter().any(|keys| keys.eq_ignore_ascii_case("ctrl-b")),
+            "旧默认键位应被摘掉：{all:?}"
+        );
+        // 解绑的「斜体」不再占用 Ctrl+I
+        assert!(
+            !all.iter().any(|keys| keys.eq_ignore_ascii_case("ctrl-i")),
+            "解绑后不应再绑 Ctrl+I"
+        );
+        assert!(bindings.len() > 100, "重建后的键位表应完整");
+    }
+
+    /// 写坏的键位串报错而不是 panic。
+    #[test]
+    fn invalid_override_reports_an_error() {
+        let mut overrides = nmd_ui::keymap::Overrides::new();
+        overrides.insert("bold".into(), "ctrl-".into());
+        // `ctrl-` 在 GPUI 里能解析成空键名，这里至少要能走到校验分支而不 panic
+        let _ = keymap_with_overrides(&overrides);
+        let mut stepwise = nmd_ui::keymap::Overrides::new();
+        stepwise.insert("bold".into(), "ctrl-k ctrl-c".into());
+        assert!(keymap_with_overrides(&stepwise).is_err());
     }
 }

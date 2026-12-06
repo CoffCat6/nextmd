@@ -573,6 +573,8 @@ pub struct UiSettings {
     pub restore_session: bool,
     /// 在版心左侧显示行号栏（默认关闭；不影响布局与点击命中）。
     pub show_line_numbers: bool,
+    /// 用户改过的快捷键：命令 id → 键位串（空串表示解绑）。未出现的用默认键位。
+    pub keybindings: crate::keymap::Overrides,
     pub ai_endpoint: String,
     pub ai_model: String,
     pub ai_api_key: String,
@@ -616,6 +618,7 @@ impl Default for UiSettings {
             code_wrap: true,
             restore_session: true,
             show_line_numbers: false,
+            keybindings: Default::default(),
             ai_endpoint: "https://api.openai.com/v1".into(),
             ai_model: "gpt-4o-mini".into(),
             ai_api_key: String::new(),

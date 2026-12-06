@@ -103,6 +103,8 @@ pub struct SettingsWindow {
     test_status: Option<(bool, String)>,
     scroll_handle: gpui::ScrollHandle,
     scrollbar: crate::scrollbar::ScrollbarState,
+    /// 正在录制新键位的命令 id（按下目标组合键后写入覆盖值）。
+    recording: Option<&'static str>,
 }
 
 impl SettingsWindow {
@@ -158,6 +160,7 @@ impl SettingsWindow {
             test_status: None,
             scroll_handle: gpui::ScrollHandle::new(),
             scrollbar: crate::scrollbar::ScrollbarState::new(),
+            recording: None,
         }
     }
 
@@ -192,6 +195,67 @@ impl SettingsWindow {
         ] {
             input.update(cx, |i, cx| i.set_theme(theme, cx));
         }
+    }
+
+    /// 录制界面收到按键：写入覆盖值并把焦点从输入框移开（避免输入法继续吞键）。
+    fn capture_recorded_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(command) = self.recording else {
+            return;
+        };
+        // Esc 取消录制；只按修饰键不录
+        if event.keystroke.key == "escape" {
+            self.recording = None;
+            cx.notify();
+            return;
+        }
+        if matches!(
+            event.keystroke.key.as_str(),
+            "control" | "alt" | "shift" | "super" | "win" | "cmd" | "fn"
+        ) {
+            return;
+        }
+        let keys = crate::keymap::keystroke_to_keys(&event.keystroke);
+        if let Err(err) = crate::keymap::validate_keys(&keys) {
+            self.test_status = Some((false, err));
+            cx.notify();
+            return;
+        }
+        self.settings
+            .keybindings
+            .insert(command.to_string(), keys.clone());
+        self.recording = None;
+        // 落盘并让编辑器立刻用新键位：与手动改设置同一条路
+        self.apply_settings(cx);
+        let conflicts = crate::keymap::conflicts(&self.settings.keybindings);
+        let message = match conflicts.iter().find(|c| c.commands.contains(&command)) {
+            Some(conflict) => format!(
+                "已把「{}」改为 {keys}，但它与「{}」冲突",
+                crate::keymap::spec(command).map_or(command, |spec| spec.label),
+                conflict
+                    .commands
+                    .iter()
+                    .filter(|id| **id != command)
+                    .filter_map(|id| crate::keymap::spec(id).map(|spec| spec.label))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+            None => format!(
+                "已把「{}」改为 {keys}",
+                crate::keymap::spec(command).map_or(command, |spec| spec.label)
+            ),
+        };
+        self.test_status = Some((true, message));
+        cx.notify();
+    }
+
+    /// 当前生效的键位（显示用）：覆盖值或默认值；`None` = 已解绑。
+    fn keys_for(&self, id: &str) -> Option<String> {
+        crate::keymap::resolved_keys(id, &self.settings.keybindings)
     }
 
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -1438,13 +1502,152 @@ impl Render for SettingsWindow {
                     .into_any_element()
             }
             SettingsTab::Shortcuts => {
+                // 可自定义的命令表：按分组列出，点键位进入录制，冲突实时标红
+                let mut rows: Vec<gpui::AnyElement> = Vec::new();
+                let conflicts = crate::keymap::conflicts(&self.settings.keybindings);
+                let mut last_category = "";
+                for command in crate::keymap::COMMANDS {
+                    if command.category != last_category {
+                        last_category = command.category;
+                        rows.push(
+                            setting_section_title(command.category, &theme).into_any_element(),
+                        );
+                    }
+                    let keys = self.keys_for(command.id);
+                    let recording = self.recording == Some(command.id);
+                    let conflicted = conflicts
+                        .iter()
+                        .any(|conflict| conflict.commands.contains(&command.id));
+                    let id = command.id;
+                    let mut badge = div()
+                        .debug_selector(move || format!("keymap-{id}-keys"))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .min_w(px(96.))
+                        .text_center()
+                        .text_xs()
+                        .cursor_pointer();
+                    badge = if recording {
+                        badge
+                            .bg(rgba(theme.selection))
+                            .border_color(blue)
+                            .text_color(blue)
+                    } else if conflicted {
+                        badge
+                            .bg(rgb(theme.body_bg))
+                            .border_color(rgb(theme.red))
+                            .text_color(rgb(theme.red))
+                    } else {
+                        badge
+                            .bg(rgb(theme.body_bg))
+                            .border_color(overlay)
+                            .text_color(blue)
+                    };
+                    let bound = keys.is_some();
+                    let label = if recording {
+                        "按下新键位…（Esc 取消）".to_string()
+                    } else {
+                        keys.clone().unwrap_or_else(|| "未绑定".to_string())
+                    };
+                    let note = if command.note.is_empty() {
+                        command.label.to_string()
+                    } else {
+                        format!("{}（{}）", command.label, command.note)
+                    };
+                    rows.push(
+                        div()
+                            .debug_selector(move || format!("keymap-{}", command.id))
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .py_1()
+                            .child(div().flex_1().text_sm().text_color(fg).child(note))
+                            .child(
+                                div().flex().flex_row().gap_1().items_center().child(
+                                    badge
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.recording = Some(id);
+                                                // 焦点移到窗口根部：之后的按键由 capture_recorded_key 接住
+                                                window.blur();
+                                                this.test_status = Some((
+                                                    true,
+                                                    "按下要绑定的组合键（Esc 取消）".to_string(),
+                                                ));
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(label),
+                                ),
+                            )
+                            .when(bound, |row| {
+                                let id = command.id;
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .text_color(muted)
+                                        .hover(|s| s.text_color(fg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.settings
+                                                    .keybindings
+                                                    .insert(id.to_string(), String::new());
+                                                this.apply_settings(cx);
+                                                this.test_status =
+                                                    Some((true, "已解绑该快捷键".to_string()));
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("解绑"),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                }
+                let reset_keys = div()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(muted)
+                    .hover(|s| s.text_color(fg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.keybindings.clear();
+                            this.apply_settings(cx);
+                            this.test_status = Some((true, "已恢复默认键位".to_string()));
+                            cx.notify();
+                        }),
+                    )
+                    .child("全部恢复默认");
                 let cfg_path = config_dir_hint();
                 let cfg_copy = cfg_path.clone();
                 div()
                     .flex()
                     .flex_col()
                     .gap_2p5()
-                    .child(setting_section_title("文件与工作区", &theme))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(setting_section_title("快捷键（点键位可重新录入）", &theme))
+                            .child(reset_keys),
+                    )
+                    .children(rows)
+                    .child(setting_section_title("固定键位（不可修改）", &theme))
                     .child(shortcut_row(
                         "Ctrl+N / Ctrl+O",
                         "新建文档 / 打开文件",
@@ -1552,6 +1755,7 @@ impl Render for SettingsWindow {
             .relative()
             .size_full()
             .on_action(cx.listener(Self::cycle_input_focus))
+            .on_key_down(cx.listener(Self::capture_recorded_key))
             .flex()
             .flex_row()
             .bg(bg)
@@ -1697,4 +1901,118 @@ pub fn open_settings_window(editor: &Entity<crate::block_prototype::BlockPrototy
         |_, cx| cx.new(|cx| SettingsWindow::new(editor.clone(), cx)),
     )
     .ok();
+}
+
+#[cfg(test)]
+mod keymap_ui_tests {
+    //! 快捷键页的无窗口测试：列表渲染、点击进入录制、冲突与解绑。
+
+    use super::*;
+    use gpui::{AppContext, TestAppContext, VisualTestContext};
+
+    fn open_shortcuts_tab(cx: &mut TestAppContext) -> (Entity<SettingsWindow>, VisualTestContext) {
+        let (window, test_cx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(crate::block_prototype::BlockPrototype::new);
+            let mut settings = SettingsWindow::new(editor, cx);
+            settings.active_tab = SettingsTab::Shortcuts;
+            settings
+        });
+        // 借出的是测试上下文的 `&mut`：克隆一份自己持有
+        let mut visual = test_cx.clone();
+        draw(&mut visual);
+        (window, visual)
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+    }
+
+    fn bounds(
+        cx: &mut VisualTestContext,
+        name: &'static str,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        cx.debug_bounds(name)
+    }
+
+    #[gpui::test]
+    fn shortcuts_tab_lists_every_customizable_command(cx: &mut TestAppContext) {
+        let (_window, mut cx) = open_shortcuts_tab(cx);
+        for command in crate::keymap::COMMANDS {
+            // 选择器是动态拼的：逐条查，避免借用逃逸
+            let row = bounds(&mut cx, leak(format!("keymap-{}", command.id)))
+                .unwrap_or_else(|| panic!("快捷键页缺少 {} 这一行", command.id));
+            let badge = bounds(&mut cx, leak(format!("keymap-{}-keys", command.id)))
+                .unwrap_or_else(|| panic!("{} 没有键位按钮", command.id));
+            assert!(row.size.height > gpui::px(8.));
+            assert!(
+                badge.origin.x > row.origin.x,
+                "{} 的键位按钮应排在名字右边",
+                command.id
+            );
+        }
+    }
+
+    /// 测试里用的选择器是拼出来的：`debug_bounds` 要 `&'static str`，这里泄漏一份。
+    fn leak(name: String) -> &'static str {
+        Box::leak(name.into_boxed_str())
+    }
+
+    #[gpui::test]
+    fn clicking_a_binding_starts_recording(cx: &mut TestAppContext) {
+        let (window, mut cx) = open_shortcuts_tab(cx);
+        // 点第一行（「保存」）：窗口只有一屏高，下面的行要滚动才看得到
+        let badge = bounds(&mut cx, "keymap-save-keys").expect("保存应有键位按钮");
+        cx.simulate_click(badge.center(), Default::default());
+        draw(&mut cx);
+        let (recording, settings) =
+            window.read_with(&cx, |this, _| (this.recording, this.settings.clone()));
+        assert_eq!(recording, Some("save"));
+        assert_eq!(
+            crate::keymap::resolved_keys("save", &settings.keybindings).as_deref(),
+            Some("secondary-s"),
+            "还没按键时保持原键位"
+        );
+    }
+
+    #[gpui::test]
+    fn unbinding_a_command_removes_only_its_keys(cx: &mut TestAppContext) {
+        let (window, mut cx) = open_shortcuts_tab(cx);
+        cx.update(|_, cx| {
+            window.update(cx, |this, cx| {
+                this.settings
+                    .keybindings
+                    .insert("bold".into(), String::new());
+                this.apply_settings(cx);
+            })
+        });
+        let settings = window.read_with(&cx, |this, _| this.settings.clone());
+        assert_eq!(
+            crate::keymap::resolved_keys("bold", &settings.keybindings),
+            None
+        );
+        assert_eq!(
+            crate::keymap::resolved_keys("italic", &settings.keybindings).as_deref(),
+            Some("secondary-i"),
+            "只影响这一条命令"
+        );
+    }
+
+    #[gpui::test]
+    fn conflicts_are_reported_after_a_duplicate_binding(cx: &mut TestAppContext) {
+        let (window, mut cx) = open_shortcuts_tab(cx);
+        cx.update(|_, cx| {
+            window.update(cx, |this, cx| {
+                this.settings
+                    .keybindings
+                    .insert("bold".into(), "secondary-i".into());
+                this.apply_settings(cx);
+            })
+        });
+        let conflicts = window.read_with(&cx, |this, _| {
+            crate::keymap::conflicts(&this.settings.keybindings)
+        });
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].commands, vec!["bold", "italic"]);
+    }
 }
